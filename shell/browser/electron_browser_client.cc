@@ -27,7 +27,9 @@
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/browser_process.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "chrome/browser/picture_in_picture/video_overlay_window.h"
+#endif
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/chrome_version.h"
@@ -63,7 +65,9 @@
 #include "extensions/browser/extension_navigation_ui_data.h"
 #include "extensions/common/extension_id.h"
 #include "ipc/constants.mojom.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "media/mojo/mojom/speech_recognizer.mojom.h"
+#endif
 #include "mojo/public/cpp/bindings/binder_map.h"
 #include "mojo/public/cpp/bindings/self_owned_associated_receiver.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
@@ -71,8 +75,10 @@
 #include "net/ssl/ssl_private_key.h"
 #include "printing/buildflags/buildflags.h"
 #include "sandbox/policy/switches.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
 #include "services/device/public/cpp/geolocation/location_provider.h"
+#endif
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/network_switches.h"
@@ -83,28 +89,36 @@
 #include "services/network/public/cpp/web_sandbox_flags.h"
 #include "shell/app/electron_crash_reporter_client.h"
 #include "shell/browser/api/electron_api_app.h"
-#include "shell/browser/api/electron_api_crash_reporter.h"
 #include "shell/browser/api/electron_api_protocol.h"
 #include "shell/browser/api/electron_api_web_contents.h"
 #include "shell/browser/api/electron_api_web_request.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/badging/badge_manager.h"
+#endif
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/bluetooth/electron_bluetooth_delegate.h"
+#include "shell/browser/hid/electron_hid_delegate.h"
+#include "shell/browser/media/media_capture_devices_dispatcher.h"
+#include "shell/browser/serial/electron_serial_delegate.h"
+#include "shell/browser/ui/devtools_manager_delegate.h"
+#include "shell/browser/usb/electron_usb_delegate.h"
+#include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
+#include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
+#endif
 #include "shell/browser/child_web_contents_tracker.h"
 #include "shell/browser/electron_api_ipc_handler_impl.h"
 #include "shell/browser/electron_api_sw_ipc_handler_impl.h"
-#include "shell/browser/electron_autofill_driver_factory.h"
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/electron_browser_main_parts.h"
 #include "shell/browser/electron_child_process_host_flags.h"
 #include "shell/browser/electron_navigation_throttle.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/browser/electron_plugin_info_host_impl.h"
-#include "shell/browser/electron_speech_recognition_manager_delegate.h"
+#endif
 #include "shell/browser/electron_web_contents_utility_handler_impl.h"
 #include "shell/browser/font_defaults.h"
-#include "shell/browser/hid/electron_hid_delegate.h"
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/login_handler.h"
-#include "shell/browser/media/media_capture_devices_dispatcher.h"
 #include "shell/browser/native_window.h"
 #include "shell/browser/net/network_context_service.h"
 #include "shell/browser/net/network_context_service_factory.h"
@@ -118,15 +132,10 @@
 #include "shell/browser/preload_script.h"
 #include "shell/browser/protocol_registry.h"
 #include "shell/browser/renderer_startup_data.h"
-#include "shell/browser/serial/electron_serial_delegate.h"
 #include "shell/browser/session_preferences.h"
 #include "shell/browser/tracing/electron_tracing_delegate.h"
-#include "shell/browser/ui/devtools_manager_delegate.h"
-#include "shell/browser/usb/electron_usb_delegate.h"
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_contents_preferences.h"
-#include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
-#include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
 #include "shell/browser/window_list.h"
 #include "shell/common/api/api.mojom.h"
 #include "shell/common/application_info.h"
@@ -142,8 +151,12 @@
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "third_party/blink/public/mojom/badging/badging.mojom.h"
+#endif
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
+#endif
 #include "ui/base/resource/resource_bundle.h"
 #include "ui/native_theme/native_theme.h"
 #include "v8/include/v8.h"
@@ -277,6 +290,7 @@ void BindNetworkHintsHandler(
   NetworkHintsHandlerImpl::Create(frame_host, std::move(receiver));
 }
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 // On-device speech recognition is not supported; bind a stub that says so, as
 // an unbound frame interface is a bad message that kills the renderer.
 class OnDeviceSpeechRecognitionStub final
@@ -300,6 +314,7 @@ class OnDeviceSpeechRecognitionStub final
     std::move(callback).Run(false);
   }
 };
+#endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
 // Used by the GetPrivilegeRequiredBySecurityPrincipal() and
@@ -471,7 +486,11 @@ void ElectronBrowserClient::RenderProcessWillLaunch(
 
 content::SpeechRecognitionManagerDelegate*
 ElectronBrowserClient::CreateSpeechRecognitionManagerDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return new ElectronSpeechRecognitionManagerDelegate;
+#endif
 }
 
 content::TtsPlatform* ElectronBrowserClient::GetTtsPlatform() {
@@ -848,6 +867,9 @@ ElectronBrowserClient::GetServiceWorkerStartupData(
 std::unique_ptr<content::VideoOverlayWindow>
 ElectronBrowserClient::CreateWindowForVideoPictureInPicture(
     content::VideoPictureInPictureWindowController* controller) {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   auto overlay_window = CreateVideoOverlayWindow(controller);
 #if BUILDFLAG(IS_WIN)
   std::wstring app_user_model_id = Browser::Get()->GetAppUserModelID();
@@ -861,6 +883,7 @@ ElectronBrowserClient::CreateWindowForVideoPictureInPicture(
   }
 #endif
   return overlay_window;
+#endif
 }
 
 void ElectronBrowserClient::GetAdditionalAllowedSchemesForFileSystem(
@@ -1179,12 +1202,20 @@ void ElectronBrowserClient::CreateThrottlesForNavigation(
 }
 
 content::MediaObserver* ElectronBrowserClient::GetMediaObserver() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return MediaCaptureDevicesDispatcher::GetInstance();
+#endif
 }
 
 std::unique_ptr<content::DevToolsManagerDelegate>
 ElectronBrowserClient::CreateDevToolsManagerDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return std::make_unique<DevToolsManagerDelegate>();
+#endif
 }
 
 NotificationPresenter* ElectronBrowserClient::GetNotificationPresenter() {
@@ -1731,6 +1762,7 @@ void ElectronBrowserClient::
           },
           &render_frame_host));
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   associated_registry.AddInterface<mojom::ElectronAutofillDriver>(
       base::BindRepeating(
           [](content::RenderFrameHost* render_frame_host,
@@ -1740,6 +1772,7 @@ void ElectronBrowserClient::
                                                       render_frame_host);
           },
           &render_frame_host));
+#endif
 #if BUILDFLAG(ENABLE_PLUGINS)
   associated_registry.AddInterface<mojom::ElectronPluginInfoHost>(
       base::BindRepeating(
@@ -1964,12 +1997,16 @@ void ElectronBrowserClient::RegisterBrowserInterfaceBindersForFrame(
     mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
   map->Add<network_hints::mojom::NetworkHintsHandler>(
       base::BindRepeating(&BindNetworkHintsHandler));
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   map->Add<blink::mojom::BadgeService>(
       base::BindRepeating(&badging::BadgeManager::BindFrameReceiver));
+#endif
   map->Add<blink::mojom::KeyboardLockService>(base::BindRepeating(
       &content::KeyboardLockServiceImpl::CreateMojoService));
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   map->Add<media::mojom::OnDeviceSpeechRecognition>(
       &OnDeviceSpeechRecognitionStub::Bind);
+#endif
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
   map->Add<spellcheck::mojom::SpellCheckHost>(base::BindRepeating(
       [](content::RenderFrameHost* frame_host,
@@ -2086,23 +2123,36 @@ ElectronBrowserClient::GetPluginMimeTypesWithExternalHandlers(
 }
 
 content::SerialDelegate* ElectronBrowserClient::GetSerialDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   if (!serial_delegate_)
     serial_delegate_ = std::make_unique<ElectronSerialDelegate>();
   return serial_delegate_.get();
+#endif
 }
 
 content::BluetoothDelegate* ElectronBrowserClient::GetBluetoothDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   if (!bluetooth_delegate_)
     bluetooth_delegate_ = std::make_unique<ElectronBluetoothDelegate>();
   return bluetooth_delegate_.get();
+#endif
 }
 
 content::UsbDelegate* ElectronBrowserClient::GetUsbDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   if (!usb_delegate_)
     usb_delegate_ = std::make_unique<ElectronUsbDelegate>();
   return usb_delegate_.get();
+#endif
 }
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 namespace {
 
 void BindBadgeServiceForServiceWorker(
@@ -2120,14 +2170,17 @@ void BindBadgeServiceForServiceWorker(
 }
 
 }  // namespace
+#endif
 
 void ElectronBrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
     content::BrowserContext* browser_context,
     const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
     mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>*
         map) {
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   map->Add<blink::mojom::BadgeService>(
       base::BindRepeating(&BindBadgeServiceForServiceWorker));
+#endif
 }
 
 #if BUILDFLAG(IS_MAC)
@@ -2142,31 +2195,47 @@ std::string ElectronBrowserClient::GetChildProcessSuffix(int child_flags) {
 
 device::GeolocationSystemPermissionManager*
 ElectronBrowserClient::GetGeolocationSystemPermissionManager() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return device::GeolocationSystemPermissionManager::GetInstance();
+#endif
 }
 #endif
 
 content::HidDelegate* ElectronBrowserClient::GetHidDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   if (!hid_delegate_)
     hid_delegate_ = std::make_unique<ElectronHidDelegate>();
   return hid_delegate_.get();
+#endif
 }
 
 content::WebAuthenticationDelegate*
 ElectronBrowserClient::GetWebAuthenticationDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   if (!web_authentication_delegate_) {
     web_authentication_delegate_ =
         std::make_unique<ElectronWebAuthenticationDelegate>();
   }
   return web_authentication_delegate_.get();
+#endif
 }
 
 #if !BUILDFLAG(IS_ANDROID)
 std::unique_ptr<content::AuthenticatorRequestClientDelegate>
 ElectronBrowserClient::GetWebAuthenticationRequestDelegate(
     content::RenderFrameHost* render_frame_host) {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return std::make_unique<ElectronAuthenticatorRequestClientDelegate>(
       render_frame_host);
+#endif
 }
 #endif
 

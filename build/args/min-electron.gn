@@ -1,0 +1,36 @@
+# Min-electron build arguments - A minimal Electron configuration for web UI
+# rendering without desktop integration, media capture, device APIs, extensions,
+# PDF viewer, printing, or DevTools.
+#
+# Usage:
+#   e build -c MinElectron --gen --args='import("//electron/build/args/min-electron.gn")'
+
+import("//electron/build/args/testing.gn")
+
+is_min_electron = true
+
+# Explicitly disable full product subsystems that min-electron does not support.
+enable_pdf = false
+enable_print_preview = false
+enable_printing = false
+enable_extensions = false
+enable_webrtc = false
+enable_nacl = false
+
+# Media capture requires the full media pipeline and device service closure.
+# Min-electron does not support getUserMedia, desktopCapturer, or related APIs.
+proprietary_codecs = false
+
+# DevTools UI bundle and inspector resources are not included.
+debug_devtools = false
+
+# Remote attestation and platform authenticator are not included.
+enable_webauthn = false
+
+# Spell checking, autofill, and translate are not included.
+enable_spellcheck = false
+
+# Optimization: min-electron does not use V8 context snapshot for faster
+# startup because it does not bundle the default app or preload overhead.
+# It only embeds the necessary natives.
+v8_use_external_startup_data = true

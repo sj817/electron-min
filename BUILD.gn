@@ -502,7 +502,6 @@ source_set("electron_lib") {
     ":resources",
     "buildflags",
     "chromium_src:chrome",
-    "chromium_src:chrome_spellchecker",
     "shell/common:mojo",
     "shell/common:plugin",
     "shell/common:web_contents_utility",
@@ -595,6 +594,10 @@ source_set("electron_lib") {
     "//v8:v8_libplatform",
   ]
 
+  if (!is_min_electron_build) {
+    deps += [ "chromium_src:chrome_spellchecker" ]
+  }
+
   if (v8_use_external_startup_data && use_v8_context_snapshot &&
       current_toolchain == default_toolchain) {
     deps += [ ":mksnapshot_checksum_gen" ]
@@ -607,6 +610,31 @@ source_set("electron_lib") {
     "//content/public/app",
     "//ui/base/unowned_user_data",
   ]
+
+  if (is_min_electron_build) {
+    # These targets exist only for optional media, device, Widevine and
+    # DevTools products. They are intentionally absent from the first
+    # min-electron closure rather than being left for the linker to discard.
+    deps -= [
+      "//components/webrtc",
+      "//device/bluetooth",
+      "//device/bluetooth/public/cpp",
+      "//device/fido",
+      "//device/fido/strings",
+      "//media/capture/mojom:video_capture",
+      "//media/mojo/mojom",
+      "//media/mojo/mojom:web_speech_recognition",
+      "//services/device/public/cpp/bluetooth",
+      "//services/device/public/cpp/geolocation",
+      "//services/device/public/cpp/hid",
+      "//services/device/public/mojom",
+      "//services/video_capture/public/mojom:constants",
+      "//third_party/blink/public:blink_devtools_inspector_resources",
+      "//third_party/blink/public/platform/media",
+      "//third_party/webrtc_overrides:webrtc_component",
+      "//third_party/widevine/cdm:headers",
+    ]
+  }
 
   include_dirs = [
     ".",
@@ -651,6 +679,10 @@ source_set("electron_lib") {
   }
   if (!is_mac) {
     sources += filenames.lib_sources_views
+  }
+
+  if (is_min_electron_build) {
+    sources -= filenames.min_electron_excluded_sources
   }
 
   if (electron_generate_js2c_code_cache) {
@@ -2028,6 +2060,13 @@ action("libcxx_objects_zip") {
   script = "build/zip_libcxx.py"
   outputs = [ "$root_build_dir/libcxx_objects.zip" ]
   args = rebase_path(outputs)
+}
+
+group("min_electron") {
+  # This is the only root target selected by build/args/min-electron.gn.
+  # Its dependencies are progressively reduced by the allowlist branches
+  # above; the full Electron target remains available for comparison.
+  public_deps = [ ":electron_app" ]
 }
 
 group("electron") {

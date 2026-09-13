@@ -22,7 +22,9 @@
 #include "base/threading/watchdog.h"
 #include "base/time/time.h"
 #include "chrome/browser/icon_manager.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "chrome/browser/ui/color/chrome_color_mixers.h"
+#endif
 #include "chrome/common/chrome_switches.h"
 #include "components/os_crypt/sync/key_storage_config_linux.h"
 #include "components/os_crypt/sync/key_storage_util_linux.h"
@@ -81,10 +83,12 @@
 #include <dlfcn.h>
 
 #include "base/environment.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
 #include "device/bluetooth/bluetooth_adapter_factory.h"
 #include "device/bluetooth/dbus/bluez_dbus_manager.h"
 #include "device/bluetooth/dbus/dbus_bluez_manager_wrapper_linux.h"
+#endif
 #include "electron/electron_gtk_stubs.h"
 #include "ui/base/cursor/cursor_factory.h"
 #include "ui/base/ime/linux/linux_input_method_context_factory.h"
@@ -281,8 +285,10 @@ int ElectronBrowserMainParts::PreEarlyInitialization() {
   screen_ = std::make_unique<display::ScopedNativeScreen>();
 #endif
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   ui::ColorProviderManager::Get().AppendColorProviderInitializer(
       base::BindRepeating(AddChromeColorMixers));
+#endif
 
   return GetExitCode();
 }
@@ -461,8 +467,10 @@ int ElectronBrowserMainParts::PreCreateThreads() {
   }
 #endif
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   // Force MediaCaptureDevicesDispatcher to be created on UI thread.
   MediaCaptureDevicesDispatcher::GetInstance();
+#endif
 
 #if BUILDFLAG(IS_MAC)
   ui::InitIdleMonitor();
@@ -500,7 +508,9 @@ void ElectronBrowserMainParts::PostDestroyThreads() {
   extensions::ExtensionsBrowserClient::Set(nullptr);
 #endif
 #if BUILDFLAG(IS_LINUX)
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   device::BluetoothAdapterFactory::Shutdown();
+#endif
   bluez::DBusBluezManagerWrapperLinux::Shutdown();
 #endif
   fake_browser_process_->PostDestroyThreads();

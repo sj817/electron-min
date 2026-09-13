@@ -3,6 +3,9 @@
 # found in the LICENSE file.
 
 declare_args() {
+  # Selects the strict first-pass min-electron dependency allowlist.
+  is_min_electron_build = false
+
   enable_pdf_viewer = true
 
   # Provide a fake location provider for mocking

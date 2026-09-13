@@ -58,6 +58,19 @@ template("electron_repack_percent") {
       deps += [ "//extensions:extensions_browser_resources" ]
     }
 
+    if (is_min_electron_build) {
+      sources -= [
+        "$root_gen_dir/chrome/renderer_resources_${percent}_percent.pak",
+        "$root_gen_dir/chrome/theme_resources_${percent}_percent.pak",
+        "$root_gen_dir/chrome/webui_theme_resources_${percent}_percent.pak",
+      ]
+      deps -= [
+        "//chrome/app/theme:theme_resources",
+        "//chrome/app/theme:webui_theme_resources",
+        "//chrome/renderer:resources",
+      ]
+    }
+
     output = "${invoker.output_dir}/chrome_${percent}_percent.pak"
   }
 }
@@ -109,6 +122,22 @@ template("electron_extra_paks") {
       "//third_party/blink/public/strings:permission_element_generated_strings",
       "//ui/webui/resources",
     ]
+
+    if (is_min_electron_build) {
+      sources -= [
+        "$root_gen_dir/content/browser/resources/media/media_internals_resources.pak",
+        "$root_gen_dir/content/browser/webrtc/resources/webrtc_internals_resources.pak",
+        "$root_gen_dir/services/device/public/cpp/usb/usb_ids_resources.pak",
+        "$root_gen_dir/third_party/blink/public/resources/inspector_overlay_resources.pak",
+      ]
+      deps -= [
+        "//content/browser/resources/media:resources",
+        "//content/browser/webrtc/resources",
+        "//services/device/public/cpp/usb:usb_ids_resources",
+        "//third_party/blink/public:devtools_inspector_resources",
+      ]
+    }
+
     if (defined(invoker.deps)) {
       deps += invoker.deps
     }
@@ -147,6 +176,46 @@ template("electron_extra_paks") {
       "$root_gen_dir/ui/resources/ui_lottie_resources.pak",
       "$root_gen_dir/ui/webui/resources/webui_resources.pak",
     ]
+    if (is_min_electron_build) {
+      sources -= [
+        "$root_gen_dir/base/tracing/protos/tracing_proto_resources.pak",
+        "$root_gen_dir/components/autofill/core/browser/geo/autofill_address_rewriter_resources.pak",
+        "$root_gen_dir/components/autofill/core/browser/geo/autofill_alternative_state_name_map_resources.pak",
+        "$root_gen_dir/components/autofill_and_password_manager_internals_resources.pak",
+        "$root_gen_dir/components/chrome_urls_resources.pak",
+        "$root_gen_dir/components/crashes_resources.pak",
+        "$root_gen_dir/components/flags_ui_resources.pak",
+        "$root_gen_dir/components/gcm_internals_resources.pak",
+        "$root_gen_dir/components/internal_debug_pages_disabled_resources.pak",
+        "$root_gen_dir/components/net_export_resources.pak",
+        "$root_gen_dir/components/ntp_tiles_internals_resources.pak",
+        "$root_gen_dir/components/regional_capabilities_internals_resources.pak",
+        "$root_gen_dir/components/safe_browsing_resources.pak",
+        "$root_gen_dir/components/signin_internals_resources.pak",
+        "$root_gen_dir/components/translate_internals_resources.pak",
+        "$root_gen_dir/components/ukm_resources.pak",
+        "$root_gen_dir/components/user_actions_ui_resources.pak",
+        "$root_gen_dir/components/version_ui_resources.pak",
+        "$root_gen_dir/content/browser/devtools/devtools_resources.pak",
+        "$root_gen_dir/content/histograms_resources.pak",
+        "$root_gen_dir/content/network_errors_resources.pak",
+        "$root_gen_dir/content/process_resources.pak",
+        "$root_gen_dir/content/quota_internals_resources.pak",
+        "$root_gen_dir/content/traces_internals_resources.pak",
+        "$root_gen_dir/ui/resources/ui_lottie_resources.pak",
+        "$root_gen_dir/ui/webui/resources/webui_resources.pak",
+      ]
+      deps -= [
+        "//base/tracing/protos:chrome_track_event_resources",
+        "//components/autofill/core/browser:autofill_address_rewriter_resources",
+        "//components/autofill/core/browser:autofill_alternative_state_name_map_resources",
+        "//components/ntp_tiles/webui/resources",
+        "//components/ukm/debug:resources",
+        "//content/browser/devtools:devtools_resources",
+        "//ui/resources:ui_lottie_resources_grd",
+      ]
+    }
+
     if (enable_vr) {
       # webxr_internals resources are only generated when VR support is
       # enabled (see //content/browser/resources/BUILD.gn).
