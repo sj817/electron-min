@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+<title>WebView3 · 运行时测试</title>
+<link rel="stylesheet" href="style.css">
+<main>
+  <header>WEBVIEW3 <span id="versions"></span></header>
+  <h1>运行时测试</h1>
+  <p id="state">正在检查沙箱、页面渲染与进程通信…</p>
+  <canvas width="800" height="400"></canvas>
+  <h2>从主进程读取 4,096 条记录</h2>
+  <table>
+    <tr><th>逐条请求</th><td id="serialMs">测量中</td></tr>
+    <tr><th>每次并发 64 条</th><td id="parallelMs">测量中</td></tr>
+    <tr><th>一次批量读取</th><td id="batchMs">测量中</td></tr>
+  </table>
+  <p>各模式读取相同数据并逐项核对结果。此测试仅反映进程间通信耗时。</p>
+</main>
+<script src="probe.js"></script>
