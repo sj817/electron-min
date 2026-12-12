@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'" />
+    <title>WebView3 · 共享运行时</title>
+    <link rel="stylesheet" href="desk.css" />
+  </head>
+  <body>
+    <header>
+      <strong>WebView3</strong>
+      <span id="version"></span>
+    </header>
+    <main>
+      <nav aria-label="工作区">
+        <button data-id="one">01　收件箱</button>
+        <button data-id="two">02　草稿</button>
+        <button data-id="three">03　归档</button>
+      </nav>
+      <section>
+        <div class="bar">
+          <h1 id="name"></h1>
+          <small id="state"></small>
+        </div>
+        <textarea aria-label="工作区笔记" placeholder="在这里写点什么，然后切换工作区。"></textarea>
+        <p>每个工作区单独保存笔记。切换后，最近的一个后台页面会被冻结，再次打开时可直接恢复。</p>
+      </section>
+      <footer>
+        <div>当前渲染器 PID<b id="pid"></b></div>
+        <div>宿主进程总数<b id="processes"></b></div>
+        <div>合计私有内存<b id="memory"></b></div>
+        <div>本页恢复次数<b id="count">0</b></div>
+      </footer>
+    </main>
+    <script src="desk.js"></script>
+  </body>
+</html>

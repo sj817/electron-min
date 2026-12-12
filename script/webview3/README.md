@@ -1,5 +1,7 @@
 # WebView3 共享运行时实验
 
+第二阶段的[共享进程与页面冻结](host.md)使用 Electron 47 Nightly 验证多个受信前端共用浏览器和 GPU 进程，同时保留独立的渲染器与存储分区。下面是第一阶段的文件共享实验。
+
 WebView3 是这里的项目代号。Windows x64 启动器使用完整的 Electron 发行包，在同一用户的 NTFS 卷上共享引擎文件。应用各自拥有主进程、渲染进程和 app.asar。请为不同应用设置不同的 package.json name 和 productName，避免 Electron 的默认用户数据目录重名。
 
 ## 构建和运行

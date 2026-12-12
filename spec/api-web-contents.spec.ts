@@ -6437,7 +6437,7 @@ describe('webContents module', { retry: 0 }, () => {
       const { webContents: wc } = await hiddenPage();
       expect(wc.setPageFrozen(true)).toBe(true);
       expect(wc.setPageFrozen(false)).toBe(true);
-      await waitUntil(async () => await wc.executeJavaScript('window.transitions.length') === 2);
+      await waitUntil(async () => (await wc.executeJavaScript('window.transitions.length')) === 2);
       expect(await wc.executeJavaScript('window.transitions')).toEqual(['freeze', 'resume']);
     });
 
