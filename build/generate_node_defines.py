@@ -7,7 +7,7 @@ DEFINE_EXTRACT_REGEX = re.compile(r'^ *# *define (\w*)', re.MULTILINE)
 def main(out_dir, headers):
   defines = []
   for filename in headers:
-    with open(filename, 'r') as f:
+    with open(filename, 'r', encoding='utf-8') as f:
       content = f.read()
       defines += read_defines(content)
 
@@ -15,13 +15,13 @@ def main(out_dir, headers):
   for define in defines:
     push_and_undef += '#pragma push_macro("%s")\n' % define
     push_and_undef += '#undef %s\n' % define
-  with open(os.path.join(out_dir, 'push_and_undef_node_defines.h'), 'w') as o:
+  with open(os.path.join(out_dir, 'push_and_undef_node_defines.h'), 'w', encoding='utf-8') as o:
     o.write(push_and_undef)
 
   pop = ''
   for define in defines:
     pop += '#pragma pop_macro("%s")\n' % define
-  with open(os.path.join(out_dir, 'pop_node_defines.h'), 'w') as o:
+  with open(os.path.join(out_dir, 'pop_node_defines.h'), 'w', encoding='utf-8') as o:
     o.write(pop)
 
 def read_defines(content):
