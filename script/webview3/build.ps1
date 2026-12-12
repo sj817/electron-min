@@ -4,7 +4,8 @@ param(
   [Parameter(Mandatory)][string]$Out,
   [string]$Runtime = "$PSScriptRoot/runtime.json",
   [string]$Asar = "$PSScriptRoot/../../node_modules/@electron/asar/bin/asar.mjs",
-  [switch]$TestBuild
+  [switch]$TestBuild,
+  [switch]$CompactRuntime
 )
 $ErrorActionPreference = 'Stop'
 $pin = Get-Content -LiteralPath $Runtime -Raw | ConvertFrom-Json
@@ -35,6 +36,7 @@ constexpr wchar_t kApp[] = L"$hash";
 constexpr uint64_t kZipSize = $([long]$pin.size);
 constexpr uint64_t kAppSize = $((Get-Item -LiteralPath $asarFile).Length);
 constexpr bool kTest = $($TestBuild.IsPresent.ToString().ToLowerInvariant());
+constexpr bool kCompactRuntime = $($CompactRuntime.IsPresent.ToString().ToLowerInvariant());
 "@ | Set-Content -LiteralPath "$build/pin.h" -Encoding ascii
 $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

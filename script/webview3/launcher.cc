@@ -4,7 +4,9 @@
 
 #include <bcrypt.h>
 #include <shlobj.h>
+#include <wofapi.h>
 
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -177,6 +179,35 @@ void Publish(const Path& from, const Path& to, const Path& old) {
   }
 }
 
+// Only touch the private staging directory, before publishing or linking any
+// files. The Windows Overlay Filter keeps the original byte stream readable.
+// Missing WOF support, denied access and incompressible files are all OK.
+void TryCompact(const Path& root) {
+  auto module =
+      LoadLibraryExW(L"wofutil.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!module)
+    return;
+  std::unique_ptr<HINSTANCE__, decltype(&FreeLibrary)> library(module,
+                                                               FreeLibrary);
+  auto compress = std::bit_cast<decltype(&WofSetFileDataLocation)>(
+      GetProcAddress(module, "WofSetFileDataLocation"));
+  if (!compress)
+    return;
+
+  WOF_FILE_COMPRESSION_INFO info{FILE_PROVIDER_COMPRESSION_LZX, 0};
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    if (entry.is_symlink() || !entry.is_regular_file() ||
+        entry.file_size() < 64 * 1024)
+      continue;
+    Handle file(CreateFileW(entry.path().c_str(), GENERIC_READ | GENERIC_WRITE,
+                            0, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr),
+                CloseHandle);
+    if (file.get() != INVALID_HANDLE_VALUE)
+      compress(file.get(), WOF_PROVIDER_FILE, &info, sizeof(info));
+  }
+}
+
 void Install(const Path& runtime, const Path& stage, const Path& source) {
   wchar_t system[MAX_PATH];
   Check(GetSystemDirectoryW(system, MAX_PATH) != 0, "System tools unavailable");
@@ -196,6 +227,8 @@ void Install(const Path& runtime, const Path& stage, const Path& source) {
   fs::create_directory(unpacked);
   Run(Path(system) / L"tar.exe",
       L"-xf " + Quote(zip) + L" -C " + Quote(unpacked), true);
+  if constexpr (kCompactRuntime)
+    TryCompact(unpacked);
   Check(fs::is_regular_file(unpacked / L"version") &&
             fs::is_regular_file(unpacked / L"resources.pak") &&
             CheckFiles(unpacked, true) && Ready(unpacked, L"electron.exe"),

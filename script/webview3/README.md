@@ -12,6 +12,20 @@ WebView3 是这里的项目代号。Windows x64 启动器使用完整的 Electro
 ./script/webview3/build.ps1 -App ./script/webview3/probe -Out ./dist/webview3/release
 ```
 
+### 可选的安装压缩
+
+给 build.ps1 增加 `-CompactRuntime` 后，首次解压时对至少 64 KiB 的文件尝试使用 [Windows Overlay Filter 的文件压缩](https://learn.microsoft.com/en-us/windows/win32/api/wofapi/nf-wofapi-wofsetfiledatalocation)。仅在临时目录中使用 LZX，随后才创建清单、发布运行时和建立硬链接。某个文件不适合压缩、权限不足或系统不支持时仍可按原样使用。已安装的同摘要运行时直接复用，不重新压缩，也不为不同压缩选项创建另一份引擎。
+
+压缩增加首次安装和读取时的 CPU 成本，默认关闭。可运行以下测试，逐文件核对 ZIP 内容及 [GetCompressedFileSizeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getcompressedfilesizew) 返回值，然后破坏测试目录内的 ZIP 副本，离线启动打包应用并验证工作区恢复和淘汰。
+
+```powershell
+./script/webview3/compact-test.ps1 -Zip ./electron-v47.0.0-nightly.20261211-win32-x64.zip
+```
+
+2026-12-12 本机 Windows x64 的官方 Nightly 运行时共 73 个文件，SHA-256 全部一致，逻辑大小 394,798,567 字节，压缩存储 165,668,041 字节，约节省 58%。其中 electron.exe 从 271,345,664 字节降至 116,785,152 字节。仅计运行时文件，不含目录项、缓存清单和应用。下载 ZIP 仍为 168,525,565 字节。并发编译 Chromium 期间从本地 ZIP 安装用时 14.94 秒，单次观测。未测量无管理员权限的系统是否可以启用压缩。
+
+### 分发与缓存
+
 解压 `dist/webview3/release/bundle.zip`，保持 `WebView3.exe` 和 `app.asar` 在同一目录。启动 WebView3.exe 可以查看通信测试。用自己的应用目录替换 -App 参数时，只传入可分发的应用内容，包含 package.json、入口文件和运行依赖。构建器会打包整个输入目录，暂不处理需要解包的原生扩展或额外的 resources 文件。不要把密钥或开发目录放进输入目录。
 
 - 默认从 [Electron 45.7.0](https://github.com/electron/electron/releases/tag/v45.7.0) 获取 win32-x64 ZIP。首次使用也可把完全相同的 ZIP 命名为 runtime.zip 放到启动器旁边。启动器使用系统 curl.exe 和 tar.exe，无需用户安装 Node。
