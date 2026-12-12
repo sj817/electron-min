@@ -9,7 +9,11 @@
 
 #include "base/base64.h"
 #include "base/command_line.h"
+#include "base/memory/ref_counted_delete_on_sequence.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/numerics/byte_conversions.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/sequenced_task_runner.h"
 #include "content/browser/compositor/image_transport_factory.h"  // nogncheck
 #include "gpu/command_buffer/client/context_support.h"
 #include "gpu/ipc/client/client_shared_image_interface.h"
@@ -152,13 +156,19 @@ std::string TransferVideoPixelFormatToString(media::VideoPixelFormat format) {
   }
 }
 
+// VideoFrames holding a reference may die on any thread, but the GPU helpers
+// and cppgc-backed |release_callback| are sequence-affine; delete on sequence.
 struct ImportedSharedTexture
-    : base::RefCountedThreadSafe<ImportedSharedTexture> {
+    : base::RefCountedDeleteOnSequence<ImportedSharedTexture> {
+  ImportedSharedTexture()
+      : base::RefCountedDeleteOnSequence<ImportedSharedTexture>(
+            base::SequencedTaskRunner::GetCurrentDefault()) {}
+
   // Metadata
   gfx::Size coded_size;
   gfx::Rect visible_rect;
-  int64_t timestamp;
-  media::VideoPixelFormat pixel_format;
+  int64_t timestamp = 0;
+  media::VideoPixelFormat pixel_format = media::PIXEL_FORMAT_UNKNOWN;
 
   // Holds a reference to prevent it from being destroyed.
   scoped_refptr<gpu::ClientSharedImage> client_shared_image;
@@ -172,6 +182,10 @@ struct ImportedSharedTexture
 
   void UpdateReleaseSyncToken(const gpu::SyncToken& token);
   void SetupReleaseSyncTokenCallback();
+
+  // Safe to run or destroy on any thread; forwards the release sync token to
+  // UpdateReleaseSyncToken() on the owning sequence.
+  media::VideoFrame::ReleaseMailboxCB CreateFrameReleaseCallback();
 
   // Transfer to other Chromium processes.
   v8::Local<v8::Value> StartTransferSharedTexture(v8::Isolate* isolate);
@@ -196,7 +210,8 @@ struct ImportedSharedTexture
 
   // The cleanup happens at destructor.
  private:
-  friend class base::RefCountedThreadSafe<ImportedSharedTexture>;
+  friend class base::RefCountedDeleteOnSequence<ImportedSharedTexture>;
+  friend class base::DeleteHelper<ImportedSharedTexture>;
   ~ImportedSharedTexture();
 };
 
@@ -234,11 +249,12 @@ void ImportedSharedTextureWrapper::ReleaseReference() {
   ist.reset();
 }
 
-// This function will be called when the VideoFrame is destructed.
-void OnVideoFrameMailboxReleased(
-    const scoped_refptr<ImportedSharedTexture>& ist,
-    const gpu::SyncToken& sync_token) {
-  ist->UpdateReleaseSyncToken(sync_token);
+media::VideoFrame::ReleaseMailboxCB
+ImportedSharedTexture::CreateFrameReleaseCallback() {
+  return base::BindPostTask(
+      base::WrapRefCounted(owning_task_runner()),
+      base::BindOnce(&ImportedSharedTexture::UpdateReleaseSyncToken,
+                     base::WrapRefCounted(this)));
 }
 
 v8::Local<v8::Value> ImportedSharedTextureWrapper::CreateVideoFrame(
@@ -248,7 +264,7 @@ v8::Local<v8::Value> ImportedSharedTextureWrapper::CreateVideoFrame(
       blink::ToExecutionContext(current_script_state);
 
   auto si = ist->client_shared_image;
-  auto cb = base::BindOnce(OnVideoFrameMailboxReleased, ist);
+  auto cb = ist->CreateFrameReleaseCallback();
 
   scoped_refptr<media::VideoFrame> raw_frame =
       media::VideoFrame::WrapSharedImage(
@@ -269,11 +285,13 @@ v8::Local<v8::Value> ImportedSharedTexture::StartTransferSharedTexture(
   auto exported = client_shared_image->Export();
 
   // Use mojo to serialize the exported shared image.
-  mojo::Message message(0, 0, MOJO_CREATE_MESSAGE_FLAG_UNLIMITED_SIZE, 0);
+  mojo::Message message(
+      0, 0, MOJO_CREATE_MESSAGE_FLAG_UNLIMITED_SIZE, 0,
+      {sizeof(gpu::mojom::internal::ExportedSharedImage_Data), 0});
   mojo::internal::MessageFragment<
       gpu::mojom::internal::ExportedSharedImage_Data>
       data(message);
-  data.Allocate();
+  data.ClaimInitialPayload();
   mojo::internal::Serializer<gpu::mojom::ExportedSharedImageDataView,
                              gpu::ExportedSharedImage>::Serialize(exported,
                                                                   data);
@@ -501,9 +519,9 @@ void ImportedTextureSetReleaseSyncToken(
 
 v8::Local<v8::Value> CreateImportedSharedTextureFromSharedImage(
     v8::Isolate* isolate,
-    ImportedSharedTexture* imported) {
+    scoped_refptr<ImportedSharedTexture> imported) {
   auto* wrapper = new ImportedSharedTextureWrapper();
-  wrapper->ist = base::WrapRefCounted(imported);
+  wrapper->ist = std::move(imported);
 
   // Every method below carries |imported_wrapped| as its [[Data]], so the
   // external stays alive for as long as any of them is reachable. Tie the
@@ -809,7 +827,7 @@ v8::Local<v8::Value> ImportSharedTexture(v8::Isolate* isolate,
     return v8::Null(isolate);
   }
 
-  ImportedSharedTexture* imported = new ImportedSharedTexture();
+  auto imported = base::MakeRefCounted<ImportedSharedTexture>();
   imported->pixel_format = shared_texture.pixel_format;
   imported->coded_size = shared_texture.coded_size;
   imported->visible_rect = shared_texture.visible_rect;
@@ -818,7 +836,15 @@ v8::Local<v8::Value> ImportSharedTexture(v8::Isolate* isolate,
   imported->client_shared_image = std::move(si);
   imported->id = shared_texture.id;
 
-  return CreateImportedSharedTextureFromSharedImage(isolate, imported);
+  return CreateImportedSharedTextureFromSharedImage(isolate,
+                                                    std::move(imported));
+}
+
+void SetSharedTextureReceiver(v8::Isolate* isolate,
+                              v8::Local<v8::Function> receiver) {
+  gin_helper::Dictionary global(isolate,
+                                isolate->GetCurrentContext()->Global());
+  global.SetHidden("sharedTextureReceiver", receiver.As<v8::Value>());
 }
 
 v8::Local<v8::Value> FinishTransferSharedTexture(v8::Isolate* isolate,
@@ -839,14 +865,13 @@ v8::Local<v8::Value> FinishTransferSharedTexture(v8::Isolate* isolate,
 
   // Use mojo to deserialize the exported shared image.
   mojo::Message message(transfer_data.value(), {});
-  mojo::internal::MessageFragment<
-      gpu::mojom::internal::ExportedSharedImage_Data>
-      data(message);
-  data.Claim(message.mutable_payload());
+  auto* data =
+      reinterpret_cast<gpu::mojom::internal::ExportedSharedImage_Data*>(
+          message.mutable_payload());
 
   gpu::ExportedSharedImage exported;
   mojo::internal::Serializer<gpu::mojom::ExportedSharedImageDataView,
-                             gpu::ExportedSharedImage>::Deserialize(data.data(),
+                             gpu::ExportedSharedImage>::Deserialize(data,
                                                                     &exported,
                                                                     &message);
 
@@ -862,7 +887,7 @@ v8::Local<v8::Value> FinishTransferSharedTexture(v8::Isolate* isolate,
   auto source_st = GetSyncTokenFromBase64String(sync_token_data);
   sii->WaitSyncToken(source_st);
 
-  ImportedSharedTexture* imported = new ImportedSharedTexture();
+  auto imported = base::MakeRefCounted<ImportedSharedTexture>();
   imported->pixel_format = partial.pixel_format;
   imported->coded_size = partial.coded_size;
   imported->visible_rect = partial.visible_rect;
@@ -871,7 +896,8 @@ v8::Local<v8::Value> FinishTransferSharedTexture(v8::Isolate* isolate,
   imported->client_shared_image = std::move(si);
   imported->id = id;
 
-  return CreateImportedSharedTextureFromSharedImage(isolate, imported);
+  return CreateImportedSharedTextureFromSharedImage(isolate,
+                                                    std::move(imported));
 }
 
 }  // namespace electron::api::shared_texture
@@ -884,10 +910,14 @@ void Initialize(v8::Local<v8::Object> exports,
                 void* priv) {
   v8::Isolate* const isolate = v8::Isolate::GetCurrent();
   gin_helper::Dictionary dict(isolate, exports);
-  dict.SetMethod("importSharedTexture",
-                 &electron::api::shared_texture::ImportSharedTexture);
-  dict.SetMethod("finishTransferSharedTexture",
-                 &electron::api::shared_texture::FinishTransferSharedTexture);
+  dict.SetMethod<&electron::api::shared_texture::ImportSharedTexture>(
+      "importSharedTexture");
+  dict.SetMethod<&electron::api::shared_texture::FinishTransferSharedTexture>(
+      "finishTransferSharedTexture");
+  // Renderer: the callback ElectronApiServiceImpl::ReceiveSharedTexture()
+  // hands textures sent with sharedTexture.sendSharedTexture() to.
+  dict.SetMethod<&electron::api::shared_texture::SetSharedTextureReceiver>(
+      "setSharedTextureReceiver");
 }
 
 }  // namespace

@@ -147,8 +147,6 @@
   visible to users.
 * `spellcheck` boolean (optional) - Whether to enable the builtin spellchecker.
   Default is `true`.
-* `enableWebSQL` boolean (optional) - Whether to enable the [WebSQL api](https://www.w3.org/TR/webdatabase/).
-  Default is `true`.
 * `v8CacheOptions` string (optional) - Enforces the v8 code caching policy
   used by blink. Accepted values are
   * `none` - Disables code caching
@@ -162,7 +160,6 @@
   this will cause the `preferred-size-changed` event to be emitted on the
   `WebContents` when the preferred size changes. Default is `false`.
 * `transparent` boolean (optional) - Whether to enable background transparency for the guest page. Default is `true`. **Note:** The guest page's text and background colors are derived from the [color scheme](https://developer.mozilla.org/en-US/docs/Web/CSS/color-scheme) of its root element. When transparency is enabled, the text color will still change accordingly but the background will remain transparent.
-* `enableDeprecatedPaste` boolean (optional) _Deprecated_ - Whether to enable the `paste` [execCommand](https://developer.mozilla.org/en-US/docs/Web/API/Document/execCommand). Default is `false`.
 * `focusOnNavigation` boolean (optional) - Whether to focus the WebContents
   when navigating. Default is `true`.
 * `disableWakeLocks` boolean (optional) - Whether to disable the wake locks of the WebContents. Default is `false`.

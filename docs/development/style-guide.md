@@ -55,7 +55,9 @@ There are a few style guidelines that aren't covered by the linter rules:
   purposes.
 * No nesting lists more than 2 levels (due to the markdown renderer).
 * All `js` and `javascript` code blocks are linted with
-[standard-markdown](https://www.npmjs.com/package/standard-markdown).
+  [oxlint](https://oxc.rs/docs/guide/usage/linter) and formatted with
+  [oxfmt](https://oxc.rs/docs/guide/usage/formatter) as part of `npm run lint:docs`;
+  `npm run lint:fmt-in-markdown -- --fix` reformats them.
 * For unordered lists, use asterisks instead of dashes.
 
 ## Picking words
@@ -160,7 +162,7 @@ Using the `Session` and `Cookies` classes as an example:
 The methods chapter must be in the following form:
 
 ```markdown
-### `objectName.methodName(required[, optional]))`
+### `objectName.methodName(required[, optional])`
 
 * `required` string - A parameter description.
 * `optional` Integer (optional) - Another parameter description.
@@ -323,7 +325,7 @@ Always adhere to this format:
 ### Descriptions
 
 * Always wrap descriptions with double quotation marks (i.e. "example").
-  * [Certain special characters (e.g. `[`, `]`) can break YAML parsing](https:/stackoverflow.com/a/37015689/19020549).
+  * [Certain special characters (e.g. `[`, `]`) can break YAML parsing](https://stackoverflow.com/a/37015689/19020549).
 * Describe the change in a way relevant to app developers and make it
   capitalized, punctuated, and past tense.
   * Refer to [Clerk](https://github.com/electron/clerk/blob/main/README.md#examples)
@@ -403,7 +405,7 @@ since that function wasn't changed, only how it may be used:
 
 ## Documentation translations
 
-See [electron/i18n](https://github.com/electron/i18n#readme)
+We crowdsource translations for our documentation via [Crowdin](https://crowdin.com/project/electron).
 
 [title-case]: https://apastyle.apa.org/style-grammar-guidelines/capitalization/title-case
 [sentence-case]: https://apastyle.apa.org/style-grammar-guidelines/capitalization/sentence-case

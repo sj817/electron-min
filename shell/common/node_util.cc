@@ -14,7 +14,6 @@
 #include "base/threading/thread_local.h"
 #include "base/values.h"
 #include "gin/converter.h"
-#include "shell/browser/javascript_environment.h"
 #include "shell/common/gin_converters/callback_converter.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_natives_code_cache.h"
@@ -65,13 +64,14 @@ v8::MaybeLocal<v8::Value> CompileAndCall(
       context, v8::Null(isolate), arguments->size(), arguments->data());
 
   // This will only be caught when something has gone terrible wrong as all
-  // electron scripts are wrapped in a try {} catch {} by webpack
-  if (try_catch.HasCaught()) {
+  // electron scripts are wrapped in a try {} catch {} by
+  // build/bundle/bundle.mjs. Termination is not: it means the environment is
+  // being torn down while the script runs, e.g. a Worker that is stopped, or
+  // whose process exits, before it has finished bootstrapping.
+  if (try_catch.HasCaught() && !try_catch.HasTerminated()) {
     std::string msg = "no error message";
     if (!try_catch.Message().IsEmpty()) {
       gin::ConvertFromV8(isolate, try_catch.Message()->Get(), &msg);
-    } else if (try_catch.HasTerminated()) {
-      msg = "script execution has been terminated";
     }
     LOG(ERROR) << "CompileAndCall failed to evaluate electron script (" << id
                << "): " << msg;
@@ -97,13 +97,15 @@ void InstallProcessCodeCache() {
 
 void EmitWarning(const std::string_view warning_msg,
                  const std::string_view warning_type) {
-  EmitWarning(JavascriptEnvironment::GetIsolate(), warning_msg, warning_type);
+  // Reachable from renderers, where there is no JavascriptEnvironment.
+  EmitWarning(v8::Isolate::TryGetCurrent(), warning_msg, warning_type);
 }
 
 void EmitWarning(v8::Isolate* isolate,
                  const std::string_view warning_msg,
                  const std::string_view warning_type) {
-  node::Environment* env = node::Environment::GetCurrent(isolate);
+  node::Environment* env =
+      isolate ? node::Environment::GetCurrent(isolate) : nullptr;
   if (!env) {
     // No Node.js environment available, fall back to console logging.
     LOG(WARNING) << "[" << warning_type << "] " << warning_msg;
@@ -114,14 +116,15 @@ void EmitWarning(v8::Isolate* isolate,
 
 void EmitDeprecationWarning(const std::string_view warning_msg,
                             const std::string_view deprecation_code) {
-  EmitDeprecationWarning(JavascriptEnvironment::GetIsolate(), warning_msg,
+  EmitDeprecationWarning(v8::Isolate::TryGetCurrent(), warning_msg,
                          deprecation_code);
 }
 
 void EmitDeprecationWarning(v8::Isolate* isolate,
                             const std::string_view warning_msg,
                             const std::string_view deprecation_code) {
-  node::Environment* env = node::Environment::GetCurrent(isolate);
+  node::Environment* env =
+      isolate ? node::Environment::GetCurrent(isolate) : nullptr;
   if (!env) {
     // No Node.js environment available, fall back to console logging.
     LOG(WARNING) << "[DeprecationWarning] " << warning_msg
@@ -196,7 +199,7 @@ v8::Local<v8::Object> CreateAbortController(v8::Isolate* isolate) {
 }
 
 ExplicitMicrotasksScope::ExplicitMicrotasksScope(v8::MicrotaskQueue* queue)
-    : microtask_queue_(queue), original_policy_(queue->microtasks_policy()) {
+    : microtask_queue_(queue), original_policy_(queue->GetMicrotasksPolicy()) {
   // Browser-like processes already run with kExplicit, nested run loops
   // included. Renderers can get here from inside script (a frame's environment
   // freed by element.remove()); explicit checkpoints are then no-ops until the
@@ -204,11 +207,11 @@ ExplicitMicrotasksScope::ExplicitMicrotasksScope(v8::MicrotaskQueue* queue)
   if (electron::IsBrowserProcess() || electron::IsUtilityProcess())
     DCHECK_EQ(original_policy_, v8::MicrotasksPolicy::kExplicit);
 
-  microtask_queue_->set_microtasks_policy(v8::MicrotasksPolicy::kExplicit);
+  microtask_queue_->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
 }
 
 ExplicitMicrotasksScope::~ExplicitMicrotasksScope() {
-  microtask_queue_->set_microtasks_policy(original_policy_);
+  microtask_queue_->SetMicrotasksPolicy(original_policy_);
 }
 
 }  // namespace electron::util

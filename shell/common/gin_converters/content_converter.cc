@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "base/containers/fixed_flat_map.h"
+#include "base/notreached.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/permission_result.h"
@@ -64,25 +65,6 @@ bool Converter<ui::mojom::MenuSourceType>::FromV8(
     v8::Local<v8::Value> val,
     ui::mojom::MenuSourceType* out) {
   return FromV8WithLookup(isolate, val, MenuSourceTypes, out);
-}
-
-// static
-v8::Local<v8::Value> Converter<blink::mojom::MenuItem::Type>::ToV8(
-    v8::Isolate* isolate,
-    const blink::mojom::MenuItem::Type& val) {
-  switch (val) {
-    case blink::mojom::MenuItem::Type::kCheckableOption:
-      return StringToV8(isolate, "checkbox");
-    case blink::mojom::MenuItem::Type::kGroup:
-      return StringToV8(isolate, "radio");
-    case blink::mojom::MenuItem::Type::kSeparator:
-      return StringToV8(isolate, "separator");
-    case blink::mojom::MenuItem::Type::kSubMenu:
-      return StringToV8(isolate, "submenu");
-    case blink::mojom::MenuItem::Type::kOption:
-    default:
-      return StringToV8(isolate, "normal");
-  }
 }
 
 // static
@@ -216,8 +198,6 @@ v8::Local<v8::Value> Converter<blink::PermissionType>::ToV8(
       return StringToV8(isolate, "window-management");
     case blink::PermissionType::DISPLAY_CAPTURE:
       return StringToV8(isolate, "display-capture");
-    case blink::PermissionType::TOP_LEVEL_STORAGE_ACCESS:
-      return StringToV8(isolate, "top-level-storage-access");
     case blink::PermissionType::CAPTURED_SURFACE_CONTROL:
       return StringToV8(isolate, "captured-surface-control");
     case blink::PermissionType::SMART_CARD:
@@ -236,28 +216,38 @@ v8::Local<v8::Value> Converter<blink::PermissionType>::ToV8(
       return StringToV8(isolate, "loopback-network");
     case blink::PermissionType::GEOLOCATION_APPROXIMATE:
       return StringToV8(isolate, "geolocation-approximate");
-
-    // Permissions added by Electron
-    case blink::PermissionType::DEPRECATED_SYNC_CLIPBOARD_READ:
-      return StringToV8(isolate, "deprecated-sync-clipboard-read");
-    case blink::PermissionType::FILE_SYSTEM:
-      return StringToV8(isolate, "fileSystem");
-    case blink::PermissionType::ELECTRON_FULLSCREEN:
-      return StringToV8(isolate, "fullscreen");
-    case blink::PermissionType::HID:
-      return StringToV8(isolate, "hid");
-    case blink::PermissionType::OPEN_EXTERNAL:
-      return StringToV8(isolate, "openExternal");
-    case blink::PermissionType::SERIAL:
-      return StringToV8(isolate, "serial");
-    case blink::PermissionType::USB:
-      return StringToV8(isolate, "usb");
-
+    case blink::PermissionType::PUBLIC_KEY_CREDENTIALS_REMOTE_CLIENT_DATA_JSON:
+      return StringToV8(isolate,
+                        "publickey-credentials-remote-client-data-json");
     case blink::PermissionType::NUM:
       break;
   }
 
   return StringToV8(isolate, "unknown");
+}
+
+// static
+v8::Local<v8::Value> Converter<electron::PermissionType>::ToV8(
+    v8::Isolate* isolate,
+    const electron::PermissionType& val) {
+  if (const auto* blink_type = std::get_if<blink::PermissionType>(&val)) {
+    return Converter<blink::PermissionType>::ToV8(isolate, *blink_type);
+  }
+  switch (std::get<electron::ElectronPermissionType>(val)) {
+    case electron::ElectronPermissionType::kFileSystem:
+      return StringToV8(isolate, "fileSystem");
+    case electron::ElectronPermissionType::kFullscreen:
+      return StringToV8(isolate, "fullscreen");
+    case electron::ElectronPermissionType::kHid:
+      return StringToV8(isolate, "hid");
+    case electron::ElectronPermissionType::kOpenExternal:
+      return StringToV8(isolate, "openExternal");
+    case electron::ElectronPermissionType::kSerial:
+      return StringToV8(isolate, "serial");
+    case electron::ElectronPermissionType::kUsb:
+      return StringToV8(isolate, "usb");
+  }
+  NOTREACHED();
 }
 
 // static
@@ -279,7 +269,11 @@ v8::Local<v8::Value> Converter<content::WebContents*>::ToV8(
     content::WebContents* val) {
   if (!val)
     return v8::Null(isolate);
-  return electron::api::WebContents::FromOrCreate(isolate, val).ToV8();
+  auto* contents = electron::api::WebContents::FromOrCreate(isolate, val);
+  v8::Local<v8::Object> wrapper;
+  if (!contents || !contents->GetWrapper(isolate).ToLocal(&wrapper))
+    return v8::Null(isolate);
+  return wrapper;
 }
 
 // static

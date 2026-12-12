@@ -15,10 +15,10 @@ Note that we also need to manually update embedder's
 `api::WebContents::IsFullscreenForTabOrPending` value.
 
 diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
-index 435aa072566627c6a90f62bdb2cbac059e38f858..27aa2dd1baa966f210dcae6ef646ebda0a8d9fac 100644
+index 3cbff8052b15a51186902c4b2df61331f7d204f7..f1855bdeb8f738dbc12e7037f357da2ede79f52a 100644
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -9607,6 +9607,17 @@ void RenderFrameHostImpl::EnterFullscreen(
+@@ -10185,6 +10185,17 @@ void RenderFrameHostImpl::EnterFullscreen(
      }
    }
  
@@ -33,14 +33,14 @@ index 435aa072566627c6a90f62bdb2cbac059e38f858..27aa2dd1baa966f210dcae6ef646ebda
 +    }
 +  }
 +
-   // Focus the window if another frame may have delegated the capability.
-   if (had_fullscreen_token && !GetView()->HasFocus()) {
-     GetView()->Focus();
+   // Focusing the window and entering fullscreen mode below run embedder code
+   // that can destroy this object. For example, focusing the window
+   // synchronously notifies window activation observers, which can end up
 diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
-index 4564bf7951d4672ecf153cc2351bc96252a92348..6d86b087720d114e354ee468ce9f6a5fcf52e145 100644
+index 160ff36b6c9fdd84d929d968ef931db2d66c4459..3aff90a98bdc8f3bf74b3b61f12ebed9897053ce 100644
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
-@@ -4733,21 +4733,25 @@ KeyboardEventProcessingResult WebContentsImpl::PreHandleKeyboardEvent(
+@@ -5001,21 +5001,28 @@ KeyboardEventProcessingResult WebContentsImpl::PreHandleKeyboardEvent(
      const input::NativeWebKeyboardEvent& event) {
    OPTIONAL_TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("content.verbose"),
                          "WebContentsImpl::PreHandleKeyboardEvent");
@@ -66,11 +66,14 @@ index 4564bf7951d4672ecf153cc2351bc96252a92348..6d86b087720d114e354ee468ce9f6a5f
 +    if (handled == KeyboardEventProcessingResult::HANDLED)
 +       return KeyboardEventProcessingResult::HANDLED;
 +
-+    // When an inner WebContents has focus and is fullscreen, traverse through
-+    // containing webcontents to any that may handle the escape key.
-+    while (auto* outer_web_contents = GetOuterWebContents()) {
-+      auto result = outer_web_contents->PreHandleKeyboardEvent(event);
-+      if (result == KeyboardEventProcessingResult::HANDLED) {
++    // When an inner WebContents has focus and is fullscreen, offer <esc> to
++    // each containing WebContents' delegate so an embedder can leave
++    // fullscreen.
++    for (auto* outer = GetOuterWebContents(); outer;
++         outer = outer->GetOuterWebContents()) {
++      if (outer->delegate_ &&
++          outer->delegate_->PreHandleKeyboardEvent(outer, event) ==
++              KeyboardEventProcessingResult::HANDLED) {
 +        return KeyboardEventProcessingResult::HANDLED;
 +      }
 +    }
@@ -79,12 +82,12 @@ index 4564bf7951d4672ecf153cc2351bc96252a92348..6d86b087720d114e354ee468ce9f6a5f
 +  return handled;
  }
  
- bool WebContentsImpl::HandleMouseEvent(const blink::WebMouseEvent& event) {
+ bool WebContentsImpl::PreHandleMouseEvent(const blink::WebMouseEvent& event) {
 diff --git a/third_party/blink/renderer/core/fullscreen/fullscreen.cc b/third_party/blink/renderer/core/fullscreen/fullscreen.cc
-index eac4cc103a8276e7d6c37c11a788579a1d052b9e..f6700361d848021d423983a8f2b65f4a5ea8c4ef 100644
+index f494c85f8d4f601d3af8ffd6563dda2c442224de..01ce17cbabf2d7e7f9d1131495a1b044eb11e18b 100644
 --- a/third_party/blink/renderer/core/fullscreen/fullscreen.cc
 +++ b/third_party/blink/renderer/core/fullscreen/fullscreen.cc
-@@ -106,7 +106,6 @@ void FullscreenElementChanged(Document& document,
+@@ -110,7 +110,6 @@ void FullscreenElementChanged(Document& document,
      // is the iframe element for the out-of-process frame that contains the
      // fullscreen element. Hence, it must match :-webkit-full-screen-ancestor.
      if (new_request_type & FullscreenRequestType::kForCrossProcessDescendant) {

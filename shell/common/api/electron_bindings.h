@@ -8,7 +8,8 @@
 #include <list>
 #include <memory>
 
-#include "base/process/process_metrics.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom-forward.h"
 #include "shell/common/node_bindings.h"
 #include "shell/common/uv_includes.h"
@@ -50,8 +51,7 @@ class ElectronBindings {
   void EnvironmentDestroyed(node::Environment* env);
 
   static void BindProcess(v8::Isolate* isolate,
-                          gin_helper::Dictionary* process,
-                          base::ProcessMetrics* metrics);
+                          gin_helper::Dictionary* process);
 
   static void Crash();
 
@@ -68,8 +68,7 @@ class ElectronBindings {
   static v8::Local<v8::Value> GetSystemMemoryInfo(v8::Isolate* isolate);
   static v8::Local<v8::Promise> GetProcessMemoryInfo(v8::Isolate* isolate);
   static v8::Local<v8::Value> GetBlinkMemoryInfo(v8::Isolate* isolate);
-  static v8::Local<v8::Value> GetCPUUsage(base::ProcessMetrics* metrics,
-                                          v8::Isolate* isolate);
+  static v8::Local<v8::Value> GetCPUUsage(v8::Isolate* isolate);
   static bool TakeHeapSnapshot(v8::Isolate* isolate,
                                const base::FilePath& file_path);
 
@@ -78,8 +77,12 @@ class ElectronBindings {
   static void OnCallNextTick(uv_async_t* handle);
 
   UvHandle<uv_async_t> call_next_tick_async_;
-  std::list<node::Environment*> pending_next_ticks_;
-  std::unique_ptr<base::ProcessMetrics> metrics_;
+  std::list<raw_ptr<node::Environment>> pending_next_ticks_;
+
+  // A subframe's ElectronBindings is freed with the frame, but the
+  // activateUvLoop function BindTo() installs can outlive it, so it holds a
+  // weak reference.
+  base::WeakPtrFactory<ElectronBindings> weak_factory_{this};
 };
 
 }  // namespace electron

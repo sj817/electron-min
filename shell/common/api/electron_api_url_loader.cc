@@ -30,19 +30,17 @@
 #include "net/base/net_errors.h"
 #include "net/http/http_util.h"
 #include "net/url_request/redirect_util.h"
-#include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/cpp/simple_url_loader_stream_consumer.h"
 #include "services/network/public/cpp/url_util.h"
-#include "services/network/public/cpp/wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/chunked_data_pipe_getter.mojom.h"
 #include "services/network/public/mojom/http_raw_headers.mojom.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
 #include "shell/browser/api/electron_api_session.h"
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/javascript_environment.h"
-#include "shell/browser/net/asar/asar_url_loader_factory.h"
 #include "shell/browser/net/client_certificate_responder_delegate.h"
 #include "shell/browser/net/proxying_url_loader_factory.h"
 #include "shell/browser/protocol_registry.h"
@@ -52,6 +50,7 @@
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/promise.h"
 #include "shell/common/gin_helper/self_keep_alive.h"
+#include "shell/common/gin_helper/weak_persistent.h"
 #include "shell/common/gin_helper/wrappable_pointer_tags.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/process_util.h"
@@ -171,6 +170,7 @@ class BufferDataSource : public mojo::DataPipeProducer::DataSource {
     tgt.first(n_copied).copy_from(src.first(n_copied));
     return ReadResult{.bytes_read = n_copied};
   }
+  bool MayInspectReadBuffer() const override { return false; }
 
   std::vector<char> buffer_;
 };
@@ -257,6 +257,12 @@ class JSChunkedDataPipeGetter final
       // Drop the handle on the floor.
       return;
     }
+    if (data_producer_) {
+      // The network stack wants the body again (e.g. a 307/308 redirect or a
+      // retry) but a JS stream cannot be replayed; fail the upload instead.
+      Abort();
+      return;
+    }
     data_producer_ = std::make_unique<mojo::DataPipeProducer>(std::move(pipe));
 
     v8::HandleScope handle_scope(isolate_);
@@ -294,9 +300,7 @@ class JSChunkedDataPipeGetter final
     data_producer_->Write(
         std::make_unique<BufferDataSource>(buffer),
         base::BindOnce(&JSChunkedDataPipeGetter::OnWriteChunkComplete,
-                       // We're OK to use Unretained here because we own
-                       // |data_producer_|.
-                       base::Unretained(this)));
+                       gin_helper::WrapWeakPersistent(this)));
     return handle;
   }
 
@@ -314,11 +318,11 @@ class JSChunkedDataPipeGetter final
     }
   }
 
-  // TODO(nornagon): accept a net error here to allow the data provider to
-  // cancel the request with an error.
+  // TODO(nornagon): allow the data provider to cancel the request with an
+  // error by passing std::nullopt here.
   void Done() {
     if (size_callback_) {
-      std::move(size_callback_).Run(net::OK, bytes_written_);
+      std::move(size_callback_).Run(bytes_written_);
       Finished();
     }
   }
@@ -413,6 +417,7 @@ class SimpleURLLoaderClient final
       int32_t request_id,
       const GURL& url,
       bool first_auth_attempt,
+      bool do_not_prompt_for_login,
       const net::AuthChallengeInfo& auth_info,
       const scoped_refptr<net::HttpResponseHeaders>& head_headers,
       mojo::PendingRemote<network::mojom::AuthChallengeResponder>
@@ -455,6 +460,8 @@ class SimpleURLLoaderClient final
 
   void OnClearSiteData(
       const GURL& url,
+      const std::optional<net::SchemefulSite>& top_level_site,
+      const std::optional<base::UnguessableToken>& nonce,
       const std::string& header_value,
       int32_t load_flags,
       const std::optional<net::CookiePartitionKey>& cookie_partition_key,
@@ -647,23 +654,12 @@ SimpleURLLoaderWrapper::GetURLLoaderFactoryForURL(const GURL& url) {
     const auto* const protocol_registry =
         ProtocolRegistry::FromBrowserContext(browser_context_);
 
-    if (const auto* const protocol_handler =
-            protocol_registry->FindRegistered(scheme)) {
-      return browser_context_->InterceptURLLoaderFactory(
-          network::SharedURLLoaderFactory::Create(
-              std::make_unique<network::WrapperPendingSharedURLLoaderFactory>(
-                  ElectronURLLoaderFactory::Create(
-                      protocol_handler->first, protocol_handler->second,
-                      browser_context_->GetWeakPtr()))));
-    }
+    if (auto factory = protocol_registry->CreateRegisteredFactory(scheme))
+      return browser_context_->InterceptURLLoaderFactory(std::move(factory));
   }
 
-  if (url.SchemeIsFile()) {
-    return browser_context_->InterceptURLLoaderFactory(
-        network::SharedURLLoaderFactory::Create(
-            std::make_unique<network::WrapperPendingSharedURLLoaderFactory>(
-                AsarURLLoaderFactory::Create())));
-  }
+  if (url.SchemeIsFile())
+    return browser_context_->GetFileURLLoaderFactory();
 
   return browser_context_->GetURLLoaderFactory();
 }
@@ -741,9 +737,7 @@ SimpleURLLoaderWrapper* SimpleURLLoaderWrapper::Create(gin::Arguments* args) {
       request->destination = iter->second;
   }
 
-  if (base::FeatureList::IsEnabled(
-          network::features::kRestrictFrameDestinationsToNavigate) &&
-      (request->destination == network::mojom::RequestDestination::kDocument ||
+  if ((request->destination == network::mojom::RequestDestination::kDocument ||
        request->destination == network::mojom::RequestDestination::kFrame ||
        request->destination == network::mojom::RequestDestination::kIframe ||
        request->destination ==
@@ -1104,7 +1098,8 @@ void SimpleURLLoaderWrapper::OnRedirect(
   // See if navigation network isolation key needs to be updated.
   request_->trusted_params->isolation_info =
       request_->trusted_params->isolation_info.CreateForRedirect(
-          url::Origin::Create(request_->url));
+          url::Origin::Create(request_->url),
+          request_->update_first_party_url_on_redirect);
 
   request_->referrer = GURL(redirect_info.new_referrer);
   request_->referrer_policy = redirect_info.new_referrer_policy;

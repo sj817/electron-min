@@ -11,10 +11,10 @@ For resolving complex conflict please pin @reitowo
 For more reason please see: https://crrev.com/c/5465148
 
 diff --git a/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
-index 78bae674bb15266927ac54740de534156b3bf2a0..a048ad760c3b5d75ba3329434e52943afe2cfa53 100644
+index 0f055ee22a3acbc562ee6c58366a66fb23ab7302..d79a353f67a737522c9ce13ee28a4618ece3655a 100644
 --- a/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
 +++ b/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
-@@ -372,7 +372,8 @@ gfx::GpuMemoryBufferHandle D3DImageBackingFactory::CreateGpuMemoryBufferHandle(
+@@ -436,7 +436,8 @@ gfx::GpuMemoryBufferHandle D3DImageBackingFactory::CreateGpuMemoryBufferHandle(
    // so make sure that the usage is one that we support.
    DCHECK(usage == gfx::BufferUsage::GPU_READ ||
           usage == gfx::BufferUsage::SCANOUT ||
@@ -23,23 +23,24 @@ index 78bae674bb15266927ac54740de534156b3bf2a0..a048ad760c3b5d75ba3329434e52943a
 +         usage == gfx::BufferUsage::SCANOUT_VEA_CPU_READ)
        << "Incorrect usage, usage=" << gfx::BufferUsageToString(usage);
  
-   D3D11_TEXTURE2D_DESC desc = {
-@@ -386,7 +387,9 @@ gfx::GpuMemoryBufferHandle D3DImageBackingFactory::CreateGpuMemoryBufferHandle(
-       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-       0,
-       D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
--          D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX};
-+          static_cast<UINT>(usage == gfx::BufferUsage::SCANOUT_VEA_CPU_READ
-+                                ? D3D11_RESOURCE_MISC_SHARED
-+                                : D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)};
+   // Packed YUV formats cannot be bound as render targets.
+@@ -455,7 +456,10 @@ gfx::GpuMemoryBufferHandle D3DImageBackingFactory::CreateGpuMemoryBufferHandle(
+                                bind_flags,
+                                0,
+                                D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+-                                   D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX};
++                                   static_cast<UINT>(
++                                       usage == gfx::BufferUsage::SCANOUT_VEA_CPU_READ
++                                           ? D3D11_RESOURCE_MISC_SHARED
++                                           : D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)};
  
    Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_texture;
  
-diff --git a/media/video/renderable_mappable_shared_image_video_frame_pool.cc b/media/video/renderable_mappable_shared_image_video_frame_pool.cc
-index 831725ed249a80ea6033702ff91a37a23e8a24d4..02d9e89d7913971b06c6f498dc192f34a588281e 100644
---- a/media/video/renderable_mappable_shared_image_video_frame_pool.cc
-+++ b/media/video/renderable_mappable_shared_image_video_frame_pool.cc
-@@ -212,6 +212,24 @@ bool FrameResources::Initialize(VideoPixelFormat format,
+diff --git a/media/gfx/renderable_mappable_shared_image_video_frame_pool.cc b/media/gfx/renderable_mappable_shared_image_video_frame_pool.cc
+index 9879f9c49ba5ed07c2a97060a89c6b1d6cae87c5..b464662dea81de5f10ac6599af39d35b040f04f1 100644
+--- a/media/gfx/renderable_mappable_shared_image_video_frame_pool.cc
++++ b/media/gfx/renderable_mappable_shared_image_video_frame_pool.cc
+@@ -229,6 +229,24 @@ bool FrameResources::Initialize(VideoPixelFormat format,
    const gfx::Size coded_size =
        GetCodedSizeForVideoPixelFormat(format, visible_size_);
  
@@ -63,4 +64,4 @@ index 831725ed249a80ea6033702ff91a37a23e8a24d4..02d9e89d7913971b06c6f498dc192f34
 +
    gpu::SharedImageUsageSet usage =
  #if BUILDFLAG(IS_MAC)
-       gpu::SHARED_IMAGE_USAGE_MACOS_VIDEO_TOOLBOX |
+       gpu::SHARED_IMAGE_USAGE_VIDEO_ENCODE_ACCELERATOR |

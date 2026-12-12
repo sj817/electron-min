@@ -32,7 +32,6 @@
 #include "electron/fuses.h"
 #include "electron/mas.h"
 #include "gin/per_context_data.h"
-#include "gin/per_isolate_data.h"
 #include "shell/browser/api/electron_api_app.h"
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/electron_command_line.h"
@@ -46,7 +45,6 @@
 #include "shell/common/mac/main_application_bundle.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
-#include "shell/common/options_switches.h"
 #include "shell/common/platform_util.h"
 #include "shell/common/process_util.h"
 #include "shell/common/world_ids.h"
@@ -73,6 +71,7 @@
   V(electron_browser_desktop_capturer)    \
   V(electron_browser_dialog)              \
   V(electron_browser_event_emitter)       \
+  V(electron_browser_ipc_dispatch)        \
   V(electron_browser_global_shortcut)     \
   V(electron_browser_image_view)          \
   V(electron_browser_in_app_purchase)     \
@@ -84,7 +83,6 @@
   V(electron_browser_power_monitor)       \
   V(electron_browser_power_save_blocker)  \
   V(electron_browser_protocol)            \
-  V(electron_browser_printing)            \
   V(electron_browser_push_notifications)  \
   V(electron_browser_safe_storage)        \
   V(electron_browser_service_worker_main) \
@@ -108,7 +106,7 @@
   V(electron_common_asar)             \
   V(electron_common_command_line)     \
   V(electron_common_crashpad_support) \
-  V(electron_common_environment)      \
+  V(electron_common_events)           \
   V(electron_common_features)         \
   V(electron_common_native_image)     \
   V(electron_common_shared_texture)   \
@@ -431,7 +429,6 @@ bool IsAllowedOption(const std::string_view option) {
           "--inspect-publish-uid",
           "--experimental-network-inspection",
           "--experimental-inspector-network-resource",
-          "--experimental-transform-types",
       });
 
   // This should be aligned with what's possible to set via the process object.
@@ -527,8 +524,6 @@ void SetNodeOptions(base::Environment* env) {
 
 namespace electron {
 
-namespace {
-
 base::FilePath GetResourcesPath() {
 #if BUILDFLAG(IS_MAC)
   return MainApplicationBundlePath().Append("Contents").Append("Resources");
@@ -539,7 +534,6 @@ base::FilePath GetResourcesPath() {
   return assets_path.Append(FILE_PATH_LITERAL("resources"));
 #endif
 }
-}  // namespace
 
 NodeBindings::NodeBindings(BrowserEnvironment browser_env, uv_loop_t* loop)
     : browser_env_{browser_env},
@@ -602,6 +596,7 @@ void NodeBindings::StopPolling() {
   // Allow PrepareEmbedThread + StartPolling to restart.
   embed_closed_ = false;
   initialized_ = false;
+  ++polling_generation_;
 }
 
 void NodeBindings::RegisterBuiltinBindings() {
@@ -675,15 +670,17 @@ std::vector<std::string> NodeBindings::ParseNodeCliFlags() {
       args.push_back(option);
   }
 
-  // Node's setupEventsource() in lib/internal/process/pre_execution.js
-  // deletes globalThis.EventSource when --experimental-eventsource is not
-  // set, and unlike its sibling setup functions it does not check
-  // noBrowserGlobals. Pass the flag so Blink's EventSource is left alone;
-  // Node's own undici EventSource is never installed under
-  // kNoBrowserGlobals so there is no conflict.
+  // Node's setupEventsource() and removeWebWorkersIfDisabled() in
+  // lib/internal/process/pre_execution.js delete globalThis.EventSource and
+  // globalThis.Worker when --experimental-eventsource and
+  // --experimental-web-worker are not set, and unlike their sibling setup
+  // functions they do not check noBrowserGlobals. Pass the flags so Blink's
+  // EventSource and Worker are left alone; Node's own EventSource and Worker
+  // are never installed under kNoBrowserGlobals so there is no conflict.
   if (browser_env_ == BrowserEnvironment::kRenderer ||
       browser_env_ == BrowserEnvironment::kWorker) {
     args.push_back("--experimental-eventsource");
+    args.push_back("--experimental-web-worker");
   }
 
   return args;
@@ -737,18 +734,11 @@ void NodeBindings::Initialize(v8::Isolate* const isolate,
   if (!fuses::IsNodeOptionsEnabled())
     process_flags |= node::ProcessInitializationFlags::kDisableNodeOptionsEnv;
 
-  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-  if (command_line->HasSwitch(switches::kNoStdioInit)) {
-    process_flags |= node::ProcessInitializationFlags::kNoStdioInitialization;
-  } else {
 #if BUILDFLAG(IS_WIN)
-    if (!platform_util::IsNulDeviceEnabled()) {
-      LOG(FATAL) << "Unable to open nul device needed for initialization,"
-                    "aborting startup. As a workaround, try starting with --"
-                 << switches::kNoStdioInit;
-    }
+  // Node.js aborts when it cannot replace missing stdio handles with NUL.
+  if (!platform_util::IsNulDeviceEnabled())
+    process_flags |= node::ProcessInitializationFlags::kNoStdioInitialization;
 #endif
-  }
 
   std::shared_ptr<node::InitializationResult> result =
       node::InitializeOncePerProcess(
@@ -762,11 +752,10 @@ void NodeBindings::Initialize(v8::Isolate* const isolate,
     exit(result->exit_code());
 
 #if BUILDFLAG(IS_WIN)
-  // uv_init overrides error mode to suppress the default crash dialog, bring
-  // it back if user wants to show it.
-  if (browser_env_ == BrowserEnvironment::kBrowser ||
-      env->HasVar("ELECTRON_DEFAULT_ERROR_MODE"))
-    SetErrorMode(GetErrorMode() & ~SEM_NOGPFAULTERRORBOX);
+  // libuv sets SEM_NOGPFAULTERRORBOX, which stops Windows Error Reporting
+  // from handling crashes that bypass crashpad's in-process handler (see
+  // electron_wer.dll). Clear it in every process type, as Chromium does.
+  SetErrorMode(GetErrorMode() & ~SEM_NOGPFAULTERRORBOX);
 #endif
 
   g_is_initialized = true;
@@ -804,9 +793,6 @@ void NodeBindings::SetUpIsolate(v8::Isolate* const isolate) {
       browser_env_ == BrowserEnvironment::kUtility) {
     // Node.js requires that microtask checkpoints be explicitly invoked.
     is.policy = v8::MicrotasksPolicy::kExplicit;
-    // node::CreateEnvironment already added Node's listener if it built the
-    // environment from the Node snapshot; keep exactly one.
-    isolate->RemoveMessageListeners(node::errors::PerIsolateMessageListener);
   } else {
     // Blink expects the microtasks policy to be kScoped, but Node.js expects it
     // to be kExplicit. In the renderer, there can be many contexts within the
@@ -865,30 +851,9 @@ std::shared_ptr<node::Environment> NodeBindings::CreateEnvironment(
   std::unique_ptr<gin::ContextHolder> gin_context_holder;
   auto set_up_context = [&](v8::Local<v8::Context> ctx,
                             node::IsolateData* iso_data) {
-    if (browser_env_ == BrowserEnvironment::kBrowser) {
-      const std::vector<std::string> search_paths = {"app.asar", "app",
-                                                     "default_app.asar"};
-      const std::vector<std::string> app_asar_search_paths = {"app.asar"};
-      ctx->Global()->SetPrivate(
-          ctx,
-          v8::Private::ForApi(
-              isolate,
-              gin::ConvertToV8(isolate, "appSearchPaths").As<v8::String>()),
-          gin::ConvertToV8(isolate,
-                           electron::fuses::IsOnlyLoadAppFromAsarEnabled()
-                               ? app_asar_search_paths
-                               : search_paths));
-      ctx->Global()->SetPrivate(
-          ctx,
-          v8::Private::ForApi(
-              isolate, gin::ConvertToV8(isolate, "appSearchPathsOnlyLoadASAR")
-                           .As<v8::String>()),
-          gin::ConvertToV8(isolate,
-                           electron::fuses::IsOnlyLoadAppFromAsarEnabled()));
-    }
-    ctx->SetAlignedPointerInEmbedderData(kElectronContextEmbedderDataIndex,
-                                         static_cast<void*>(iso_data),
-                                         v8::kEmbedderDataTypeTagDefault);
+    ctx->SetAlignedPointerInEmbedderDataV2(kElectronContextEmbedderDataIndex,
+                                           static_cast<void*>(iso_data),
+                                           v8::kEmbedderDataTypeTagDefault);
     if (!gin::PerContextData::From(ctx)) {
       gin_context_holder = std::make_unique<gin::ContextHolder>(isolate);
       gin_context_holder->SetContext(ctx);
@@ -897,10 +862,9 @@ std::shared_ptr<node::Environment> NodeBindings::CreateEnvironment(
 
   // The Node startup snapshot's per-isolate data (templates, primordials)
   // is fed to CreateIsolateData so the bootstrap is deserialized.
-  auto snapshot_wrapper = from_snapshot
-                              ? node::SnapshotBuilder::GetEmbeddedSnapshotData()
-                                    ->AsEmbedderWrapper()
-                              : node::EmbedderSnapshotData::Pointer{};
+  auto snapshot_wrapper =
+      from_snapshot ? node::EmbedderSnapshotData::BuiltinSnapshotData()
+                    : node::EmbedderSnapshotData::Pointer{};
   auto* isolate_data =
       node::CreateIsolateData(isolate, uv_loop_, platform,
                               /*allocator=*/nullptr, snapshot_wrapper.get());
@@ -910,10 +874,14 @@ std::shared_ptr<node::Environment> NodeBindings::CreateEnvironment(
     set_up_context(context, isolate_data);
   }
 
-  uint64_t env_flags = node::EnvironmentFlags::kDefaultFlags |
-                       node::EnvironmentFlags::kHideConsoleWindows |
-                       node::EnvironmentFlags::kNoGlobalSearchPaths |
-                       node::EnvironmentFlags::kNoRegisterESMLoader;
+  // Electron exposes its own built-in modules through process._linkedBinding(),
+  // so exempt linked bindings from the permission model's --allow-addons gate.
+  uint64_t env_flags =
+      node::EnvironmentFlags::kDefaultFlags |
+      node::EnvironmentFlags::kHideConsoleWindows |
+      node::EnvironmentFlags::kNoGlobalSearchPaths |
+      node::EnvironmentFlags::kNoRegisterESMLoader |
+      node::EnvironmentFlags::kNoAddonPermissionForLinkedBindings;
 
   if (browser_env_ == BrowserEnvironment::kRenderer ||
       browser_env_ == BrowserEnvironment::kWorker) {
@@ -967,7 +935,7 @@ std::shared_ptr<node::Environment> NodeBindings::CreateEnvironment(
   if (browser_env_ == BrowserEnvironment::kBrowser ||
       browser_env_ == BrowserEnvironment::kRenderer) {
     if (on_app_code_ready) {
-      process.SetMethod("appCodeLoaded", std::move(*on_app_code_ready));
+      process.SetMethod("appCodeLoaded", *on_app_code_ready);
     } else {
       process.SetMethod("appCodeLoaded",
                         base::BindRepeating(&NodeBindings::SetAppCodeLoaded,
@@ -984,7 +952,7 @@ std::shared_ptr<node::Environment> NodeBindings::CreateEnvironment(
     // Since we're about to free `isolate_data`, clear that entry
     v8::HandleScope handle_scope{isolate};
     gin_context_holder.reset();
-    context.Get(isolate)->SetAlignedPointerInEmbedderData(
+    context.Get(isolate)->SetAlignedPointerInEmbedderDataV2(
         kElectronContextEmbedderDataIndex, nullptr,
         v8::kEmbedderDataTypeTagDefault);
     context.Reset();
@@ -1133,7 +1101,7 @@ void NodeBindings::StartPolling() {
   task_runner_ = base::SingleThreadTaskRunner::GetCurrentDefault();
 
   // Run uv loop for once to give the uv__io_poll a chance to add all events.
-  UvRunOnce();
+  UvRunOnce(polling_generation_);
 }
 
 void NodeBindings::SetAppCodeLoaded() {
@@ -1167,7 +1135,10 @@ void NodeBindings::JoinAppCode() {
   }
 }
 
-void NodeBindings::UvRunOnce() {
+void NodeBindings::UvRunOnce(uint64_t polling_generation) {
+  if (polling_generation != polling_generation_)
+    return;
+
   node::Environment* env = uv_env();
 
   // When doing navigation without restarting renderer process, it may happen
@@ -1201,14 +1172,18 @@ void NodeBindings::UvRunOnce() {
       base::RunLoop().QuitWhenIdle();  // Quit from uv.
   }
 
+  if (polling_generation != polling_generation_)
+    return;
+
   // Tell the worker thread to continue polling.
   uv_sem_post(&embed_sem_);
 }
 
-void NodeBindings::WakeupMainThread() {
+void NodeBindings::WakeupMainThread(uint64_t polling_generation) {
   DCHECK(task_runner_);
   task_runner_->PostTask(FROM_HERE, base::BindOnce(&NodeBindings::UvRunOnce,
-                                                   weak_factory_.GetWeakPtr()));
+                                                   weak_factory_.GetWeakPtr(),
+                                                   polling_generation));
 }
 
 void NodeBindings::WakeupEmbedThread() {
@@ -1218,6 +1193,7 @@ void NodeBindings::WakeupEmbedThread() {
 // static
 void NodeBindings::EmbedThreadRunner(void* arg) {
   auto* self = static_cast<NodeBindings*>(arg);
+  const uint64_t polling_generation = self->polling_generation_;
 
   while (true) {
     // Wait for the main loop to deal with events.
@@ -1235,7 +1211,7 @@ void NodeBindings::EmbedThreadRunner(void* arg) {
       break;
 
     // Deal with event in main thread.
-    self->WakeupMainThread();
+    self->WakeupMainThread(polling_generation);
   }
 }
 
@@ -1248,18 +1224,6 @@ void OnNodePreload(node::Environment* env,
       env->principal_realm()) {
     return;
   }
-  // A Node.js worker's isolate has no gin::PerIsolateData, so gin never frees
-  // the callback holders created in it. Free them when the environment is torn
-  // down, which happens on the worker's thread after its JavaScript has ended.
-  if (!gin::PerIsolateData::From(env->isolate())) {
-    env->AddCleanupHook(
-        [](void* isolate) {
-          gin_helper::CallbackHolderBase::DisposeAllInIsolateWithoutGin(
-              static_cast<v8::Isolate*>(isolate));
-        },
-        env->isolate());
-  }
-
   // Set custom process properties.
   gin_helper::Dictionary dict(env->isolate(), process.As<v8::Object>());
   dict.SetReadOnly("resourcesPath", GetResourcesPath());

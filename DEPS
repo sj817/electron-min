@@ -2,33 +2,27 @@ gclient_gn_args_from = 'src'
 
 vars = {
   'chromium_version':
-    '155.0.8038.2',
+    '161.0.8214.0',
   'node_version':
-    'v24.20.0',
+    'v26.15.0',
   'nan_version':
-    '5e974e042d7ad72e359e86d29148a7c04ab533df',
+    'a1b4ba8f4bf2f46d2f270dbbb7bc0af482dc3e32',
   'squirrel.mac_version':
-    'fffea30e4a339a7f7d69a3391314b72548d209bd',
+    '5c9e2133c09d6f8e2e3c5a45c5b0ffc00448c58a',
   'reactiveobjc_version':
     '74ab5baccc6f7202c8ac69a8d1e152c29dc1ea76',
   'mantle_version':
     '2a8e2123a3931038179ee06105c9e6ec336b12ea',
   'sparkle_version':
     '79bc9e872948e47877e76f194cb0c8e0412b0b90',
-  'engflow_reclient_configs_version':
-    '955335c30a752e9ef7bff375baab5e0819b6c00d',
-
-  'pyyaml_version': '3.12',
 
   'chromium_git': 'https://chromium.googlesource.com',
   'electron_git': 'https://github.com/electron',
   'nodejs_git': 'https://github.com/nodejs',
-  'yaml_git': 'https://github.com/yaml',
   'squirrel_git': 'https://github.com/Squirrel',
   'reactiveobjc_git': 'https://github.com/ReactiveCocoa',
   'mantle_git': 'https://github.com/Mantle',
   'sparkle_git': 'https://github.com/sparkle-project',
-  'engflow_git': 'https://github.com/EngFlow',
   
   # The path of the sysroots.json file.
   'sysroots_json_path': 'electron/script/sysroots.json',
@@ -48,9 +42,6 @@ vars = {
   # True (and set the pgo_data_path GN arg) to build against Chrome's
   # profiles instead.
   'checkout_pgo_profiles': False,
-
-  # It's only needed to parse the native tests configurations.
-  'checkout_pyyaml': False,
 
   # Can be used to disable the sysroot hooks.
   'install_sysroot': True,
@@ -91,10 +82,6 @@ deps = {
     'url': (Var("nodejs_git")) + '/node.git@' + (Var("node_version")),
     'condition': 'checkout_node and process_deps',
   },
-  'src/third_party/pyyaml': {
-    'url': (Var("yaml_git")) + '/pyyaml.git@' + (Var("pyyaml_version")),
-    'condition': 'checkout_pyyaml and process_deps',
-  },
   'src/third_party/squirrel.mac': {
     'url': Var("squirrel_git") + '/Squirrel.Mac.git@' + Var("squirrel.mac_version"),
     'condition': 'process_deps',
@@ -111,10 +98,6 @@ deps = {
     'url': Var("sparkle_git") + '/Sparkle.git@' + Var("sparkle_version"),
     'condition': 'process_deps',
   },
-  'src/third_party/engflow-reclient-configs': {
-    'url': Var("engflow_git") + '/reclient-configs.git@' + Var("engflow_reclient_configs_version"),
-    'condition': 'process_deps'
-  }
 }
 
 pre_deps_hooks = [
@@ -135,6 +118,16 @@ pre_deps_hooks = [
 ]
 
 hooks = [
+  {
+    'name': 'update_git_excludes',
+    'condition': 'checkout_chromium and process_deps',
+    'pattern': 'src/electron',
+    'action': [
+      'python3',
+      'src/electron/script/update-git-excludes.py',
+      'src',
+    ],
+  },
   {
     'name': 'patch_chromium',
     'condition': '(checkout_chromium and apply_patches) and process_deps',
@@ -163,7 +156,7 @@ hooks = [
     'action': [
       'python3',
       '-c',
-      'import os, subprocess; os.chdir(os.path.join("src", "electron")); subprocess.check_call(["node", ".yarn/releases/yarn-4.12.0.cjs", "install", "--immutable"]);',
+      'import os, subprocess; os.chdir(os.path.join("src", "electron")); subprocess.check_call(["node", ".yarn/releases/yarn-4.18.0.cjs", "install", "--immutable"]);',
     ],
   },
   {

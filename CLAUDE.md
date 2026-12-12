@@ -130,6 +130,18 @@ patches/{target}/*.patch  →  [e sync --3]  →  target repo commits
 - Never change TODO assignees (`TODO(name)` must retain original name)
 - Each patch file includes commit message explaining its purpose
 
+**Minimizing patch shear** (see `docs/development/patches.md#minimizing-patch-shear`):
+
+Craft patches to lower the odds of upstream merge conflicts across Chromium and Node.js rolls:
+
+- Avoid patching upstream when an Electron-side mechanism (subclassing, delegates, GN overrides/deps) works cleanly; be cautious about copying upstream files into `chromium_src/`, since forked copies silently miss upstream fixes instead of failing loudly on roll — prefer a small patch over a forked copy
+- Prefer **new files** over editing upstream files: put new logic in Electron or a new file and leave a minimal call-site or include hook in the upstream file
+- Prefer **fewer hunks** over more hunks
+- Prefer **pure insertions** over modifying existing lines (e.g., append a separate `defines += [...]` block instead of adding a trailing comma to the last item of an upstream list)
+- Anchor hunks at **low-churn boundaries** (`git log` the target file first) rather than inside frequently edited lists or blocks
+- Avoid **intra-stack patch coupling**: do not anchor a new patch's context on lines added by another Electron patch (especially temporary or upstreamed ones) when a nearby upstream anchor exists
+- Keep **upstreamable fixes** in their own small patch rather than bundling them into a permanent Electron-only patch, so they drop cleanly once merged upstream
+
 **Creating/modifying patches:**
 
 1. Make changes in the target repo (e.g., `../` for Chromium)
@@ -164,7 +176,7 @@ If no artifact exists (e.g. the 3-way merge itself failed), fall back to `e sync
 e test                    # Run full test suite
 ```
 
-**Test frameworks:** Mocha, Chai
+**Test frameworks:** vitest (`describe`/`it`/`expect` imported from `vitest`; assertions use its matchers, `expect(x).toBe(y)`, never chai-style `.to.equal` chains)
 
 ## Build Configuration
 
@@ -252,6 +264,18 @@ gh label list --repo electron/electron --search target/ --json name,color --jq '
 - Annotate intentionally untraced owned members that the Blink GC plugin cannot
   understand, such as Mojo remotes and receivers, with `GC_PLUGIN_IGNORE` and a
   specific justification.
+- Put native observer, client, and delegate registrations, native resources,
+  and independent V8 roots such as pending promises on a native peer derived
+  from `NativePeer<Wrapper>` (`shell/browser/native_peer.h`), not on the GC
+  wrapper. The wrapper holds the peer with `NativePeerBase::Deleter`, so peer
+  teardown never runs during sweeping; keep peer destructors inert and do all
+  teardown in `TearDownNative()`, reached only through `Release()`.
+- Native peers reach the wrapper only through `wrapper()`, which returns a
+  stack only borrow that roots the wrapper for the rest of the frame, including
+  across JavaScript and nested run loops. Bind it with `gin::WrapPersistent`
+  only when it must escape the frame. A non-empty borrow proves only
+  reachability, not native liveness. Refuse new native work unless
+  `is_active()`.
 
 **Linting:**
 
@@ -261,6 +285,10 @@ npm run lint:js           # Run oxlint over all JS/TS/MJS sources
 npm run lint:clang-format # C++ formatting
 npm run lint:api-history  # Validate API history YAML blocks in docs
 ```
+
+### API Best Practices
+
+When adding or updating public APIs, be sure to follow the guidance in `docs/development/api-best-practices.md`.
 
 ## Key Files
 

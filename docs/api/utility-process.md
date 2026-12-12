@@ -10,6 +10,13 @@ Process: [Main](../glossary.md#main-process)<br />
 
 ### `utilityProcess.fork(modulePath[, args][, options])`
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 * `modulePath` string - Path to the script that should run as entrypoint in the child process.
 * `args` string[] (optional) - List of string arguments that will be available as `process.argv`
   in the child process.
@@ -69,6 +76,13 @@ Returns [`UtilityProcess`](utility-process.md#class-utilityprocess)
 
 ## Class: UtilityProcess
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 > Instances of the `UtilityProcess` represent the Chromium spawned child process
 > with Node.js integration.
 
@@ -77,6 +91,13 @@ Returns [`UtilityProcess`](utility-process.md#class-utilityprocess)
 ### Instance Methods
 
 #### `child.postMessage(message, [transfer])`
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
 
 * `message` any
 * `transfer` MessagePortMain[] (optional)
@@ -101,15 +122,33 @@ process.parentPort.once('message', (e) => {
 
 #### `child.kill()`
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 Returns `boolean`
 
-Terminates the process gracefully. On POSIX, it uses SIGTERM
-but will ensure the process is reaped on exit. This function returns
-true if the kill is successful, and false otherwise.
+Terminates the process gracefully. On POSIX, it sends `SIGTERM`; on Windows,
+it terminates the process. Like Node's
+[`child_process.kill()`](https://nodejs.org/api/child_process.html#subprocesskillsignal),
+this delivers the signal but does not guarantee that the process exits: a
+child that handles `SIGTERM` decides when, or whether, to exit. On POSIX, the child
+is reaped by Electron once it exits. Returns `true` if the signal was delivered,
+and `false` otherwise.
 
 ### Instance Properties
 
 #### `child.pid`
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
 
 A `Integer | undefined` representing the process identifier (PID) of the child process.
 Until the child process has spawned successfully, the value is `undefined`. When
@@ -134,6 +173,13 @@ child.on('exit', () => {
 
 #### `child.stdout`
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 A `NodeJS.ReadableStream | null` that represents the child process's stdout.
 If the child was spawned with options.stdio\[1] set to anything other than 'pipe', then this will be `null`.
 When the child process exits, then the value is `null` after the `exit` event is emitted.
@@ -149,6 +195,13 @@ child.stdout.on('data', (data) => {
 
 #### `child.stderr`
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 A `NodeJS.ReadableStream | null` that represents the child process's stderr.
 If the child was spawned with options.stdio\[2] set to anything other than 'pipe', then this will be `null`.
 When the child process exits, then the value is `null` after the `exit` event is emitted.
@@ -157,9 +210,23 @@ When the child process exits, then the value is `null` after the `exit` event is
 
 #### Event: 'spawn'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 Emitted once the child process has spawned successfully.
 
 #### Event: 'error' _Experimental_
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/43774
+```
+-->
 
 Returns:
 
@@ -175,6 +242,13 @@ child process terminates.
 
 #### Event: 'exit'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 Returns:
 
 * `code` number - Contains the exit code for
@@ -184,6 +258,13 @@ Emitted after the child process ends.
 
 #### Event: 'message'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34980
+```
+-->
+
 Returns:
 
 * `message` any
@@ -192,8 +273,16 @@ Emitted when the child process sends a message using [`process.parentPort.postMe
 
 #### Event: 'login'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/51279
+```
+-->
+
 Returns:
 
+* `event` Event
 * `authenticationResponseDetails` Object
   * `url` URL
   * `pid` number
@@ -212,8 +301,10 @@ Returns:
 
 Emitted when the utility process encounters an HTTP 401 or 407 authentication challenge, if the
 process was created with both `respondToAuthRequestsFromMainProcess: true` and a `session` option.
-The `callback` should be called with credentials to respond to the challenge. Calling `callback`
-without arguments will cancel the request.
+
+The default behavior is to cancel the authentication. To override this you should prevent the
+default behavior with `event.preventDefault()` and call `callback(username, password)` with the
+credentials. Calling `callback` without arguments will cancel the request.
 
 This behaves the same as the [`login` event on `app`](app.md#event-login) but is scoped to the
 individual utility process instance.
@@ -227,7 +318,8 @@ const child = utilityProcess.fork('./worker.js', [], {
   respondToAuthRequestsFromMainProcess: true
 })
 
-child.on('login', (authenticationResponseDetails, authInfo, callback) => {
+child.on('login', (event, authenticationResponseDetails, authInfo, callback) => {
+  event.preventDefault()
   callback('username', 'password')
 })
 ```

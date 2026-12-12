@@ -11,10 +11,10 @@ PlatformStyle::kAutoSelectFirstMenuItemFromKeyboard
 covers the other views platforms.
 
 diff --git a/ui/views/controls/menu/menu_controller.cc b/ui/views/controls/menu/menu_controller.cc
-index 6a8ca3233d40714d183c67baf12bcbff16f18bdc..18c3e8fdb1697bfb219c8abae881843f08b5beb2 100644
+index c7dcfb237e6520af7758e2406595d64f0310c7bc..7322eb99262c689cda9c62cb96ef2b5426f8e181 100644
 --- a/ui/views/controls/menu/menu_controller.cc
 +++ b/ui/views/controls/menu/menu_controller.cc
-@@ -797,6 +797,22 @@ void MenuController::Run(Widget* parent,
+@@ -1005,6 +1005,22 @@ void MenuController::Run(Widget* parent,
      SetSelection(root, SELECTION_OPEN_SUBMENU | SELECTION_UPDATE_IMMEDIATELY);
    }
  
@@ -37,9 +37,9 @@ index 6a8ca3233d40714d183c67baf12bcbff16f18bdc..18c3e8fdb1697bfb219c8abae881843f
    if (button_controller) {
      pressed_lock_ = button_controller->TakeLock(
          false, ui::LocatedEvent::FromIfValid(event));
-@@ -2684,18 +2700,15 @@ void MenuController::OpenMenuImpl(MenuItemView* item, bool show) {
-     // would be left in should it be allowed to continue.
-     CHECK(weak_this);
+@@ -3391,18 +3407,15 @@ void MenuController::OpenMenuImpl(MenuItemView* item, bool show) {
+       submenu_focus_manager_observations_.AddObservation(focus_manager);
+     }
  
 -    // Figure out if the mouse is under the menu; if so, remember the mouse
 -    // location so we can ignore the first mouse move event(s) with that

@@ -6,28 +6,28 @@ Subject: feat: enable setting aspect ratio to 0
 Make SetAspectRatio accept 0 as valid input, which would reset to null.
 
 diff --git a/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc b/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
-index 634640338e2951d852d9f5df5f7f0e48d97d00e8..46c29b5ab60704b816c6c580b72f7a3498bf18c4 100644
+index 522bebe21044f86f23af006546757c0d4b285cdb..596e74cedcb1e96a932416140ca89a861dd62de0 100644
 --- a/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
 +++ b/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
-@@ -726,7 +726,7 @@ void DesktopWindowTreeHostWin::SetOpacity(float opacity) {
- void DesktopWindowTreeHostWin::SetAspectRatio(
-     const gfx::SizeF& aspect_ratio,
+@@ -776,7 +776,7 @@ void DesktopWindowTreeHostWin::SetAspectRatio(
      const gfx::Size& excluded_margin) {
+   // TODO(crbug.com/586834802): CHECK-exclusion: Convert to a CHECK once we
+   // are confident it won't be triggered.
 -  DCHECK(!aspect_ratio.IsEmpty());
 +  DCHECK_NE(aspect_ratio.height(), 0);
    message_handler_->SetAspectRatio(aspect_ratio.width() / aspect_ratio.height(),
                                     excluded_margin);
  }
 diff --git a/ui/views/win/hwnd_message_handler.cc b/ui/views/win/hwnd_message_handler.cc
-index 42fd0087319f0ce9a15b327b52403607e08d092a..4715a7d9f2e845f9ffc8e84a6d7dc4a9d3483393 100644
+index 97855f65cf89e4390880f4a858d05ed395aa8f56..44fe0f797c1333a65241822e1e97dee4f8c2caa6 100644
 --- a/ui/views/win/hwnd_message_handler.cc
 +++ b/ui/views/win/hwnd_message_handler.cc
-@@ -1119,8 +1119,11 @@ void HWNDMessageHandler::SetFullscreen(bool fullscreen,
+@@ -1210,8 +1210,11 @@ void HWNDMessageHandler::SetFullscreen(bool fullscreen,
  
  void HWNDMessageHandler::SetAspectRatio(float aspect_ratio,
                                          const gfx::Size& excluded_margin) {
 -  // If the aspect ratio is not in the valid range, do nothing.
--  DCHECK_GT(aspect_ratio, 0.0f);
+-  CHECK_GT(aspect_ratio, 0.0f, base::NotFatalUntil::M163);
 +  // If the aspect ratio is 0, reset it to null.
 +  if (aspect_ratio == 0.0f) {
 +    aspect_ratio_.reset();

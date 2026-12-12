@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/logging.h"
 #include "base/memory/raw_ref.h"
 #include "content/public/browser/desktop_media_id.h"
 #include "content/public/common/color_parser.h"
@@ -75,11 +76,8 @@
 
 #if BUILDFLAG(SUPPORTS_OZONE_X11)
 #include "shell/browser/ui/views/global_menu_bar_x11.h"
-#include "shell/browser/ui/x/event_disabler.h"
 #include "shell/browser/ui/x/x_window_utils.h"
-#include "ui/gfx/x/atom_cache.h"
 #include "ui/gfx/x/connection.h"
-#include "ui/gfx/x/shape.h"
 #include "ui/gfx/x/xproto.h"
 #endif
 
@@ -94,6 +92,7 @@
 #include "shell/browser/ui/win/electron_desktop_window_tree_host_win.h"
 #include "shell/common/color_util.h"
 #include "skia/ext/skia_utils_win.h"
+#include "ui/color/win/accent_color_observer.h"
 #include "ui/display/win/screen_win.h"
 #include "ui/gfx/win/msg_util.h"
 #endif
@@ -356,13 +355,16 @@ NativeWindowViews::NativeWindowViews(const int32_t base_window_id,
     SetParentWindow(parent);
 
   if (x11_util::IsX11()) {
+    auto* connection = x11::Connection::Get();
+
     // Before the window is mapped the SetWMSpecState can not work, so we have
     // to manually set the _NET_WM_STATE.
     std::vector<x11::Atom> state_atom_list;
 
     // Before the window is mapped, there is no SHOW_FULLSCREEN_STATE.
     if (fullscreen) {
-      state_atom_list.push_back(x11::GetAtom("_NET_WM_STATE_FULLSCREEN"));
+      state_atom_list.push_back(
+          connection->GetAtom("_NET_WM_STATE_FULLSCREEN"));
     }
 
     if (parent) {
@@ -371,14 +373,14 @@ NativeWindowViews::NativeWindowViews(const int32_t base_window_id,
 
       // Modal window needs the _NET_WM_STATE_MODAL hint.
       if (is_modal())
-        state_atom_list.push_back(x11::GetAtom("_NET_WM_STATE_MODAL"));
+        state_atom_list.push_back(connection->GetAtom("_NET_WM_STATE_MODAL"));
     }
 
     if (!state_atom_list.empty()) {
-      auto* connection = x11::Connection::Get();
       connection->SetArrayProperty(
           static_cast<x11::Window>(GetAcceleratedWidget()),
-          x11::GetAtom("_NET_WM_STATE"), x11::Atom::ATOM, state_atom_list);
+          connection->GetAtom("_NET_WM_STATE"), x11::Atom::ATOM,
+          state_atom_list);
     }
 
     // Set the _NET_WM_WINDOW_TYPE.
@@ -389,6 +391,10 @@ NativeWindowViews::NativeWindowViews(const int32_t base_window_id,
 #endif
 
 #if BUILDFLAG(IS_WIN)
+  accent_color_subscription_ = ui::AccentColorObserver::Get()->Subscribe(
+      base::BindRepeating(&NativeWindowViews::OnSystemAccentColorChanged,
+                          base::Unretained(this)));
+
   if (!has_frame()) {
     // Set Window style so that we get a minimize and maximize animation when
     // frameless.
@@ -555,7 +561,8 @@ void NativeWindowViews::SetGTKDarkThemeEnabled(bool use_dark_theme) {
     auto* connection = x11::Connection::Get();
     connection->SetStringProperty(
         static_cast<x11::Window>(GetAcceleratedWidget()),
-        x11::GetAtom("_GTK_THEME_VARIANT"), x11::GetAtom("UTF8_STRING"), color);
+        connection->GetAtom("_GTK_THEME_VARIANT"),
+        connection->GetAtom("UTF8_STRING"), color);
   }
 #endif
 }
@@ -686,10 +693,7 @@ bool NativeWindowViews::IsEnabled() const {
 #if BUILDFLAG(IS_WIN)
   return ::IsWindowEnabled(GetAcceleratedWidget());
 #elif BUILDFLAG(IS_LINUX)
-  if (x11_util::IsX11())
-    return !event_disabler_.get();
-  NOTIMPLEMENTED();
-  return true;
+  return !enable_event_listening_;
 #endif
 }
 
@@ -723,17 +727,12 @@ void NativeWindowViews::SetEnabledInternal(bool enable) {
 #if BUILDFLAG(IS_WIN)
   ::EnableWindow(GetAcceleratedWidget(), enable);
 #else
-  if (x11_util::IsX11()) {
-    views::DesktopWindowTreeHostPlatform* tree_host =
-        views::DesktopWindowTreeHostLinux::GetHostForWidget(
-            GetAcceleratedWidget());
-    if (enable) {
-      tree_host->RemoveEventRewriter(event_disabler_.get());
-      event_disabler_.reset();
-    } else {
-      event_disabler_ = std::make_unique<EventDisabler>();
-      tree_host->AddEventRewriter(event_disabler_.get());
-    }
+  if (enable) {
+    enable_event_listening_.RunAndReset();
+  } else {
+    auto* tree_host = static_cast<views::DesktopWindowTreeHostLinux*>(
+        GetNativeWindow()->GetHost());
+    enable_event_listening_.ReplaceClosure(tree_host->DisableEventListening());
   }
 #endif
 }
@@ -831,14 +830,20 @@ void NativeWindowViews::SetFullScreen(bool fullscreen) {
 
   bool leaving_fullscreen = IsFullscreen() && !fullscreen;
 #if BUILDFLAG(IS_WIN)
-  // There is no native fullscreen state on Windows.
-  if (fullscreen) {
-    last_window_state_ = ui::mojom::WindowShowState::kFullscreen;
-    NotifyWindowEnterFullScreen();
-  } else {
-    last_window_state_ = ui::mojom::WindowShowState::kNormal;
-    NotifyWindowLeaveFullScreen();
-  }
+  // There is no native fullscreen state on Windows. HandleSizeEvent() reads
+  // this for the size events that the change below sends.
+  last_window_state_ = fullscreen ? ui::mojom::WindowShowState::kFullscreen
+                                  : ui::mojom::WindowShowState::kNormal;
+
+  // Observers are told once the window is in the new state, so that they read
+  // it from IsFullscreen().
+  const auto notify_observers = [this, fullscreen] {
+    if (fullscreen) {
+      NotifyWindowEnterFullScreen();
+    } else {
+      NotifyWindowLeaveFullScreen();
+    }
+  };
 
   // If round corners are enabled,
   // they need to be set based on whether the window is fullscreen.
@@ -857,11 +862,10 @@ void NativeWindowViews::SetFullScreen(bool fullscreen) {
     } else {
       SetBounds(restore_bounds_, false);
     }
+    notify_observers();
     return;
   }
 
-  // We set the new value after notifying, so we can handle the size event
-  // correctly.
   widget()->SetFullscreen(fullscreen);
 
   // If restoring from fullscreen and the window isn't visible, force visible,
@@ -870,6 +874,8 @@ void NativeWindowViews::SetFullScreen(bool fullscreen) {
   // Note: the following must be after "widget()->SetFullscreen(fullscreen);"
   if (leaving_fullscreen && !IsVisible())
     FlipWindowStyle(GetAcceleratedWidget(), true, WS_VISIBLE);
+
+  notify_observers();
 #else
   if (IsVisible())
     widget()->SetFullscreen(fullscreen);
@@ -1408,26 +1414,23 @@ void NativeWindowViews::SetIgnoreMouseEvents(bool ignore, bool forward) {
     SetForwardMouseMessages(forward);
   }
 #else
-  if (x11_util::IsX11()) {
-    auto* connection = x11::Connection::Get();
-    if (ignore) {
-      x11::Rectangle r{0, 0, 1, 1};
-      connection->shape().Rectangles({
-          .operation = x11::Shape::So::Set,
-          .destination_kind = x11::Shape::Sk::Input,
-          .ordering = x11::ClipOrdering::YXBanded,
-          .destination_window =
-              static_cast<x11::Window>(GetAcceleratedWidget()),
-          .rectangles = {r},
-      });
-    } else {
-      connection->shape().Mask({
-          .operation = x11::Shape::So::Set,
-          .destination_kind = x11::Shape::Sk::Input,
-          .destination_window =
-              static_cast<x11::Window>(GetAcceleratedWidget()),
-          .source_bitmap = x11::Pixmap::None,
-      });
+  // The input region is owned by the tree host's frame-hint pass, which runs
+  // on every bounds, state and theme change; keep the flag there so those
+  // passes preserve it instead of resetting the region.
+  if (ignore_mouse_events_ == ignore)
+    return;
+  ignore_mouse_events_ = ignore;
+  if (auto* tree_host = static_cast<ElectronDesktopWindowTreeHostLinux*>(
+          views::DesktopWindowTreeHostLinux::GetHostForWidget(
+              GetAcceleratedWidget()))) {
+    tree_host->UpdateFrameHints();
+    if (x11_util::IsX11()) {
+      // Round-trip so the server has applied the input shape on return.
+      x11::Connection::Get()->Sync();
+    } else if (auto* compositor = tree_host->compositor()) {
+      // Wayland applies a new input region with the next surface commit; an
+      // idle window may not produce one for a while, so force a frame.
+      compositor->ScheduleFullRedraw();
     }
   }
 #endif
@@ -1477,21 +1480,29 @@ bool NativeWindowViews::IsFocusable() const {
 void NativeWindowViews::SetMenu(ElectronMenuModel* menu_model) {
 #if BUILDFLAG(IS_LINUX)
   // Remove global menu bar.
+  bool try_global_menu_bar = true;
   if (global_menu_bar_ && menu_model == nullptr) {
+    const bool used_global_menu_bar = global_menu_bar_->IsServerStarted();
     global_menu_bar_.reset();
     root_view_.UnregisterAcceleratorsWithFocusManager();
-    return;
+    if (used_global_menu_bar)
+      return;
+    // No global menu server: the menu went in-window; fall through to clear.
+    try_global_menu_bar = false;
   }
 
   // Use global application menu bar when possible.
   const bool can_use_global_menus = ui::OzonePlatform::GetInstance()
                                         ->GetPlatformRuntimeProperties()
                                         .supports_global_application_menus;
-  if (can_use_global_menus && ShouldUseGlobalMenuBar()) {
+  if (try_global_menu_bar && can_use_global_menus && ShouldUseGlobalMenuBar()) {
     if (!global_menu_bar_)
       global_menu_bar_ =
           std::make_unique<GlobalMenuBarX11>(GetAcceleratedWidget());
     if (global_menu_bar_->IsServerStarted()) {
+      // The registrar can appear between calls; drop any in-window bar.
+      if (root_view_.HasMenu())
+        SetRootViewMenu(nullptr);
       root_view_.RegisterAcceleratorsWithFocusManager(menu_model);
       global_menu_bar_->SetMenu(menu_model);
       return;
@@ -1499,6 +1510,10 @@ void NativeWindowViews::SetMenu(ElectronMenuModel* menu_model) {
   }
 #endif
 
+  SetRootViewMenu(menu_model);
+}
+
+void NativeWindowViews::SetRootViewMenu(ElectronMenuModel* menu_model) {
   // Should reset content size when setting menu.
   gfx::Size content_size = GetContentSize();
   bool should_reset_size = use_content_size_ && has_frame() &&
@@ -1996,42 +2011,46 @@ std::unique_ptr<views::FrameView> NativeWindowViews::CreateFrameView(
 #if BUILDFLAG(IS_WIN)
   return std::make_unique<WinFrameView>(this, widget);
 #else
-  if (!has_frame()) {
-    // With WCO enabled, use native-looking self-drawn caption buttons when
-    // the desktop environment supports them; otherwise the frame view falls
-    // back to vector-icon buttons.
-    std::unique_ptr<FreedesktopNavButtonProvider> freedesktop;
-    if (IsWindowControlsOverlayEnabled())
-      freedesktop = FreedesktopNavButtonProvider::CreateIfAvailable();
-    FreedesktopNavButtonProvider* freedesktop_provider = freedesktop.get();
-    std::unique_ptr<ui::NavButtonProvider> nav_button_provider =
-        std::move(freedesktop);
-    // The layout needs the raw provider pointer while the frame view takes
-    // ownership, so construct it first.
-    auto* layout =
-        new ElectronFrameViewLayoutLinux(this, nav_button_provider.get());
-    return std::make_unique<ElectronFrameViewLinux>(
-        this, widget, std::move(nav_button_provider), layout,
-        freedesktop_provider);
+  if (has_frame() && !has_client_frame())
+    return std::make_unique<NativeFrameView>(this, widget);
+
+  if (has_frame()) {
+    if (auto* linux_ui_theme = ui::LinuxUiTheme::GetDefault()) {
+      auto getter = base::BindRepeating(
+          [](ui::LinuxUiTheme* theme, bool tiled,
+             bool maximized) -> ui::WindowFrameProvider* {
+            return theme->GetWindowFrameProvider(ui::FrameType::kDefault,
+                                                 /*solid_frame=*/false, tiled,
+                                                 maximized);
+          },
+          base::Unretained(linux_ui_theme));
+      auto nav_button_provider =
+          linux_ui_theme->CreateNavButtonProvider(ui::FrameType::kDefault);
+      return std::make_unique<NativeFrameViewLinux>(
+          this, widget, std::move(nav_button_provider), std::move(getter));
+    }
+    // No toolkit (e.g. GTK failed to initialize) means nothing can draw a
+    // native title bar; fall back to the frameless client frame below.
+    LOG(WARNING) << "No Linux UI theme is available to draw window "
+                    "decorations; creating the window without a title bar.";
   }
 
-  if (has_client_frame()) {
-    auto* linux_ui_theme = ui::LinuxUiTheme::GetForProfile(nullptr);
-    auto getter = base::BindRepeating(
-        [](ui::LinuxUiTheme* theme, bool tiled,
-           bool maximized) -> ui::WindowFrameProvider* {
-          return theme->GetWindowFrameProvider(ui::FrameType::kDefault,
-                                               /*solid_frame=*/false, tiled,
-                                               maximized);
-        },
-        base::Unretained(linux_ui_theme));
-    auto nav_button_provider =
-        linux_ui_theme->CreateNavButtonProvider(ui::FrameType::kDefault);
-    return std::make_unique<NativeFrameViewLinux>(
-        this, widget, std::move(nav_button_provider), std::move(getter));
-  }
-
-  return std::make_unique<NativeFrameView>(this, widget);
+  // With WCO enabled, use native-looking self-drawn caption buttons when
+  // the desktop environment supports them; otherwise the frame view falls
+  // back to vector-icon buttons.
+  std::unique_ptr<FreedesktopNavButtonProvider> freedesktop;
+  if (IsWindowControlsOverlayEnabled())
+    freedesktop = FreedesktopNavButtonProvider::CreateIfAvailable();
+  FreedesktopNavButtonProvider* freedesktop_provider = freedesktop.get();
+  std::unique_ptr<ui::NavButtonProvider> nav_button_provider =
+      std::move(freedesktop);
+  // The layout needs the raw provider pointer while the frame view takes
+  // ownership, so construct it first.
+  auto* layout =
+      new ElectronFrameViewLayoutLinux(this, nav_button_provider.get());
+  return std::make_unique<ElectronFrameViewLinux>(
+      this, widget, std::move(nav_button_provider), layout,
+      freedesktop_provider);
 #endif
 }
 

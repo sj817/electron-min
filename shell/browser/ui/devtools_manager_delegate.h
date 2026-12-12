@@ -6,8 +6,9 @@
 #define ELECTRON_SHELL_BROWSER_UI_DEVTOOLS_MANAGER_DELEGATE_H_
 
 #include <string>
+#include <vector>
 
-#include "base/containers/flat_set.h"
+#include "base/memory/raw_ptr.h"
 #include "content/public/browser/devtools_manager_delegate.h"
 
 namespace content {
@@ -32,8 +33,6 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
   void HandleCommand(content::DevToolsAgentHostClientChannel* channel,
                      base::span<const uint8_t> message,
                      NotHandledCallback callback) override;
-  void ClientAttached(
-      content::DevToolsAgentHostClientChannel* channel) override;
   void ClientDetached(
       content::DevToolsAgentHostClientChannel* channel) override;
   scoped_refptr<content::DevToolsAgentHost> CreateNewTarget(
@@ -46,9 +45,12 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
   content::BrowserContext* GetDefaultBrowserContext() override;
 
  private:
-  // Channels with an uncleared Emulation.setDeviceMetricsOverride.
-  base::flat_set<content::DevToolsAgentHostClientChannel*>
-      channels_with_device_overrides_;
+  // The channels of the window commands being handled, innermost last. A
+  // handler can emit window events synchronously, and a listener can detach
+  // the client, which deletes its channel. ClientDetached() clears the
+  // channel's entries so that no response is sent to it.
+  std::vector<raw_ptr<content::DevToolsAgentHostClientChannel>>
+      dispatching_channels_;
 };
 
 }  // namespace electron

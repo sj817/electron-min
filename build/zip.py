@@ -26,6 +26,8 @@ EXTENSIONS_TO_SKIP = [
 PATHS_TO_SKIP = [
   # Skip because it is an output of //ui/gl that we don't need.
   'angledata',
+  # //electron:electron_wer ships this as <exe name>_wer.dll.
+  './crashpad_wer.dll',
   # Skip because ANGLE is statically linked; these are dummy stubs
   # that upstream generates only for Chromium bot infrastructure and nothing
   # loads them at runtime. See the TODO(crbug.com/514229803) in ui/gl/BUILD.gn.
@@ -48,6 +50,10 @@ PATHS_TO_SKIP = [
   'pyproto',
   # Skip because these are outputs that we don't need.
   'resources/inspector',
+  'gen/third_party/blink/public/devtools_protocol/types',
+  # Blink build time validation results.
+  'gen/third_party/blink/renderer/bindings/check_generated_file_list_results.txt',
+  'gen/third_party/blink/renderer/bindings/validate_web_idl_results.txt',
   'gen/third_party/chromium-bidi/src',
   'gen/third_party/devtools-frontend/src',
   'gen/ui/webui',
@@ -55,7 +61,16 @@ PATHS_TO_SKIP = [
   'debug',
 ]
 
-def skip_path(dep, dist_zip, target_cpu):
+def is_v8_context_snapshot(dep):
+  name = dep.removeprefix('./')
+  return (
+    '/' not in name
+    and name.startswith('v8_context_snapshot')
+    and name.endswith('.bin')
+  )
+
+
+def skip_path(dep, dist_zip, target_cpu, has_v8_context_snapshot=False):
   # Skip specific paths and extensions as well as the following special case:
   # snapshot_blob.bin is a dependency of mksnapshot.zip because
   # v8_context_generator needs it, but this file does not get generated for arm
@@ -79,7 +94,18 @@ def skip_path(dep, dist_zip, target_cpu):
       and "snapshot_blob.bin" in candidates
     ) or
     # electron_xcache links V8 but is always handed the target's blob.
-    (dist_zip == "xcache.zip" and "snapshot_blob.bin" in candidates)
+    (dist_zip == "xcache.zip" and "snapshot_blob.bin" in candidates) or
+    # When a V8 context snapshot is shipped (use_v8_context_snapshot=true),
+    # every process loads it instead of snapshot_blob.bin (including
+    # ELECTRON_RUN_AS_NODE). Match Chromium's packagers
+    # (chrome/installer/linux/common/installer.py,
+    # chrome/installer/mini_installer/BUILD.gn) and Electron's macOS bundle:
+    # omit snapshot_blob.bin whenever a context snapshot is present.
+    (
+      dist_zip == "dist.zip"
+      and has_v8_context_snapshot
+      and dep.removeprefix('./') == "snapshot_blob.bin"
+    )
   )
   if should_skip and os.environ.get('ELECTRON_DEBUG_ZIP_SKIP') == '1':
     print("Skipping {}".format(dep))
@@ -96,12 +122,14 @@ def execute(argv):
 def main(argv):
   dist_zip, runtime_deps, target_cpu, _, flatten_val, flatten_relative_to = argv
   should_flatten = flatten_val == "true"
-  dist_files = set()
   with open(runtime_deps) as f:
-    for dep in f.readlines():
-      dep = dep.strip()
-      if not skip_path(dep, dist_zip, target_cpu):
-        dist_files.add(dep)
+    deps = [dep.strip() for dep in f if dep.strip()]
+  has_v8_context_snapshot = any(is_v8_context_snapshot(dep) for dep in deps)
+  dist_files = {
+    dep
+    for dep in deps
+    if not skip_path(dep, dist_zip, target_cpu, has_v8_context_snapshot)
+  }
   # On Linux, filter out any files which have a .stripped companion
   if sys.platform == 'linux':
     dist_files = {

@@ -25,6 +25,7 @@
 #include "shell/common/world_ids.h"
 #include "shell/renderer/preload_realm_context.h"
 #include "third_party/abseil-cpp/absl/strings/str_format.h"
+#include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/web/web_blob.h"
 #include "third_party/blink/public/web/web_element.h"
 #include "third_party/blink/public/web/web_local_frame.h"
@@ -495,8 +496,9 @@ v8::MaybeLocal<v8::Value> PassValueToOtherContext(
 
 void ProxyFunctionWrapper(const v8::FunctionCallbackInfo<v8::Value>& info) {
   TRACE_EVENT0("electron", "ContextBridge::ProxyFunctionWrapper");
-  CHECK(info.Data()->IsArray());
-  v8::Local<v8::Array> state = info.Data().As<v8::Array>();
+  v8::Local<v8::Value> data = info.Data().As<v8::Value>();
+  CHECK(data->IsArray());
+  v8::Local<v8::Array> state = data.As<v8::Array>();
   gin::Arguments args{info};
   v8::Isolate* const isolate = args.isolate();
   // Context the proxy function was called from
@@ -794,14 +796,14 @@ v8::MaybeLocal<v8::Context> GetTargetContext(v8::Isolate* isolate,
         world_id == WorldIDs::MAIN_WORLD_ID
             ? frame->MainWorldScriptContext()
             : frame->GetScriptContextFromWorldId(isolate, world_id);
-  } else if (execution_context->IsShadowRealmGlobalScope()) {
+  } else if (maybe_target_context =
+                 electron::preload_realm::GetInitiatorContext(source_context);
+             !maybe_target_context.IsEmpty()) {
     if (world_id != WorldIDs::MAIN_WORLD_ID) {
       isolate->ThrowException(v8::Exception::Error(gin::StringToV8(
           isolate, "Isolated worlds are not supported in preload realms.")));
-      return maybe_target_context;
+      return v8::MaybeLocal<v8::Context>();
     }
-    maybe_target_context =
-        electron::preload_realm::GetInitiatorContext(source_context);
   } else {
     NOTREACHED();
   }
@@ -826,6 +828,8 @@ void ExposeAPIInWorld(v8::Isolate* isolate,
   ExposeAPI(isolate, source_context, target_context, key, api);
 }
 
+// Main-world overrides used by the tests (internalContextBridge).
+#if DCHECK_IS_ON()
 std::optional<gin_helper::Dictionary> TraceKeyPath(
     const gin_helper::Dictionary& start,
     const std::vector<std::string>& key_path,
@@ -858,7 +862,7 @@ void OverrideGlobalValueFromIsolatedWorld(
   v8::Local<v8::Context> main_context = frame->MainWorldScriptContext();
   gin_helper::Dictionary global(isolate, main_context->Global());
 
-  const std::string final_key = key_path[key_path.size() - 1];
+  const std::string& final_key = key_path[key_path.size() - 1];
   auto maybe_target_object =
       TraceKeyPath(global, key_path, allow_silent_failure);
   if (!maybe_target_object.has_value())
@@ -895,7 +899,7 @@ bool OverrideGlobalPropertyFromIsolatedWorld(
   v8::Local<v8::Context> main_context = frame->MainWorldScriptContext();
   gin_helper::Dictionary global(isolate, main_context->Global());
 
-  const std::string final_key = key_path[key_path.size() - 1];
+  const std::string& final_key = key_path[key_path.size() - 1];
   auto target_dict = TraceKeyPath(global, key_path, false);
   v8::Local<v8::Object> target_object = target_dict.value().GetHandle();
 
@@ -930,6 +934,7 @@ bool OverrideGlobalPropertyFromIsolatedWorld(
     return success;
   }
 }
+#endif  // DCHECK_IS_ON()
 
 // Serialize script to be executed in the given world.
 v8::Local<v8::Value> ExecuteInWorld(v8::Isolate* const isolate,
@@ -1138,21 +1143,102 @@ v8::Local<v8::Value> ExecuteInWorld(v8::Isolate* const isolate,
 
 namespace {
 
+// process.contextIsolated for the calling context: a frame's web preference,
+// always true in a service worker preload realm.
+bool CheckContextIsolated(v8::Isolate* isolate) {
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  blink::ExecutionContext* execution_context =
+      blink::ExecutionContext::From(context);
+  bool isolated = execution_context && !execution_context->IsWindow();
+  if (!isolated) {
+    auto* render_frame = electron::GetRenderFrame(isolate, context->Global());
+    isolated =
+        render_frame && render_frame->GetBlinkPreferences().context_isolation;
+  }
+  if (!isolated) {
+    gin_helper::ErrorThrower(isolate).ThrowError(
+        "contextBridge API can only be used when contextIsolation is enabled");
+  }
+  return isolated;
+}
+
+void ExposeInMainWorld(v8::Isolate* isolate,
+                       const std::string& key,
+                       v8::Local<v8::Value> api) {
+  if (CheckContextIsolated(isolate))
+    electron::api::ExposeAPIInWorld(isolate, electron::WorldIDs::MAIN_WORLD_ID,
+                                    key, api);
+}
+
+void ExposeInIsolatedWorld(v8::Isolate* isolate,
+                           int world_id,
+                           const std::string& key,
+                           v8::Local<v8::Value> api) {
+  if (CheckContextIsolated(isolate))
+    electron::api::ExposeAPIInWorld(isolate, world_id, key, api);
+}
+
+v8::Local<v8::Value> ExecuteInMainWorld(v8::Isolate* isolate,
+                                        gin::Arguments* args) {
+  if (!CheckContextIsolated(isolate))
+    return {};
+  return electron::api::ExecuteInWorld(isolate,
+                                       electron::WorldIDs::MAIN_WORLD_ID, args);
+}
+
+#if DCHECK_IS_ON()
+void OverrideGlobalValueFromIsolatedWorld(v8::Isolate* isolate,
+                                          const std::vector<std::string>& keys,
+                                          v8::Local<v8::Object> value) {
+  electron::api::OverrideGlobalValueFromIsolatedWorld(isolate, keys, value,
+                                                      false, false);
+}
+
+void OverrideGlobalValueWithDynamicPropsFromIsolatedWorld(
+    v8::Isolate* isolate,
+    const std::vector<std::string>& keys,
+    v8::Local<v8::Object> value) {
+  electron::api::OverrideGlobalValueFromIsolatedWorld(isolate, keys, value,
+                                                      true, false);
+}
+
+bool OverrideGlobalPropertyFromIsolatedWorld(
+    v8::Isolate* isolate,
+    const std::vector<std::string>& keys,
+    v8::Local<v8::Object> getter,
+    gin::Arguments* args) {
+  v8::Local<v8::Value> setter;
+  if (!args->GetNext(&setter) || setter->IsUndefined())
+    setter = v8::Null(isolate);
+  return electron::api::OverrideGlobalPropertyFromIsolatedWorld(isolate, keys,
+                                                                getter, setter);
+}
+#endif
+
 void Initialize(v8::Local<v8::Object> exports,
                 v8::Local<v8::Value> unused,
                 v8::Local<v8::Context> context,
                 void* priv) {
   v8::Isolate* const isolate = v8::Isolate::GetCurrent();
   gin_helper::Dictionary dict{isolate, exports};
-  dict.SetMethod("executeInWorld", &electron::api::ExecuteInWorld);
-  dict.SetMethod("exposeAPIInWorld", &electron::api::ExposeAPIInWorld);
-  dict.SetMethod("_overrideGlobalValueFromIsolatedWorld",
-                 &electron::api::OverrideGlobalValueFromIsolatedWorld);
-  dict.SetMethod("_overrideGlobalPropertyFromIsolatedWorld",
-                 &electron::api::OverrideGlobalPropertyFromIsolatedWorld);
+
+  // The `contextBridge` module of 'electron'.
+  auto context_bridge = gin_helper::Dictionary::CreateEmpty(isolate);
+  context_bridge.SetMethod<&ExposeInMainWorld>("exposeInMainWorld");
+  context_bridge.SetMethod<&ExposeInIsolatedWorld>("exposeInIsolatedWorld");
+  context_bridge.SetMethod<&ExecuteInMainWorld>("executeInMainWorld");
 #if DCHECK_IS_ON()
-  dict.Set("_isDebug", true);
+  // Test-only access to the main-world override helpers.
+  auto internal = gin_helper::Dictionary::CreateEmpty(isolate);
+  internal.SetMethod<&OverrideGlobalValueFromIsolatedWorld>(
+      "overrideGlobalValueFromIsolatedWorld");
+  internal.SetMethod<&OverrideGlobalValueWithDynamicPropsFromIsolatedWorld>(
+      "overrideGlobalValueWithDynamicPropsFromIsolatedWorld");
+  internal.SetMethod<&OverrideGlobalPropertyFromIsolatedWorld>(
+      "overrideGlobalPropertyFromIsolatedWorld");
+  context_bridge.Set("internalContextBridge", internal);
 #endif
+  dict.Set("contextBridge", context_bridge);
 }
 
 }  // namespace

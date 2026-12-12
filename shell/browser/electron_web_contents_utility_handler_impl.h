@@ -39,10 +39,14 @@ class ElectronWebContentsUtilityHandlerImpl
   // mojom::ElectronWebContentsUtility:
   void OnFirstNonEmptyLayout() override;
   void SetTemporaryZoomLevel(double level) override;
-  void CanAccessClipboardDeprecated(
-      mojom::PermissionName name,
+  void CloseWindow() override;
+  void NotifyGuestFocusChange(bool focus) override;
+  void GetFrameRoutingIdDeprecated(
       const blink::LocalFrameToken& frame_token,
-      CanAccessClipboardDeprecatedCallback callback) override;
+      GetFrameRoutingIdDeprecatedCallback callback) override;
+  void GetFrameTokenDeprecated(
+      int32_t routing_id,
+      GetFrameTokenDeprecatedCallback callback) override;
   void SetPreloadCodeCache(const std::string& id,
                            const std::vector<uint8_t>& source_hash,
                            mojo_base::BigBuffer cache) override;

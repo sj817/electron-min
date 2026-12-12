@@ -29,10 +29,9 @@ To distribute your app manually, you need to download Electron's
 containing your app should be named `app` and placed in Electron's resources
 directory as shown in the following examples.
 
-:::note
-The location of Electron's prebuilt binaries is indicated
-with `electron/` in the examples below.
-:::
+> [!NOTE]
+> The location of Electron's prebuilt binaries is indicated
+> with `electron/` in the examples below.
 
 ```plain title='macOS'
 electron/Electron.app/Contents/Resources/app/
@@ -83,6 +82,9 @@ before distributing it to users.
 
 - **Windows:** You can rename `electron.exe` to any name you like, and edit
   its icon and other information with tools like [rcedit](https://github.com/electron/rcedit).
+  Rename `electron_wer.dll` to match (for example `myapp_wer.dll` next to
+  `myapp.exe`) so the [crash reporter](../api/crash-reporter.md) can still
+  capture fail-fast crashes.
 - **Linux:** You can rename the `electron` executable to any name you like.
 - **macOS:** You can rename `Electron.app` to any name you want, and you also have to rename
   the `CFBundleDisplayName`, `CFBundleIdentifier` and `CFBundleName` fields in the
@@ -109,16 +111,13 @@ MyApp.app/Contents
             └── MyApp Helper
 ```
 
-:::note
-
-it is also possible to rebrand Electron by changing the product name and
-building it from source. To do this you need to set the build argument
-corresponding to the product name (`electron_product_name = "YourProductName"`)
-in the `args.gn` file and rebuild.
-
-Keep in mind this is not recommended as setting up the environment to compile
-from source is not trivial and takes significant time.
-
-:::
+> [!NOTE]
+> it is also possible to rebrand Electron by changing the product name and
+> building it from source. To do this you need to set the build argument
+> corresponding to the product name (`electron_product_name = "YourProductName"`)
+> in the `args.gn` file and rebuild.
+>
+> Keep in mind this is not recommended as setting up the environment to compile
+> from source is not trivial and takes significant time.
 
 [asar]: https://github.com/electron/asar

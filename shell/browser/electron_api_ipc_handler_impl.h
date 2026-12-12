@@ -13,6 +13,7 @@
 #include "mojo/public/cpp/bindings/associated_receiver.h"
 #include "shell/browser/api/electron_api_web_contents.h"
 #include "shell/common/api/api.mojom.h"
+#include "shell/common/gin_helper/reply_channel.h"
 
 namespace content {
 class RenderFrameHost;
@@ -24,6 +25,10 @@ class WeakCell;
 }  // namespace gin
 
 namespace electron {
+
+namespace api {
+class IpcMainEvent;
+}  // namespace api
 class ElectronApiIPCHandlerImpl : public mojom::ElectronApiIPC,
                                   private content::WebContentsObserver {
  public:
@@ -72,12 +77,11 @@ class ElectronApiIPCHandlerImpl : public mojom::ElectronApiIPC,
   content::RenderFrameHost* GetRenderFrameHost();
   gin::WeakCell<api::Session>* GetSession();
 
-  gin_helper::internal::Event* MakeIPCEvent(
+  api::IpcMainEvent* MakeIPCEvent(
       v8::Isolate* isolate,
       api::Session* session,
       bool internal,
-      electron::mojom::ElectronApiIPC::InvokeCallback callback =
-          electron::mojom::ElectronApiIPC::InvokeCallback());
+      gin_helper::internal::ReplyChannel::Callback callback = {});
 
   content::GlobalRenderFrameHostId render_frame_host_id_;
 

@@ -3,13 +3,19 @@
 // found in the LICENSE file.
 
 #include <iterator>
+#include <string>
 #include <utility>
 
 #include "base/dcheck_is_on.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/process/process.h"
 #include "base/run_loop.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/sequenced_task_runner.h"
 #include "gin/arguments.h"
 #include "shell/common/gin_helper/dictionary.h"
+#include "shell/common/gin_helper/promise.h"
 #include "shell/common/node_includes.h"
 #include "url/origin.h"
 #include "v8/include/v8-profiler.h"
@@ -69,9 +75,48 @@ void TakeHeapSnapshot(v8::Isolate* isolate) {
   isolate->GetHeapProfiler()->TakeHeapSnapshot();
 }
 
-void RequestGarbageCollectionForTesting(v8::Isolate* isolate) {
-  isolate->RequestGarbageCollectionForTesting(
-      v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+// requestGarbageCollectionForTesting([{ execution: 'sync' | 'async' }])
+//
+// Forces a full garbage collection. The default ('sync') collects immediately,
+// which means the native stack is scanned conservatively: any word on it that
+// looks like a pointer into the C++ (cppgc) heap keeps that object alive, and a
+// stale pointer left behind by an earlier native frame is enough. That makes a
+// synchronous request unsuitable for asserting that an unreferenced C++ object
+// is reclaimed. With { execution: 'async' } the collection instead runs from a
+// fresh non-nestable task, where the stack holds no heap pointers and is not
+// scanned. This mirrors `gc({ type: 'major', execution: 'async' })` from
+// --expose-gc.
+v8::Local<v8::Value> RequestGarbageCollectionForTesting(gin::Arguments* args) {
+  v8::Isolate* isolate = args->isolate();
+  std::string execution;
+  gin_helper::Dictionary options;
+  if (args->GetNext(&options))
+    options.Get("execution", &execution);
+  if (execution != "async") {
+    isolate->RequestGarbageCollectionForTesting(
+        v8::Isolate::GarbageCollectionType::kFullGarbageCollection);
+    return v8::Undefined(isolate);
+  }
+
+  gin_helper::Promise<void> promise(isolate);
+  v8::Local<v8::Promise> handle = promise.GetHandle();
+  // Wrapper destructors queue their NativePeer during cppgc sweeping via
+  // PostNonNestableTask(ReleaseAndDeleteQueuedPeers). Bind the reply to the
+  // current sequence so promise.Resolve() is posted after the GC task (and any
+  // peer teardown tasks it queued) rather than running before them.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostNonNestableTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](v8::Isolate* isolate) {
+            isolate->RequestGarbageCollectionForTesting(
+                v8::Isolate::GarbageCollectionType::kFullGarbageCollection,
+                v8::StackState::kNoHeapPointers);
+          },
+          base::Unretained(isolate))
+          .Then(base::BindPostTaskToCurrentDefault(
+              base::BindOnce(&gin_helper::Promise<void>::ResolvePromise,
+                             std::move(promise)))));
+  return handle;
 }
 
 // This causes a fatal error by creating a circular extension dependency.
@@ -119,16 +164,16 @@ void Initialize(v8::Local<v8::Object> exports,
                 void* priv) {
   v8::Isolate* const isolate = v8::Isolate::GetCurrent();
   gin_helper::Dictionary dict{isolate, exports};
-  dict.SetMethod("getHiddenValue", &GetHiddenValue);
-  dict.SetMethod("setHiddenValue", &SetHiddenValue);
-  dict.SetMethod("takeHeapSnapshot", &TakeHeapSnapshot);
-  dict.SetMethod("requestGarbageCollectionForTesting",
-                 &RequestGarbageCollectionForTesting);
-  dict.SetMethod("triggerFatalErrorForTesting", &TriggerFatalErrorForTesting);
-  dict.SetMethod("runUntilIdle", &RunUntilIdle);
-  dict.SetMethod("exitImmediately", &ExitImmediately);
+  dict.SetMethod<&GetHiddenValue>("getHiddenValue");
+  dict.SetMethod<&SetHiddenValue>("setHiddenValue");
+  dict.SetMethod<&TakeHeapSnapshot>("takeHeapSnapshot");
+  dict.SetMethod<&RequestGarbageCollectionForTesting>(
+      "requestGarbageCollectionForTesting");
+  dict.SetMethod<&TriggerFatalErrorForTesting>("triggerFatalErrorForTesting");
+  dict.SetMethod<&RunUntilIdle>("runUntilIdle");
+  dict.SetMethod<&ExitImmediately>("exitImmediately");
 #if DCHECK_IS_ON()
-  dict.SetMethod("getJs2cCodeCacheStatus", &GetJs2cCodeCacheStatus);
+  dict.SetMethod<&GetJs2cCodeCacheStatus>("getJs2cCodeCacheStatus");
 #endif
 }
 

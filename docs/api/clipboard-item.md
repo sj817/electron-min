@@ -13,6 +13,13 @@ selection.
 
 ## Class: ClipboardItem
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/51707
+```
+-->
+
 > Construct a clipboard entry for [`clipboard.write()`](clipboard.md#clipboardwritedata)
 > or inspect an entry returned from [`clipboard.read()`](clipboard.md#clipboardread).
 
@@ -65,7 +72,7 @@ clipboard.write([
   new ClipboardItem({
     'text/plain': 'hello',
     'text/html': '<b>hello</b>',
-    'image/png': new Blob([png], { type: 'image/png' }),
+    'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }),
     'electron application/bookmark': {
       title: 'Electron',
       url: 'https://electronjs.org'
@@ -103,22 +110,17 @@ const { pathToFileURL } = require('node:url')
 // manager.
 clipboard.write([
   new ClipboardItem({
-    'text/uri-list': [
-      pathToFileURL('/path/to/first.txt').href,
-      pathToFileURL('/path/to/second.txt').href
-    ].join('\r\n')
+    'text/uri-list': [pathToFileURL('/path/to/first.txt').href, pathToFileURL('/path/to/second.txt').href].join('\r\n')
   })
 ])
 
 // Read the files currently on the clipboard.
-async function readFiles () {
+async function readFiles() {
   const [item] = await clipboard.read()
   if (item.types.includes('text/uri-list')) {
     const blob = await item.getType('text/uri-list')
-    if (blob instanceof Blob) {
-      const uriList = await blob.text()
-      return uriList.split(/\r?\n/).filter(Boolean)
-    }
+    const uriList = await blob.text()
+    return uriList.split(/\r?\n/).filter(Boolean)
   }
   return []
 }
@@ -128,6 +130,13 @@ async function readFiles () {
 
 #### `clipboardItem.types` _Readonly_
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/51707
+```
+-->
+
 A `string[]` property — the MIME types of the data carried by this entry.
 For a constructed `ClipboardItem` these are the keys passed to the
 constructor; for an item returned by
@@ -136,11 +145,11 @@ the platform clipboard currently makes available.
 
 ### Instance Methods
 
-#### `clipboardItem.getType(type)`
+#### `clipboardItem.getType<T extends string>(type)`
 
-* `type` string - mime type to retrieve.
+* `type` T - mime type to retrieve.
 
-Returns `Promise<Blob> | Promise<ClipboardBookmark>` - Resolves with the payload for the
+Returns `Promise<string extends T ? (Blob | ClipboardBookmark) : T extends 'electron application/bookmark' ? ClipboardBookmark : Blob>` - Resolves with the payload for the
 given MIME type. Modeled after the W3C
 [`ClipboardItem.getType`](https://developer.mozilla.org/en-US/docs/Web/API/ClipboardItem/getType)
 method. The promise resolves to a `Blob` for most MIME types; the one
@@ -152,7 +161,7 @@ Rejects when `type` is not present in
 ```js
 const { clipboard } = require('electron')
 
-async function dumpClipboard () {
+async function dumpClipboard() {
   const items = await clipboard.read()
   for (const item of items) {
     for (const type of item.types) {
@@ -165,6 +174,13 @@ async function dumpClipboard () {
 
 #### `clipboardItem.getType(bookmark)`
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/51707
+```
+-->
+
 * `bookmark` 'electron application/bookmark'
 
 Returns `Promise<ClipboardBookmark>` - Resolves with a [ClipboardBookmark](structures/clipboard-bookmark.md)
@@ -174,7 +190,7 @@ Rejects when a bookmark is not available in the clipboard.
 ```js
 const { clipboard } = require('electron')
 
-async function dumpClipboard () {
+async function dumpClipboard() {
   const bookmarkType = 'electron application/bookmark'
   const items = await clipboard.read()
   for (const item of items) {

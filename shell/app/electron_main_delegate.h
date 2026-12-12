@@ -7,7 +7,6 @@
 
 #include <memory>
 #include <string>
-#include <string_view>
 
 #include "base/containers/span.h"
 #include "components/memory_system/memory_system.h"
@@ -39,10 +38,9 @@ class ElectronMainDelegate : public content::ContentMainDelegate {
 
  protected:
   // content::ContentMainDelegate:
-  std::string_view GetBrowserV8SnapshotFilename() override;
   std::optional<int> BasicStartupComplete() override;
   void PreSandboxStartup() override;
-  void SandboxInitialized(const std::string& process_type) override;
+  void SandboxInitialized(InvokedIn invoked_in) override;
   std::optional<int> PreBrowserMain() override;
   std::optional<int> PostEarlyInitialization(InvokedIn invoked_in) override;
   content::ContentClient* CreateContentClient() override;
@@ -65,10 +63,13 @@ class ElectronMainDelegate : public content::ContentMainDelegate {
 
  private:
   std::unique_ptr<content::ContentBrowserClient> browser_client_;
-  std::unique_ptr<content::ContentClient> content_client_;
   std::unique_ptr<content::ContentGpuClient> gpu_client_;
   std::unique_ptr<content::ContentRendererClient> renderer_client_;
   std::unique_ptr<content::ContentUtilityClient> utility_client_;
+  // Declared after the per-process clients so it is destroyed first: the
+  // base content::ContentClient holds raw_ptrs to them, and releasing those
+  // after the pointees are freed trips the dangling pointer detector.
+  std::unique_ptr<content::ContentClient> content_client_;
   std::unique_ptr<tracing::TracingSamplerProfiler> tracing_sampler_profiler_;
 
   memory_system::MemorySystem memory_system_;

@@ -11,10 +11,12 @@
 
 #include "base/base_switches.h"
 #include "base/containers/heap_array.h"
-#include "base/memory/raw_ptr.h"
+#include "base/memory/stack_allocated.h"
 #include "gin/converter.h"
+#include "gin/public/wrapper_info.h"
 #include "mojo/public/cpp/base/big_buffer.h"
 #include "shell/common/api/electron_api_native_image.h"
+#include "shell/common/gin_helper/wrappable_pointer_tags.h"
 #include "shell/common/process_util.h"
 #include "shell/common/serialized_value.h"
 #include "skia/public/mojom/bitmap.mojom.h"
@@ -26,6 +28,8 @@
 
 #if BUILDFLAG(IS_LINUX) && (defined(ARCH_CPU_X86_64) || defined(ARCH_CPU_ARM64))
 #define ENABLE_WEB_ASSEMBLY_TRAP_HANDLER_LINUX
+#include <signal.h>
+
 #include "base/command_line.h"
 #include "base/debug/stack_trace.h"
 #include "components/crash/core/app/crashpad.h"  // nogncheck
@@ -41,9 +45,27 @@ constexpr uint8_t kNativeImageTag = 'i';
 constexpr uint8_t kTrailerOffsetTag = 0xFE;
 constexpr uint8_t kVersionTag = 0xFF;
 
+bool IsElectronApiWrapper(v8::Isolate* isolate, v8::Local<v8::Object> object) {
+  if (!object->IsApiWrapper())
+    return false;
+  // The serializer sees Blink, Node and gin wrappers too, so unwrap with the
+  // generic range and check the type info rather than probing with our tags.
+  auto* wrappable = v8::Object::Unwrap<v8::Object::Wrappable>(
+      isolate, object, v8::kObjectWrappableTagRange);
+  if (!wrappable)
+    return false;
+  const v8::Object::WrapperTypeInfo* info = wrappable->GetWrapperTypeInfo();
+  if (!info || info->type_id != gin::kEmbedderNativeGin)
+    return false;
+  return kElectronWrappableTagRange.Contains(static_cast<v8::CppHeapPointerTag>(
+      static_cast<const gin::WrapperInfo*>(info)->pointer_tag));
+}
+
 }  // namespace
 
 class V8Serializer : public v8::ValueSerializer::Delegate {
+  STACK_ALLOCATED();
+
  public:
   explicit V8Serializer(v8::Isolate* isolate)
       : isolate_(isolate), serializer_(isolate, this) {}
@@ -123,6 +145,15 @@ class V8Serializer : public v8::ValueSerializer::Delegate {
     capacity_ = 0;
   }
 
+  bool HasCustomHostObject(v8::Isolate* isolate) override { return true; }
+
+  v8::Maybe<bool> IsHostObject(v8::Isolate* isolate,
+                               v8::Local<v8::Object> object) override {
+    if (IsElectronApiWrapper(isolate, object))
+      return v8::Just(true);
+    return v8::ValueSerializer::Delegate::IsHostObject(isolate, object);
+  }
+
   v8::Maybe<bool> WriteHostObject(v8::Isolate* isolate,
                                   v8::Local<v8::Object> object) override {
     api::NativeImage* native_image;
@@ -183,7 +214,7 @@ class V8Serializer : public v8::ValueSerializer::Delegate {
     serializer_.WriteUint32(blink_version);
   }
 
-  raw_ptr<v8::Isolate> isolate_;
+  v8::Isolate* isolate_;
   std::vector<uint8_t> heap_;
   mojo_base::BigBuffer transport_;
   size_t capacity_ = 0;
@@ -192,6 +223,8 @@ class V8Serializer : public v8::ValueSerializer::Delegate {
 };
 
 class V8Deserializer : public v8::ValueDeserializer::Delegate {
+  STACK_ALLOCATED();
+
  public:
   V8Deserializer(v8::Isolate* isolate, base::span<const uint8_t> data)
       : isolate_(isolate),
@@ -293,7 +326,7 @@ class V8Deserializer : public v8::ValueDeserializer::Delegate {
     return api::NativeImage::Create(isolate, image);
   }
 
-  raw_ptr<v8::Isolate> isolate_;
+  v8::Isolate* isolate_;
   v8::ValueDeserializer deserializer_;
 };
 
@@ -352,9 +385,19 @@ void SetUpWebAssemblyTrapHandler() {
     return;
   }
 
+  // The stack dump callback below only runs if base's in-process stack dump
+  // handlers are installed, which official builds skip unless
+  // ELECTRON_ENABLE_STACK_DUMPING is set. When nothing handles SIGSEGV yet,
+  // let V8 install its own handler instead.
+  struct sigaction current_action = {};
+  const bool no_sigsegv_handler =
+      sigaction(SIGSEGV, nullptr, &current_action) == 0 &&
+      !(current_action.sa_flags & SA_SIGINFO) &&
+      current_action.sa_handler == SIG_DFL;
+
   const bool use_v8_default_handler =
-      base::CommandLine::ForCurrentProcess()->HasSwitch(
-          ::switches::kDisableInProcessStackTraces);
+      no_sigsegv_handler || base::CommandLine::ForCurrentProcess()->HasSwitch(
+                                ::switches::kDisableInProcessStackTraces);
 
   if (use_v8_default_handler) {
     // There is no signal handler yet, but it's okay if v8 registers one.
@@ -382,13 +425,13 @@ namespace util {
  * UNSAFE_BUFFER_USAGE test, so let's isolate the unsafe API here.
  *
  * Where possible, Electron should use spans returned here instead of
- * |v8::ArrayBufferView::Buffer()->Data()|,
+ * |v8::ArrayBufferView::GetBuffer()->Data()|,
  * |v8::ArrayBufferView::ByteOffset()|,
  * |v8::ArrayBufferView::ByteLength()|.
  */
 base::span<uint8_t> as_byte_span(v8::Local<v8::ArrayBufferView> val) {
-  uint8_t* data = UNSAFE_BUFFERS(static_cast<uint8_t*>(val->Buffer()->Data()) +
-                                 val->ByteOffset());
+  uint8_t* data = UNSAFE_BUFFERS(
+      static_cast<uint8_t*>(val->GetBuffer()->Data()) + val->ByteOffset());
   const size_t size = val->ByteLength();
   return UNSAFE_BUFFERS(base::span{data, size});
 }

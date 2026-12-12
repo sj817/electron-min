@@ -139,7 +139,7 @@ Let's break down this configuration:
 * `dependencies`: The `node-addon-api` dependency. Similar to the include dirs, this executes a Node.js command to get the proper configuration.
 * `defines`: Preprocessor definitions. Here we're enabling C++ exceptions for node-addon-api.
 Platform-specific settings:
-* `cflags`! and cflags_cc!: Compiler flags for Unix-like systems
+* `cflags!` and `cflags_cc!`: Compiler flags for Unix-like systems
 * `xcode_settings`: Settings specific to macOS/Xcode compiler
 * `msvs_settings`: Settings specific to Microsoft Visual Studio on Windows
 
@@ -269,8 +269,6 @@ Let's break down this code:
 
 Now, let's create a JavaScript wrapper to make the addon easier to use. Create `js/index.js`:
 
-<!-- eslint-disable import/newline-after-import,import/order -->
-
 ```js title='js/index.js' @ts-expect-error=[5]
 const EventEmitter = require('node:events')
 
@@ -281,7 +279,7 @@ const native = bindings('my_addon')
 
 // Create a nice JavaScript wrapper
 class MyNativeAddon extends EventEmitter {
-  constructor () {
+  constructor() {
     super()
 
     // Create an instance of our C++ class
@@ -289,7 +287,7 @@ class MyNativeAddon extends EventEmitter {
   }
 
   // Wrap the C++ method with a nicer JavaScript API
-  helloWorld (input = '') {
+  helloWorld(input = '') {
     if (typeof input !== 'string') {
       throw new TypeError('Input must be a string')
     }

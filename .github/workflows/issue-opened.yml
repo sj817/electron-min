@@ -20,7 +20,7 @@ jobs:
           creds: ${{ secrets.ISSUE_TRIAGE_GH_APP_CREDS }}
           org: electron
       - name: Add to Issue Triage
-        uses: dsanders11/project-actions/add-item@4b06452b0128cf601dac14399aa668a8eed2d684 # v2.0.1
+        uses: dsanders11/project-actions/add-item@d5490cb5784c8570b072fbf02f974fd5ee3e145f # v2.1.0
         with:
           field: Reporter
           field-value: ${{ github.event.issue.user.login }}
@@ -46,11 +46,12 @@ jobs:
             .yarn
           persist-credentials: false
       - run: yarn workspaces focus @electron/gha-workflows
-      - name: Add labels
+      - name: Add labels and set issue type
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: add-labels
         env:
           ISSUE_BODY: ${{ github.event.issue.body }}
+          LOOKS_LIKE_BUG_REPORT: ${{ contains(github.event.issue.body, '# Expected Behavior') }}
         with:
           github-token: ${{ steps.generate-token.outputs.token }}
           script: |
@@ -68,6 +69,16 @@ jobs:
             const tree = fromMarkdown(process.env.ISSUE_BODY);
 
             const labels = [];
+
+            if (process.env.LOOKS_LIKE_BUG_REPORT === 'true') {
+              labels.push('bug :beetle:');
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number,
+                type: 'Bug',
+              });
+            }
 
             const electronVersion = select('heading:has(> text[value="Electron Version"]) + paragraph > text', tree)?.value.trim();
             if (electronVersion !== undefined) {

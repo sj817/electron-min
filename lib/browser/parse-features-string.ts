@@ -2,7 +2,7 @@
  * Utilities to parse comma-separated key value pairs used in browser APIs.
  * For example: "x=100,y=200,width=500,height=500"
  */
-import { BrowserWindowConstructorOptions } from 'electron/main';
+import type { BrowserWindowConstructorOptions } from 'electron/main';
 
 type RequiredBrowserWindowConstructorOptions = Required<BrowserWindowConstructorOptions>;
 type IntegerBrowserWindowOptionKeys = {
@@ -49,6 +49,9 @@ const keysOfTypeNumber = new Set([
  */
 type CoercedValue = string | number | boolean;
 function coerce(key: string, value: string): CoercedValue {
+  if (key === 'opacity') {
+    return parseFloat(value);
+  }
   if (keysOfTypeNumber.has(key)) {
     return parseInt(value, 10);
   }

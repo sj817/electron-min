@@ -17,7 +17,7 @@ const envNoAsar = process.env.ELECTRON_NO_ASAR && process.type !== 'browser' && 
 const isAsarDisabled = () => process.noAsar || envNoAsar;
 
 // realm.js is a script, not a module, so its loader exports have no type.
-const { internalBinding } = __non_webpack_require__('internal/bootstrap/realm') as {
+const { internalBinding } = require('internal/bootstrap/realm') as {
   internalBinding: (name: string) => any;
 };
 
@@ -37,10 +37,8 @@ const { kUsePromises } = binding;
 const cachedArchives = new Map<string, NodeJS.AsarArchive>();
 
 const getOrCreateArchive = (archivePath: string) => {
-  const isCached = cachedArchives.has(archivePath);
-  if (isCached) {
-    return cachedArchives.get(archivePath)!;
-  }
+  const cached = cachedArchives.get(archivePath);
+  if (cached !== undefined) return cached;
 
   try {
     const newArchive = new asar.Archive(archivePath);
@@ -51,43 +49,88 @@ const getOrCreateArchive = (archivePath: string) => {
   }
 };
 
-process._getOrCreateArchive = getOrCreateArchive;
+const { getValidatedPath, getOptions, getDirent, getStatsFromBinding, stringToFlags, vfsState } =
+  require('internal/fs/utils') as typeof import('@node/lib/internal/fs/utils');
 
-const asarRe = /\.asar/i;
+const { assignFunctionName } = require('internal/util') as typeof import('@node/lib/internal/util');
 
-const { getValidatedPath, getOptions, getDirent, getStatsFromBinding } = __non_webpack_require__(
-  'internal/fs/utils'
-) as typeof import('@node/lib/internal/fs/utils');
+const { validateBoolean, validateFunction } =
+  require('internal/validators') as typeof import('@node/lib/internal/validators');
 
-const { assignFunctionName } = __non_webpack_require__('internal/util') as typeof import('@node/lib/internal/util');
-
-const { validateBoolean, validateFunction } = __non_webpack_require__(
-  'internal/validators'
-) as typeof import('@node/lib/internal/validators');
-
-const { codes: errorCodes } = __non_webpack_require__('internal/errors') as typeof import('@node/lib/internal/errors');
+const { codes: errorCodes } = require('internal/errors') as typeof import('@node/lib/internal/errors');
 
 // In the renderer node internals use the node global URL but we do not set that to be
 // the global URL instance.  We need to do instanceof checks against the internal URL impl
-const { URL: NodeURL } = __non_webpack_require__('internal/url') as typeof import('@node/lib/internal/url');
+const { URL: NodeURL } = require('internal/url') as typeof import('node:url');
+
+type SplitPathResult = { isAsar: false } | { isAsar: true; asarPath: string; filePath: string };
+
+const NOT_ASAR: SplitPathResult = Object.freeze({ isAsar: <const>false });
+
+const kNeedsNormalization = -2;
+const isWindows = process.platform === 'win32';
+const isSeparatorCode = isWindows ? (c: number) => c === 47 || c === 92 : (c: number) => c === 47;
+
+// Cheap pre-check so the many paths that cannot involve an archive never
+// leave JS.
+const asarRe = /\.asar/i;
+
+const splitStringPath = (archivePath: string): SplitPathResult => {
+  if (!asarRe.test(archivePath)) return NOT_ASAR;
+
+  // Windows paths are always run through path.normalize() first (drive
+  // letters, mixed separators); POSIX paths only when the native side reports
+  // ".", ".." or empty components, which user code rarely passes and the
+  // module loader never does.
+  if (isWindows) archivePath = path.normalize(archivePath);
+  let prefixLength = asar.splitPath(archivePath, !isWindows);
+  if (prefixLength === kNeedsNormalization) {
+    archivePath = path.normalize(archivePath);
+    prefixLength = asar.splitPath(archivePath, false);
+  }
+  if (prefixLength < 0) return NOT_ASAR;
+
+  // The entry path is whatever follows the archive, without the separators
+  // around it.
+  let start = prefixLength;
+  let end = archivePath.length;
+  while (start < end && isSeparatorCode(archivePath.charCodeAt(start))) start++;
+  while (end > start && isSeparatorCode(archivePath.charCodeAt(end - 1))) end--;
+  return {
+    isAsar: true,
+    asarPath: archivePath.slice(0, prefixLength),
+    filePath: start < end ? archivePath.slice(start, end) : ''
+  };
+};
 
 // Separate asar package's path from full path.
-const splitPath = (archivePathOrBuffer: string | Buffer | URL) => {
+const splitPath = (archivePathOrBuffer: string | Buffer | URL): SplitPathResult => {
   // Shortcut for disabled asar.
-  if (isAsarDisabled()) return { isAsar: <const>false };
+  if (isAsarDisabled()) return NOT_ASAR;
 
-  // Check for a bad argument type.
   let archivePath = archivePathOrBuffer;
-  if (Buffer.isBuffer(archivePathOrBuffer)) {
-    archivePath = archivePathOrBuffer.toString();
+  if (typeof archivePath !== 'string') {
+    // Check for a bad argument type.
+    if (Buffer.isBuffer(archivePathOrBuffer)) {
+      archivePath = archivePathOrBuffer.toString();
+    } else if (archivePath instanceof NodeURL) {
+      archivePath = getValidatedPath(archivePath);
+    }
+    if (typeof archivePath !== 'string') return NOT_ASAR;
   }
-  if (archivePath instanceof NodeURL) {
-    archivePath = getValidatedPath(archivePath);
-  }
-  if (typeof archivePath !== 'string') return { isAsar: <const>false };
-  if (!asarRe.test(archivePath)) return { isAsar: <const>false };
+  return splitStringPath(archivePath);
+};
 
-  return asar.splitPath(path.normalize(archivePath));
+// readdir(withFileTypes) for a directory inside an archive: one native call
+// that returns every child's name and type, turned into node Dirents whose
+// parentPath is the path the caller passed.
+const readAsarDirents = (archive: NodeJS.AsarArchive, filePath: string, parentPath: string): Dirent[] | false => {
+  const listing = archive.readdirWithTypes(filePath);
+  if (!listing) return false;
+  const { 0: names, 1: types } = listing;
+  const dirents: Dirent[] = new Array(names.length);
+  for (let i = 0; i < names.length; i++) dirents[i] = getDirent(parentPath, names[i], types[i])!;
+  return dirents;
 };
 
 // The on-disk location of an entry that was left outside of the archive
@@ -147,36 +190,58 @@ const kExecuteMode = 0o111;
 // Permissions follow the usual defaults (0644 files, 0755 directories and
 // executables, 0777 symlinks) so that copies of these entries made with the
 // reported mode remain usable.
-function makeStatArray(type: AsarFileType, size: number, ino: number, useBigint: boolean, executable = false) {
+//
+// The constant fields are written once into module-level scratch arrays (the
+// same trick node's own binding uses with `statValues`); a call only stores
+// the four that vary. `fillStatArray` hands back the shared scratch array, so
+// its result must be consumed synchronously (getStatsFromBinding copies the
+// values out); `makeStatArray` returns a private copy for results that are
+// delivered later through a request object.
+const kStatFields = 18;
+const statScratch = new Float64Array(kStatFields);
+const bigintStatScratch = new BigInt64Array(kStatFields);
+statScratch[0] = 1; // dev
+statScratch[2] = 1; // nlink
+statScratch[3] = uid;
+statScratch[4] = gid;
+statScratch[6] = 4096; // blksize
+for (let i = 10; i < kStatFields; i += 2) {
+  statScratch[i] = fakeTimeSec; // a/m/c/birthtime
+  statScratch[i + 1] = fakeTimeNsec;
+}
+for (let i = 0; i < kStatFields; i++) bigintStatScratch[i] = BigInt(statScratch[i]);
+
+function statMode(type: AsarFileType, executable: boolean) {
   let mode = kReadOnlyMode | fileTypeToMode.get(type)!;
   if (executable || type !== AsarFileType.kFile) mode |= kExecuteMode;
   if (type === AsarFileType.kLink) mode |= 0o022;
-  const values = [
-    1, // dev
-    mode,
-    1, // nlink
-    uid,
-    gid,
-    0, // rdev
-    4096, // blksize
-    ino,
-    size,
-    Math.ceil(size / 512), // blocks (512-byte units)
-    fakeTimeSec,
-    fakeTimeNsec, // atime
-    fakeTimeSec,
-    fakeTimeNsec, // mtime
-    fakeTimeSec,
-    fakeTimeNsec, // ctime
-    fakeTimeSec,
-    fakeTimeNsec // birthtime
-  ];
-  return useBigint ? new BigInt64Array(values.map(BigInt)) : new Float64Array(values);
+  return mode;
+}
+
+function fillStatArray(type: AsarFileType, size: number, ino: number, useBigint: boolean, executable = false) {
+  const mode = statMode(type, executable);
+  const blocks = Math.ceil(size / 512); // 512-byte units
+  if (useBigint) {
+    bigintStatScratch[1] = BigInt(mode);
+    bigintStatScratch[7] = BigInt(ino);
+    bigintStatScratch[8] = BigInt(size);
+    bigintStatScratch[9] = BigInt(blocks);
+    return bigintStatScratch;
+  }
+  statScratch[1] = mode;
+  statScratch[7] = ino;
+  statScratch[8] = size;
+  statScratch[9] = blocks;
+  return statScratch;
+}
+
+function makeStatArray(type: AsarFileType, size: number, ino: number, useBigint: boolean, executable = false) {
+  return fillStatArray(type, size, ino, useBigint, executable).slice();
 }
 
 const asarStatsToFsStats = function (stats: NodeJS.AsarFileStat, options?: any) {
   const useBigint = Boolean(options && typeof options === 'object' && options.bigint);
-  return getStatsFromBinding(makeStatArray(stats.type, stats.size, ++nextInode, useBigint, stats.executable));
+  return getStatsFromBinding(fillStatArray(stats.type, stats.size, ++nextInode, useBigint, stats.executable));
 };
 
 const enum AsarError {
@@ -435,7 +500,8 @@ const sha256HexSync = (buffer: Uint8Array) => getCrypto().createHash('sha256').u
 // Hashes off the JS thread; used by the asynchronous read paths so that
 // validating a block never stalls the event loop.
 const sha256HexAsync = async (buffer: Uint8Array) => {
-  const digest = await getCrypto().webcrypto.subtle.digest('SHA-256', buffer);
+  // Archive reads are never backed by a SharedArrayBuffer.
+  const digest = await getCrypto().webcrypto.subtle.digest('SHA-256', buffer as Uint8Array<ArrayBuffer>);
   return Buffer.from(digest).toString('hex');
 };
 
@@ -816,8 +882,12 @@ function openAsarEntry(
 // Override fs APIs.
 export const wrapFsWithAsar = (fs: Record<string, any>) => {
   const logFDs = new Map<string, number>();
+  // Read once at startup (set it in the environment that launches the app):
+  // process.env goes through node's env interceptor and this is consulted on
+  // every read of a packed file.
+  const logAsarReads = Boolean(process.env.ELECTRON_LOG_ASAR_READS);
   const logASARAccess = (asarPath: string, filePath: string, offset: number) => {
-    if (!process.env.ELECTRON_LOG_ASAR_READS) return;
+    if (!logAsarReads) return;
     if (!logFDs.has(asarPath)) {
       const logFilename = `${path.basename(asarPath, '.asar')}-access-log.txt`;
       const logPath = path.join((require('os') as typeof os).tmpdir(), logFilename);
@@ -903,7 +973,15 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     nextTick(callback, [null, fsStats]);
   };
 
-  fs.promises.lstat = util.promisify(fs.lstat);
+  // Paths outside archives keep fsPromises' own implementation, which does
+  // not go through a callback request. The wrapper is async so that an
+  // invalid path (such as a non-file: URL) rejects rather than throws.
+  const { lstat: lstatPromise } = fs.promises;
+  const promisifiedLstat = util.promisify(fs.lstat);
+  fs.promises.lstat = async function (pathArgument: string, options: any) {
+    if (!splitPath(pathArgument).isAsar) return lstatPromise.apply(this, arguments);
+    return promisifiedLstat(pathArgument, options);
+  };
 
   const { statSync } = fs;
   fs.statSync = (pathArgument: string, options: any) => {
@@ -955,9 +1033,30 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     nextTick(callback, [null, asarStatsToFsStats(resolved.stats, options)]);
   };
 
-  fs.promises.stat = util.promisify(fs.stat);
+  const { stat: statPromise } = fs.promises;
+  const promisifiedStat = util.promisify(fs.stat);
+  fs.promises.stat = async function (pathArgument: string, options: any) {
+    if (!splitPath(pathArgument).isAsar) return statPromise.apply(this, arguments);
+    return promisifiedStat(pathArgument, options);
+  };
 
-  const wrapRealpathSync = function (realpathSync: Function) {
+  // The on-disk real path of an archive file, per archive path. An archive is
+  // held open (and its parsed header reused) for the life of the process once
+  // it is in `cachedArchives`, so where its own path resolves to is treated as
+  // equally fixed instead of being re-resolved through the real filesystem on
+  // every realpath() of an entry inside it -- the module loader does one per
+  // file it loads. Only successful lookups of archives that opened are kept.
+  // realpath() and realpath.native() can disagree (case-insensitive volumes,
+  // substituted drives), so each variant keeps its own answers.
+  const archiveRealPaths = { js: new Map<string, string>(), native: new Map<string, string>() };
+  const encodeRealpathResult = (result: string, options: any) => {
+    const encoding = !options ? null : typeof options === 'string' ? options : options.encoding;
+    if (!encoding || encoding === 'utf8' || encoding === 'utf-8') return result;
+    const buffer = Buffer.from(result);
+    return encoding === 'buffer' ? buffer : buffer.toString(encoding);
+  };
+
+  const wrapRealpathSync = function (realpathSync: Function, resolvedArchives: Map<string, string>) {
     return function (this: any, pathArgument: string, options: any) {
       const pathInfo = splitPath(pathArgument);
       if (!pathInfo.isAsar) return realpathSync.apply(this, arguments);
@@ -973,15 +1072,20 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
         throw createError(AsarError.NOT_FOUND, { asarPath, filePath });
       }
 
-      return path.join(realpathSync(asarPath, options), fileRealPath);
+      let archiveRealPath = resolvedArchives.get(asarPath);
+      if (archiveRealPath === undefined) {
+        archiveRealPath = String(realpathSync(asarPath));
+        resolvedArchives.set(asarPath, archiveRealPath);
+      }
+      return encodeRealpathResult(path.join(archiveRealPath, fileRealPath), options);
     };
   };
 
   const { realpathSync } = fs;
-  fs.realpathSync = wrapRealpathSync(realpathSync);
-  fs.realpathSync.native = wrapRealpathSync(realpathSync.native);
+  fs.realpathSync = wrapRealpathSync(realpathSync, archiveRealPaths.js);
+  fs.realpathSync.native = wrapRealpathSync(realpathSync.native, archiveRealPaths.native);
 
-  const wrapRealpath = function (realpath: Function) {
+  const wrapRealpath = function (realpath: Function, resolvedArchives: Map<string, string>) {
     return function (this: any, pathArgument: string, options: any, callback: any) {
       const pathInfo = splitPath(pathArgument);
       if (!pathInfo.isAsar) return realpath.apply(this, arguments);
@@ -1006,10 +1110,16 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
         return;
       }
 
-      realpath(asarPath, options, (error: Error | null, archiveRealPath: string) => {
+      const cachedRealPath = resolvedArchives.get(asarPath);
+      if (cachedRealPath !== undefined) {
+        nextTick(callback, [null, encodeRealpathResult(path.join(cachedRealPath, fileRealPath), options)]);
+        return;
+      }
+
+      realpath(asarPath, (error: Error | null, archiveRealPath: string) => {
         if (error === null) {
-          const fullPath = path.join(archiveRealPath, fileRealPath);
-          callback(null, fullPath);
+          resolvedArchives.set(asarPath, archiveRealPath);
+          callback(null, encodeRealpathResult(path.join(archiveRealPath, fileRealPath), options));
         } else {
           callback(error);
         }
@@ -1018,8 +1128,8 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
   };
 
   const { realpath } = fs;
-  fs.realpath = wrapRealpath(realpath);
-  fs.realpath.native = wrapRealpath(realpath.native);
+  fs.realpath = wrapRealpath(realpath, archiveRealPaths.js);
+  fs.realpath.native = wrapRealpath(realpath.native, archiveRealPaths.native);
 
   fs.promises.realpath = util.promisify(fs.realpath.native);
 
@@ -1302,131 +1412,135 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     | null;
   type ReaddirCallback = (err: NodeJS.ErrnoException | null, files?: string[]) => void;
 
-  const processReaddirResult = (args: any) =>
-    args.context.withFileTypes ? handleDirents(args) : handleFilePaths(args);
+  // Recursive readdir walks the tree breadth-first like Node.js does: each
+  // directory's entries in listing order, descending into directories and
+  // symbolic links to directories, with names relative to the path as given.
+  // Unlike Node's native walk, archives met along the way are walked as
+  // directories, and directories inside archives are listed from the archive.
+  interface RecursiveReaddir {
+    withFileTypes: boolean;
+    encoding: any;
+    basePath: string | Buffer;
+    results: any[];
+    // Directories to list, and their paths relative to basePath.
+    dirs: string[];
+    prefixes: (string | Buffer)[];
+  }
 
-  function handleDirents({ result, currentPath, context }: { result: any[]; currentPath: string; context: any }) {
-    const length = result[0].length;
-    for (let i = 0; i < length; i++) {
-      const resultPath = path.join(currentPath, result[0][i]);
-      const info = splitPath(resultPath);
+  const kDirentDir = (constants as any).UV_DIRENT_DIR;
+  const kDirentLink = (constants as any).UV_DIRENT_LINK;
+  const kDirentUnknown = (constants as any).UV_DIRENT_UNKNOWN;
 
-      let type = result[1][i];
+  const startRecursiveReaddir = (basePath: string | Buffer, options: any): RecursiveReaddir => ({
+    withFileTypes: Boolean(options?.withFileTypes),
+    encoding: options?.encoding,
+    basePath,
+    results: [],
+    dirs: [typeof basePath === 'string' ? basePath : basePath.toString()],
+    prefixes: ['']
+  });
+
+  // A directory inside an archive, shaped like binding.readdir()'s result
+  // with file types: [names, types].
+  const readArchiveDirWithTypes = (pathInfo: { asarPath: string; filePath: string }, encoding: any) => {
+    const { asarPath, filePath } = pathInfo;
+    const archive = getOrCreateArchive(asarPath);
+    if (!archive) throw createError(AsarError.INVALID_ARCHIVE, { asarPath });
+    const listing = archive.readdirWithTypes(filePath);
+    if (!listing) throw createError(AsarError.NOT_FOUND, { asarPath, filePath });
+    const names = encoding === 'buffer' ? listing[0].map((name: string) => Buffer.from(name)) : listing[0];
+    return [names, listing[1]];
+  };
+
+  const toBuffer = (value: string | Buffer) => (typeof value === 'string' ? Buffer.from(value) : value);
+
+  const joinRelativePath = (prefix: string | Buffer, name: string | Buffer) => {
+    if (prefix.length === 0) return name;
+    if (typeof prefix === 'string' && typeof name === 'string') return `${prefix}${path.sep}${name}`;
+    return Buffer.concat([toBuffer(prefix), Buffer.from(path.sep), toBuffer(name)]);
+  };
+
+  // The parentPath of the Dirents below basePath, as Node.js builds it: a
+  // Buffer whenever basePath or the relative path is one.
+  const joinParentPath = (basePath: string | Buffer, relative: string | Buffer) => {
+    if (typeof basePath === 'string' && typeof relative === 'string') return path.join(basePath, relative);
+    const base = toBuffer(basePath);
+    const parts = [base];
+    const last = base.length === 0 ? -1 : base[base.length - 1];
+    const endsWithSeparator = last === 0x2f || (process.platform === 'win32' && last === 0x5c); // '/' or '\\'
+    if (!endsWithSeparator) {
+      parts.push(Buffer.from(path.sep));
+    }
+    parts.push(toBuffer(relative));
+    return Buffer.concat(parts);
+  };
+
+  // Adds the entries of context.dirs[index] to the results, and the
+  // directories among them to the directories still to list.
+  const collectRecursiveReaddir = (context: RecursiveReaddir, index: number, { 0: names, 1: types }: any[]) => {
+    const dir = context.dirs[index];
+    const prefix = context.prefixes[index];
+    const parentPath = index === 0 ? context.basePath : joinParentPath(context.basePath, prefix);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const fullPath = path.join(dir, typeof name === 'string' ? name : name.toString());
+      let type = types[i];
+      // Archives, and the entries inside them, take their type from the
+      // archive, so an archive is listed and walked as a directory.
+      const info = splitPath(fullPath);
       if (info.isAsar) {
-        const archive = getOrCreateArchive(info.asarPath);
-        if (!archive) continue;
-        const stats = archive.stat(info.filePath);
-        if (!stats) continue;
-        type = stats.type;
+        const stats = getOrCreateArchive(info.asarPath)?.stat(info.filePath);
+        if (stats) type = stats.type;
       }
-
-      const dirent = getDirent(currentPath, result[0][i], type);
-      const stat = statTypeForReaddir(resultPath);
-
-      context.readdirResults.push(dirent);
-      if (dirent!.isDirectory() || stat === 1) {
-        context.pathsQueue.push(path.join(dirent!.parentPath, dirent!.name));
+      const isDirectory =
+        type === kDirentDir ||
+        ((type === kDirentLink || type === kDirentUnknown) && statTypeForReaddir(fullPath) === 1);
+      const relative = joinRelativePath(prefix, name);
+      context.results.push(context.withFileTypes ? getDirent(parentPath, name, type) : relative);
+      if (isDirectory) {
+        context.dirs.push(fullPath);
+        context.prefixes.push(relative);
       }
     }
-  }
+  };
 
-  function handleFilePaths({ result, currentPath, context }: { result: string[]; currentPath: string; context: any }) {
-    for (let i = 0; i < result.length; i++) {
-      const resultPath = path.join(currentPath, result[i]);
-      const relativeResultPath = path.relative(context.basePath, resultPath);
-      const stat = statTypeForReaddir(resultPath);
-      context.readdirResults.push(relativeResultPath);
-
-      if (stat === 1) {
-        context.pathsQueue.push(resultPath);
+  function readdirRecursive(basePath: string | Buffer, options: ReaddirOptions, callback: ReaddirCallback) {
+    const context = startRecursiveReaddir(basePath, options);
+    let next = 0;
+    const read = () => {
+      if (next >= context.dirs.length) {
+        callback(null, context.results);
+        return;
       }
-    }
-  }
-
-  function readdirRecursive(basePath: string, options: ReaddirOptions, callback: ReaddirCallback) {
-    const context = {
-      withFileTypes: Boolean(options!.withFileTypes),
-      encoding: options!.encoding,
-      basePath,
-      readdirResults: [],
-      pathsQueue: [basePath]
-    };
-
-    let i = 0;
-
-    function read(pathArg: string) {
+      const index = next++;
+      const pathInfo = splitPath(context.dirs[index]);
+      if (pathInfo.isAsar) {
+        try {
+          collectRecursiveReaddir(context, index, readArchiveDirWithTypes(pathInfo, context.encoding));
+        } catch (error) {
+          nextTick(callback, [error]);
+          return;
+        }
+        process.nextTick(read);
+        return;
+      }
       const req = new binding.FSReqCallback();
-      req.oncomplete = (err: any, result: string) => {
+      req.oncomplete = (err: any, result: any[]) => {
         if (err) {
           callback(err);
           return;
         }
-
-        if (result === undefined) {
-          callback(null, context.readdirResults);
+        try {
+          collectRecursiveReaddir(context, index, result);
+        } catch (error) {
+          callback(error as NodeJS.ErrnoException);
           return;
         }
-
-        processReaddirResult({
-          result,
-          currentPath: pathArg,
-          context
-        });
-
-        if (i < context.pathsQueue.length) {
-          read(context.pathsQueue[i++]);
-        } else {
-          callback(null, context.readdirResults);
-        }
+        read();
       };
-
-      const pathInfo = splitPath(pathArg);
-      if (pathInfo.isAsar) {
-        let readdirResult;
-        const { asarPath, filePath } = pathInfo;
-
-        const archive = getOrCreateArchive(asarPath);
-        if (!archive) {
-          const error = createError(AsarError.INVALID_ARCHIVE, { asarPath });
-          nextTick(callback, [error]);
-          return;
-        }
-
-        readdirResult = archive.readdir(filePath);
-        if (!readdirResult) {
-          const error = createError(AsarError.NOT_FOUND, { asarPath, filePath });
-          nextTick(callback, [error]);
-          return;
-        }
-
-        // If we're in an asar dir, we need to ensure the result is in the same format as the
-        // native call to readdir withFileTypes i.e. an array of arrays.
-        if (context.withFileTypes) {
-          readdirResult = [
-            [...readdirResult],
-            readdirResult.map((p: string) => {
-              return statTypeForReaddir(path.join(pathArg, p));
-            })
-          ];
-        }
-
-        processReaddirResult({
-          result: readdirResult,
-          currentPath: pathArg,
-          context
-        });
-
-        if (i < context.pathsQueue.length) {
-          read(context.pathsQueue[i++]);
-        } else {
-          callback(null, context.readdirResults);
-        }
-      } else {
-        binding.readdir(pathArg, context.encoding, context.withFileTypes, req);
-      }
-    }
-
-    read(context.pathsQueue[i++]);
+      binding.readdir(index === 0 ? basePath : context.dirs[index], context.encoding, true, req);
+    };
+    read();
   }
 
   const { readdir } = fs;
@@ -1442,6 +1556,14 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     }
 
     if (options?.recursive) {
+      // Like Node's own readdir, let a mounted virtual file system answer
+      // first; the walk below only knows the real file system and archives.
+      const vfs = vfsState.handlers as any;
+      const vfsPromise = vfs === null ? undefined : vfs.readdir(pathArgument, options);
+      if (vfsPromise !== undefined) {
+        vfsPromise.then((result: any) => callback!(null, result), callback!);
+        return;
+      }
       readdirRecursive(pathArgument, options, callback);
       return;
     }
@@ -1457,26 +1579,10 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
       return;
     }
 
-    const files = archive.readdir(filePath);
+    const files = options?.withFileTypes ? readAsarDirents(archive, filePath, pathArgument) : archive.readdir(filePath);
     if (!files) {
       const error = createError(AsarError.NOT_FOUND, { asarPath, filePath });
       nextTick(callback!, [error]);
-      return;
-    }
-
-    if (options?.withFileTypes) {
-      const dirents = [];
-      for (const file of files) {
-        const childPath = path.join(filePath, file);
-        const stats = archive.stat(childPath);
-        if (!stats) {
-          const error = createError(AsarError.NOT_FOUND, { asarPath, filePath: childPath });
-          nextTick(callback!, [error]);
-          return;
-        }
-        dirents.push(getDirent(pathArgument, file, stats.type));
-      }
-      nextTick(callback!, [null, dirents]);
       return;
     }
 
@@ -1493,6 +1599,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     }
 
     if (options?.recursive) {
+      const vfs = vfsState.handlers as any;
+      const vfsPromise = vfs === null ? undefined : vfs.readdir(pathArgument, options);
+      if (vfsPromise !== undefined) return vfsPromise;
       return readdirRecursivePromises(pathArgument, options);
     }
 
@@ -1505,22 +1614,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
       return Promise.reject(createError(AsarError.INVALID_ARCHIVE, { asarPath }));
     }
 
-    const files = archive.readdir(filePath);
+    const files = options?.withFileTypes ? readAsarDirents(archive, filePath, pathArgument) : archive.readdir(filePath);
     if (!files) {
       return Promise.reject(createError(AsarError.NOT_FOUND, { asarPath, filePath }));
-    }
-
-    if (options?.withFileTypes) {
-      const dirents = [];
-      for (const file of files) {
-        const childPath = path.join(filePath, file);
-        const stats = archive.stat(childPath);
-        if (!stats) {
-          throw createError(AsarError.NOT_FOUND, { asarPath, filePath: childPath });
-        }
-        dirents.push(getDirent(pathArgument, file, stats.type));
-      }
-      return Promise.resolve(dirents);
     }
 
     return Promise.resolve(files);
@@ -1536,6 +1632,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     }
 
     if (options?.recursive) {
+      const vfs = vfsState.handlers as any;
+      const vfsResult = vfs === null ? undefined : vfs.readdirSync(pathArgument, options);
+      if (vfsResult !== undefined) return vfsResult;
       return readdirSyncRecursive(pathArgument, options);
     }
 
@@ -1548,22 +1647,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
       throw createError(AsarError.INVALID_ARCHIVE, { asarPath });
     }
 
-    const files = archive.readdir(filePath);
+    const files = options?.withFileTypes ? readAsarDirents(archive, filePath, pathArgument) : archive.readdir(filePath);
     if (!files) {
       throw createError(AsarError.NOT_FOUND, { asarPath, filePath });
-    }
-
-    if (options?.withFileTypes) {
-      const dirents = [];
-      for (const file of files) {
-        const childPath = path.join(filePath, file);
-        const stats = archive.stat(childPath);
-        if (!stats) {
-          throw createError(AsarError.NOT_FOUND, { asarPath, filePath: childPath });
-        }
-        dirents.push(getDirent(pathArgument, file, stats.type));
-      }
-      return dirents;
     }
 
     return files;
@@ -1590,10 +1676,11 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
   const kModuleStatCacheLimit = 16 * 1024;
   const { internalModuleStat } = binding;
   internalBinding('fs').internalModuleStat = (pathArgument: string) => {
+    // Only archive paths are ever cached, so a hit needs no splitPath().
+    const cached = moduleStatCache.get(pathArgument);
+    if (cached !== undefined && !isAsarDisabled()) return cached;
     const pathInfo = splitPath(pathArgument);
     if (!pathInfo.isAsar) return internalModuleStat(pathArgument);
-    const cached = moduleStatCache.get(pathArgument);
-    if (cached !== undefined) return cached;
     const { asarPath, filePath } = pathInfo;
 
     // -ENOENT; not cached, the archive may appear later.
@@ -1608,151 +1695,93 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     return result;
   };
 
-  async function readdirRecursivePromises(originalPath: string, options: ReaddirOptions) {
-    const result: any[] = [];
-
-    const pathInfo = splitPath(originalPath);
-    let queue: [string, string[]][] = [];
-    const withFileTypes = Boolean(options?.withFileTypes);
-
-    let initialItem = [];
-    if (pathInfo.isAsar) {
-      const archive = getOrCreateArchive(pathInfo.asarPath);
-      if (!archive) return result;
-      const files = archive.readdir(pathInfo.filePath);
-      if (!files) return result;
-
-      // If we're in an asar dir, we need to ensure the result is in the same format as the
-      // native call to readdir withFileTypes i.e. an array of arrays.
-      initialItem = files;
-      if (withFileTypes) {
-        initialItem = [
-          [...initialItem],
-          initialItem.map((p: string) => {
-            return statTypeForReaddir(path.join(originalPath, p));
-          })
-        ];
-      }
-    } else {
-      initialItem = await binding.readdir(
-        path.toNamespacedPath(originalPath),
-        options!.encoding,
-        withFileTypes,
-        kUsePromises
-      );
+  // Native legacyMainResolve() stats paths directly via uv_fs_stat(), which
+  // bypasses ASAR archives. Wrap the binding method (called dynamically via
+  // internalFsBinding.legacyMainResolve in Node's internal/modules/helpers.js)
+  // so ESM -> CJS package resolution works inside ASAR without conflicting
+  // with node:vfs loader overrides.
+  const { legacyMainResolve } = binding;
+  const { legacyMainResolveExtensions, legacyMainResolveExtensionsIndexes } = require('internal/modules/helpers') as {
+    legacyMainResolveExtensions: string[];
+    legacyMainResolveExtensionsIndexes: { kResolvedByMainIndexNode: number };
+  };
+  const { fileURLToPath } = require('internal/url') as typeof import('node:url');
+  const permission = require('internal/process/permission') as {
+    isEnabled: () => boolean;
+    isAuditMode: () => boolean;
+    has: (scope: string, reference?: string) => boolean;
+  };
+  internalBinding('fs').legacyMainResolve = (
+    pkgPath: string,
+    main: string | undefined,
+    base: string | undefined
+  ): number => {
+    if (isAsarDisabled() || (!asarRe.test(pkgPath) && (typeof main !== 'string' || !asarRe.test(main)))) {
+      return legacyMainResolve(pkgPath, main, base);
     }
 
-    queue = [[originalPath, initialItem]];
-
-    if (withFileTypes) {
-      while (queue.length > 0) {
-        // @ts-expect-error this is a valid array destructure assignment.
-        const { 0: pathArg, 1: readDir } = queue.pop();
-        for (const dirent of getDirents(pathArg, readDir)) {
-          result.push(dirent);
-          if (dirent.isDirectory()) {
-            const direntPath = path.join(pathArg, dirent.name);
-            const info = splitPath(direntPath);
-            let readdirResult;
-            if (info.isAsar) {
-              const archive = getOrCreateArchive(info.asarPath);
-              if (!archive) continue;
-              const files = archive.readdir(info.filePath);
-              if (!files) continue;
-
-              readdirResult = [
-                [...files],
-                files.map((p: string) => {
-                  return statTypeForReaddir(path.join(direntPath, p));
-                })
-              ];
-            } else {
-              readdirResult = await binding.readdir(direntPath, options!.encoding, true, kUsePromises);
-            }
-            queue.push([direntPath, readdirResult]);
-          }
-        }
+    const fileExists = (candidate: string) => {
+      const namespaced = path.toNamespacedPath(candidate);
+      if (permission.isEnabled() && !permission.has('fs.read', namespaced) && !permission.isAuditMode()) {
+        throw new (errorCodes as any).ERR_ACCESS_DENIED(
+          'Access to this API has been restricted. Use --allow-fs-read to manage permissions.',
+          'FileSystemRead',
+          namespaced
+        );
       }
-    } else {
-      while (queue.length > 0) {
-        // @ts-expect-error this is a valid array destructure assignment.
-        const { 0: pathArg, 1: readDir } = queue.pop();
-        for (const ent of readDir) {
-          const direntPath = path.join(pathArg, ent);
-          const stat = statTypeForReaddir(direntPath);
-          result.push(path.relative(originalPath, direntPath));
-
-          if (stat === 1) {
-            const subPathInfo = splitPath(direntPath);
-            let item = [];
-            if (subPathInfo.isAsar) {
-              const archive = getOrCreateArchive(subPathInfo.asarPath);
-              if (!archive) return;
-              const files = archive.readdir(subPathInfo.filePath);
-              if (!files) return result;
-              item = files;
-            } else {
-              item = await binding.readdir(path.toNamespacedPath(direntPath), options!.encoding, false, kUsePromises);
-            }
-            queue.push([direntPath, item]);
-          }
-        }
-      }
-    }
-
-    return result;
-  }
-
-  function readdirSyncRecursive(basePath: string, options: ReaddirOptions) {
-    const context = {
-      withFileTypes: Boolean(options!.withFileTypes),
-      encoding: options!.encoding,
-      basePath,
-      readdirResults: [] as any,
-      pathsQueue: [basePath]
+      return binding.internalModuleStat(namespaced) === 0;
     };
 
-    function read(pathArg: string) {
-      let readdirResult;
-
-      const pathInfo = splitPath(pathArg);
-      if (pathInfo.isAsar) {
-        const { asarPath, filePath } = pathInfo;
-        const archive = getOrCreateArchive(asarPath);
-        if (!archive) return;
-
-        readdirResult = archive.readdir(filePath);
-        if (!readdirResult) return;
-        // If we're in an asar dir, we need to ensure the result is in the same format as the
-        // native call to readdir withFileTypes i.e. an array of arrays.
-        if (context.withFileTypes) {
-          readdirResult = [
-            [...readdirResult],
-            readdirResult.map((p: string) => {
-              return statTypeForReaddir(path.join(pathArg, p));
-            })
-          ];
-        }
-      } else {
-        readdirResult = binding.readdir(path.toNamespacedPath(pathArg), context.encoding, context.withFileTypes);
+    let packageInitialFile = '';
+    if (typeof main === 'string') {
+      const initialFilePath = path.resolve(pkgPath, main);
+      packageInitialFile = initialFilePath;
+      for (let i = 0; i <= legacyMainResolveExtensionsIndexes.kResolvedByMainIndexNode; i++) {
+        if (fileExists(initialFilePath + legacyMainResolveExtensions[i])) return i;
       }
-
-      if (readdirResult === undefined) {
-        return;
-      }
-
-      processReaddirResult({
-        result: readdirResult,
-        currentPath: pathArg,
-        context
-      });
     }
 
-    for (let i = 0; i < context.pathsQueue.length; i++) {
-      read(context.pathsQueue[i]);
+    for (
+      let i = legacyMainResolveExtensionsIndexes.kResolvedByMainIndexNode + 1;
+      i < legacyMainResolveExtensions.length;
+      i++
+    ) {
+      if (fileExists(path.resolve(pkgPath, legacyMainResolveExtensions[i]))) return i;
     }
 
-    return context.readdirResults;
+    if (packageInitialFile === '') {
+      packageInitialFile = path.resolve(pkgPath, './index.js');
+    }
+
+    if (typeof base !== 'string') {
+      throw new (errorCodes as any).ERR_INVALID_ARG_TYPE('base', ['string', 'URL'], base);
+    }
+    const moduleBase = fileURLToPath(base);
+    throw new (errorCodes as any).ERR_MODULE_NOT_FOUND(packageInitialFile, moduleBase, undefined);
+  };
+
+  async function readdirRecursivePromises(basePath: string | Buffer, options: ReaddirOptions) {
+    const context = startRecursiveReaddir(basePath, options);
+    for (let i = 0; i < context.dirs.length; i++) {
+      const pathInfo = splitPath(context.dirs[i]);
+      const listing = pathInfo.isAsar
+        ? readArchiveDirWithTypes(pathInfo, context.encoding)
+        : await binding.readdir(i === 0 ? basePath : context.dirs[i], context.encoding, true, kUsePromises);
+      collectRecursiveReaddir(context, i, listing);
+    }
+    return context.results;
+  }
+
+  function readdirSyncRecursive(basePath: string | Buffer, options: ReaddirOptions) {
+    const context = startRecursiveReaddir(basePath, options);
+    for (let i = 0; i < context.dirs.length; i++) {
+      const pathInfo = splitPath(context.dirs[i]);
+      const listing = pathInfo.isAsar
+        ? readArchiveDirWithTypes(pathInfo, context.encoding)
+        : binding.readdir(i === 0 ? basePath : context.dirs[i], context.encoding, true);
+      collectRecursiveReaddir(context, i, listing);
+    }
+    return context.results;
   }
 
   // Calling mkdir for directory inside asar archive should throw ENOTDIR
@@ -2026,6 +2055,65 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     throw createError(AsarError.NO_ACCESS, { asarPath, filePath, syscall: 'open' });
   };
 
+  // fs.writeFile() and fsPromises.writeFile() open, write and close a path in
+  // one native job instead of going through binding.open(); give it the same
+  // checks as open() so writes into archives fail with EACCES and writes to
+  // unpacked entries land in the real file.
+  const resolveWriteFilePath = (pathArgument: any, flags: number): { path: any } | { error: Error } => {
+    const pathInfo = splitPath(pathArgument);
+    if (!pathInfo.isAsar) return { path: pathArgument };
+    const { asarPath, filePath } = pathInfo;
+    try {
+      const opened = openAsarEntry(asarPath, filePath, flags, 'open', false);
+      if ('unpackedPath' in opened) return { path: opened.unpackedPath };
+      // Only reachable with read-only flags, which writeFile never uses.
+      opened.reader.dispose();
+      return { error: createError(AsarError.NO_ACCESS, { asarPath, filePath, syscall: 'open' }) };
+    } catch (error) {
+      return { error: error as Error };
+    }
+  };
+
+  // Reports an open failure the way the native job reports one: through
+  // `ondone`, asynchronously.
+  class FailedWriteFileJob {
+    ondone: ((error: Error) => void) | undefined;
+    constructor(private readonly failure: Error) {}
+    run() {
+      process.nextTick(() => this.ondone!.call(this, this.failure));
+    }
+  }
+
+  const OriginalWriteFileJob = binding.WriteFileJob;
+  binding.WriteFileJob = function WriteFileJob(pathArgument: any, flags: number, mode: number, data: any) {
+    const target = resolveWriteFilePath(pathArgument, flags);
+    if ('error' in target) return new FailedWriteFileJob(target.error);
+    const job = new OriginalWriteFileJob(target.path, flags, mode, data);
+    if (target.path !== pathArgument) {
+      // run() takes the path again for the permission model's check.
+      const { run } = job;
+      job.run = () => run.call(job, target.path);
+    }
+    return job;
+  };
+
+  // lib/fs.js captured the native WriteFileJob before the override above, so
+  // route fs.writeFile() (and fs.appendFile(), which calls it) for archive
+  // paths here.
+  const { writeFile } = fs;
+  fs.writeFile = function (pathArgument: any, data: any, options: any, callback: any) {
+    if (!splitPath(pathArgument).isAsar) return writeFile.apply(this, arguments);
+    const cb = typeof options === 'function' ? options : callback;
+    validateFunction(cb, 'cb')!;
+    const { flag } = getOptions(typeof options === 'function' ? null : options, { flag: 'w' });
+    const target = resolveWriteFilePath(pathArgument, stringToFlags(flag || 'w', 'options.flag'));
+    if ('error' in target) {
+      process.nextTick(cb, target.error);
+      return;
+    }
+    return writeFile.call(this, target.path, data, options, callback);
+  };
+
   // The sentinel descriptor is a write-only null device: reads through
   // anything but fs fail (EBADF), but writes, truncation and metadata changes
   // would quietly succeed against the null device.  Archives are read-only,
@@ -2258,17 +2346,14 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
       return completeRequest(req, createError(AsarError.NOT_DIR, { asarPath, filePath, syscall: 'opendir' }));
     }
 
-    const names = archive.readdir(filePath);
-    if (!names) {
+    const listing = archive.readdirWithTypes(filePath);
+    if (!listing) {
       return completeRequest(req, createError(AsarError.NOT_FOUND, { asarPath, filePath, syscall: 'opendir' }));
     }
 
-    const entries: [string, number][] = [];
-    for (const name of names) {
-      const childStats = archive.stat(path.join(filePath, name));
-      if (!childStats) continue;
-      entries.push([name, childStats.type]);
-    }
+    const { 0: names, 1: types } = listing;
+    const entries: [string, number][] = new Array(names.length);
+    for (let i = 0; i < names.length; i++) entries[i] = [names[i], types[i]];
     return completeRequest(req, null, new AsarDirHandle(entries));
   }
 
@@ -2287,10 +2372,11 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
   };
 
   //
-  // fs.cpSync from an archive.  Node's cp() (async) is written on top of
-  // fs.promises and works against the overrides above; cpSync() calls into
-  // native helpers that resolve paths themselves, so those are given
-  // archive-aware equivalents.
+  // fs.cp / fs.cpSync from an archive.  cpSync() and, for a destination that
+  // does not exist yet, cp() call into native helpers that resolve paths
+  // themselves, so those are given archive-aware equivalents; the rest of
+  // cp() is written on top of fs.promises and works against the overrides
+  // above.
   //
 
   const { ERR_FS_CP_EINVAL, ERR_FS_CP_DIR_TO_NON_DIR, ERR_FS_CP_NON_DIR_TO_DIR, ERR_FS_EISDIR, ERR_FS_CP_EEXIST } =
@@ -2367,16 +2453,34 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     }
   };
 
-  binding.cpSyncCopyDir = function (...args: any[]) {
-    const src = args[0];
-    const dest = args[1];
-    const force = args[2];
-    const dereference = args[3];
-    const errorOnExist = args[4];
-    const verbatimSymlinks = args[5];
-    const preserveTimestamps = args[6];
-    if (!splitPath(src).isAsar) return originalBinding.cpSyncCopyDir.apply(undefined, args);
+  interface AsarCopyDirOptions {
+    force: boolean;
+    dereference: boolean;
+    errorOnExist: boolean;
+    verbatimSymlinks: boolean;
+    preserveTimestamps: boolean;
+    mode?: number;
+  }
 
+  // An existing symlink at the destination is replaced, anything else is an
+  // error, like node's native implementation.
+  const symlinkDestExistsError = (dest: string, name: string) =>
+    createError(AsarError.EXISTS, { asarPath: dest, filePath: name, syscall: 'cp' });
+
+  const fileDestExistsError = (destItem: string) =>
+    new ERR_FS_CP_EEXIST({
+      message: `${destItem} already exists`,
+      path: destItem,
+      syscall: 'cp',
+      errno: -17,
+      code: 'EEXIST'
+    });
+
+  // Copies a directory tree out of an archive through the overrides above.
+  // fs.cpSync() uses this walk; copyAsarDir() below is the same walk for
+  // fs.cp() and fsPromises.cp(), through the asynchronous overrides.
+  const copyAsarDirSync = (src: string, dest: string, options: AsarCopyDirOptions) => {
+    const { force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps, mode } = options;
     const copyDir = (srcDir: string, destDir: string) => {
       fs.mkdirSync(destDir, { recursive: true });
       for (const dirent of fs.readdirSync(srcDir, { withFileTypes: true }) as Dirent[]) {
@@ -2387,13 +2491,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
           if (!dereference) {
             let target = fs.readlinkSync(srcItem);
             if (!verbatimSymlinks && !path.isAbsolute(target)) target = path.resolve(srcDir, target);
-            // Like node's native implementation: an existing symlink at the
-            // destination is replaced, anything else is an error.
             const existing = fs.lstatSync(destItem, { throwIfNoEntry: false });
             if (existing) {
-              if (!existing.isSymbolicLink()) {
-                throw createError(AsarError.EXISTS, { asarPath: dest, filePath: dirent.name, syscall: 'cp' });
-              }
+              if (!existing.isSymbolicLink()) throw symlinkDestExistsError(dest, dirent.name);
               fs.unlinkSync(destItem);
             }
             fs.symlinkSync(target, destItem);
@@ -2408,27 +2508,121 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
         const destStat = fs.lstatSync(destItem, { throwIfNoEntry: false });
         if (destStat) {
           if (!force) {
-            if (errorOnExist) {
-              throw new ERR_FS_CP_EEXIST({
-                message: `${destItem} already exists`,
-                path: destItem,
-                syscall: 'cp',
-                errno: -17,
-                code: 'EEXIST'
-              });
-            }
+            if (errorOnExist) throw fileDestExistsError(destItem);
             continue;
           }
           fs.unlinkSync(destItem);
         }
-        fs.copyFileSync(srcItem, destItem);
+        fs.copyFileSync(srcItem, destItem, mode);
         if (preserveTimestamps) {
           const srcStat = fs.statSync(srcItem);
           fs.utimesSync(destItem, srcStat.atime, srcStat.mtime);
         }
       }
+      // Like node's native walk, stamp each directory once it is filled.
+      if (preserveTimestamps) {
+        const srcStat = fs.statSync(srcDir);
+        fs.utimesSync(destDir, srcStat.atime, srcStat.mtime);
+      }
     };
     copyDir(src, dest);
+  };
+
+  const lstatIfExists = async (target: string) => {
+    try {
+      return await fs.promises.lstat(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
+
+  // The asynchronous twin of copyAsarDirSync(), so that copying a tree out of
+  // an archive does not block the event loop, as node's thread pool job does
+  // not. Packed files are copied through the asynchronous copyFile override.
+  const copyAsarDir = async (src: string, dest: string, options: AsarCopyDirOptions) => {
+    const { force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps, mode } = options;
+    const copyDir = async (srcDir: string, destDir: string) => {
+      await fs.promises.mkdir(destDir, { recursive: true });
+      for (const dirent of (await fs.promises.readdir(srcDir, { withFileTypes: true })) as Dirent[]) {
+        const srcItem = path.join(srcDir, dirent.name);
+        const destItem = path.join(destDir, dirent.name);
+        let isDirectory = dirent.isDirectory();
+        if (dirent.isSymbolicLink()) {
+          if (!dereference) {
+            let target = await fs.promises.readlink(srcItem);
+            if (!verbatimSymlinks && !path.isAbsolute(target)) target = path.resolve(srcDir, target);
+            const existing = await lstatIfExists(destItem);
+            if (existing) {
+              if (!existing.isSymbolicLink()) throw symlinkDestExistsError(dest, dirent.name);
+              await fs.promises.unlink(destItem);
+            }
+            await fs.promises.symlink(target, destItem);
+            continue;
+          }
+          isDirectory = (await fs.promises.stat(srcItem)).isDirectory();
+        }
+        if (isDirectory) {
+          await copyDir(srcItem, destItem);
+          continue;
+        }
+        const destStat = await lstatIfExists(destItem);
+        if (destStat) {
+          if (!force) {
+            if (errorOnExist) throw fileDestExistsError(destItem);
+            continue;
+          }
+          await fs.promises.unlink(destItem);
+        }
+        await fs.promises.copyFile(srcItem, destItem, mode);
+        if (preserveTimestamps) {
+          const srcStat = await fs.promises.stat(srcItem);
+          await fs.promises.utimes(destItem, srcStat.atime, srcStat.mtime);
+        }
+      }
+      if (preserveTimestamps) {
+        const srcStat = await fs.promises.stat(srcDir);
+        await fs.promises.utimes(destDir, srcStat.atime, srcStat.mtime);
+      }
+    };
+    await copyDir(src, dest);
+  };
+
+  binding.cpSyncCopyDir = function (...args: any[]) {
+    const src = args[0];
+    const dest = args[1];
+    if (!splitPath(src).isAsar) return originalBinding.cpSyncCopyDir.apply(undefined, args);
+    copyAsarDirSync(src, dest, {
+      force: args[2],
+      dereference: args[3],
+      errorOnExist: args[4],
+      verbatimSymlinks: args[5],
+      preserveTimestamps: args[6]
+    });
+  };
+
+  // fs.cp() and fsPromises.cp() copy a directory into a new destination with
+  // one native job that walks the source tree on the thread pool; copy trees
+  // out of archives with the asynchronous walk above instead, reporting once
+  // through `ondone` like the native job.
+  class AsarCpDirJob {
+    ondone: ((error: Error | null) => void) | undefined;
+    constructor(private readonly copy: () => Promise<void>) {}
+    run() {
+      this.copy().then(
+        () => this.ondone!.call(this, null),
+        (error: Error) => this.ondone!.call(this, error)
+      );
+    }
+  }
+
+  const OriginalCpDirJob = binding.CpDirJob;
+  binding.CpDirJob = function CpDirJob(...args: any[]) {
+    const [src, dest, force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps, mode] = args;
+    if (!splitPath(src).isAsar) return new OriginalCpDirJob(...args);
+    return new AsarCpDirJob(() =>
+      copyAsarDir(src, dest, { force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps, mode })
+    );
   };
 
   // Native modules and child processes need a real file on disk, so these
@@ -2453,46 +2647,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     overrideAPISync(childProcess, 'execFileSync');
   };
 
-  const asarReady = new WeakSet();
-
-  // Lazily override the child_process APIs only when child_process is
-  // fetched the first time.  We will eagerly override the child_process APIs
-  // when this env var is set so that stack traces generated inside node unit
-  // tests will match. This env var will only slow things down in users apps
-  // and should not be used.
-  if (process.env.ELECTRON_EAGER_ASAR_HOOK_FOR_TESTING) {
-    overrideChildProcess(require('child_process'));
-  } else {
-    const originalModuleLoad = Module._load;
-    Module._load = function (this: any, request: string) {
-      const loadResult = originalModuleLoad.apply(this, arguments as any);
-      if (request === 'child_process' || request === 'node:child_process') {
-        if (!asarReady.has(loadResult)) {
-          asarReady.add(loadResult);
-          // Just to make it obvious what we are dealing with here
-          const childProcess = loadResult;
-
-          overrideChildProcess(childProcess);
-        }
-      }
-      return loadResult;
-    };
-  }
+  // `lib/node/init.ts` requires child_process straight after this runs (to
+  // hook `fork`), so there is nothing to gain from deferring this behind a
+  // Module._load hook -- and such a hook taxes every require() and is never
+  // reached by `import ... from 'node:child_process'`.
+  overrideChildProcess(require('child_process'));
 };
-
-function getDirents(p: string, { 0: names, 1: types }: any[][]): Dirent[] {
-  for (let i = 0; i < names.length; i++) {
-    let type = types[i];
-    const info = splitPath(path.join(p, names[i]));
-    if (info.isAsar) {
-      const archive = getOrCreateArchive(info.asarPath);
-      if (!archive) continue;
-      const stats = archive.stat(info.filePath);
-      if (!stats) continue;
-      type = stats.type;
-    }
-    names[i] = getDirent(p, names[i], type);
-  }
-
-  return names;
-}

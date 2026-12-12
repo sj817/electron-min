@@ -7,6 +7,7 @@
 #define ELECTRON_SHELL_BROWSER_UI_INSPECTABLE_WEB_CONTENTS_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/containers/flat_map.h"
@@ -43,6 +44,12 @@ class InspectableWebContents
  public:
   static void RegisterPrefs(PrefRegistrySimple* pref_registry);
 
+  // Returns the InspectableWebContents that shows |devtools_web_contents| as
+  // its own DevTools frontend, or nullptr. An external frontend set with
+  // SetDevToolsWebContents() is hosted by its own window, so it has none.
+  static InspectableWebContents* FromDevToolsWebContents(
+      content::WebContents* devtools_web_contents);
+
   InspectableWebContents(std::unique_ptr<content::WebContents> web_contents,
                          PrefService* pref_service,
                          bool is_guest);
@@ -55,9 +62,13 @@ class InspectableWebContents
   InspectableWebContentsView* GetView() const;
   content::WebContents* GetWebContents() const;
   content::WebContents* GetDevToolsWebContents() const;
+  // The built-in DevTools frontend, or null when none is open or an app
+  // frontend was assigned by SetDevToolsWebContents().
+  [[nodiscard]] content::WebContents* managed_devtools_web_contents() const {
+    return managed_devtools_web_contents_.get();
+  }
 
   void SetDelegate(InspectableWebContentsDelegate* delegate);
-  InspectableWebContentsDelegate* GetDelegate() const;
   [[nodiscard]] bool is_guest() const { return is_guest_; }
   void ReleaseWebContents();
   void SetDevToolsWebContents(content::WebContents* devtools);
@@ -96,6 +107,7 @@ class InspectableWebContents
 
  private:
   // DevToolsEmbedderMessageDispatcher::Delegate
+  bool IsLocalFrontend() const override;
   void ActivateWindow() override;
   void CloseWindow() override;
   void LoadCompleted() override;
@@ -107,7 +119,8 @@ class InspectableWebContents
                            const std::string& headers,
                            int stream_id) override;
   void SetIsDocked(DispatchCallback callback, bool is_docked) override;
-  void OpenInNewTab(const std::string& url) override;
+  void OpenInNewTab(const std::string& url,
+                    const std::optional<std::string>& initiator_id) override;
   void OpenSearchResultsInNewTab(const std::string& query) override;
   void ShowItemInFolder(const std::string& file_system_path) override;
   void SaveToFile(const std::string& url,
@@ -225,8 +238,6 @@ class InspectableWebContents
       content::RenderWidgetHost* render_widget_host) override;
   void ReadyToCommitNavigation(
       content::NavigationHandle* navigation_handle) override;
-  void DidFinishNavigation(
-      content::NavigationHandle* navigation_handle) override;
 
   // content::WebContentsDelegate:
   bool HandleKeyboardEvent(content::WebContents*,
@@ -274,6 +285,9 @@ class InspectableWebContents
                      bool reset_state) override;
 
   void SendMessageAck(int request_id, const base::Value* arg1);
+
+  // dock_state_ in the encoding of the frontend's currentDockState setting.
+  std::string DockStateSetting() const;
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   void AddDevToolsExtensionsToClient();

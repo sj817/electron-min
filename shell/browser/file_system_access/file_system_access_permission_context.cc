@@ -25,7 +25,6 @@
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/disallow_activation_reason.h"
-#include "content/public/browser/permission_descriptor_util.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
@@ -84,7 +83,6 @@ struct Converter<
 
 namespace {
 
-using BlockType = ChromeFileSystemAccessPermissionContext::BlockType;
 using HandleType = content::FileSystemAccessPermissionContext::HandleType;
 using GrantType = electron::FileSystemAccessPermissionContext::GrantType;
 using SensitiveEntryResult =
@@ -112,123 +110,6 @@ constexpr std::string_view kTimestampKey = "timestamp";
 
 constexpr base::TimeDelta kPermissionRevocationTimeout = base::Seconds(5);
 
-#if BUILDFLAG(IS_WIN)
-[[nodiscard]] constexpr bool ContainsInvalidDNSCharacter(
-    base::FilePath::StringType hostname) {
-  return !std::ranges::all_of(hostname, [](base::FilePath::CharType c) {
-    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
-           (c >= L'0' && c <= L'9') || (c == L'.') || (c == L'-');
-  });
-}
-
-bool MaybeIsLocalUNCPath(const base::FilePath& path) {
-  if (!path.IsNetwork()) {
-    return false;
-  }
-
-  const std::vector<base::FilePath::StringType> components =
-      path.GetComponents();
-
-  // Check for server name that could represent a local system. We only
-  // check for a very short list, as it is impossible to cover all different
-  // variants on Windows.
-  if (components.size() >= 2 &&
-      (base::FilePath::CompareEqualIgnoreCase(components[1],
-                                              FILE_PATH_LITERAL("localhost")) ||
-       components[1] == FILE_PATH_LITERAL("127.0.0.1") ||
-       components[1] == FILE_PATH_LITERAL(".") ||
-       components[1] == FILE_PATH_LITERAL("?") ||
-       ContainsInvalidDNSCharacter(components[1]))) {
-    return true;
-  }
-
-  // In case we missed the server name check above, we also check for shares
-  // ending with '$' as they represent pre-defined shares, including the local
-  // drives.
-  for (size_t i = 2; i < components.size(); ++i) {
-    if (components[i].back() == L'$') {
-      return true;
-    }
-  }
-
-  return false;
-}
-#endif  // BUILDFLAG(IS_WIN)
-
-bool ShouldBlockAccessToPath(
-    base::FilePath path,
-    HandleType handle_type,
-    std::vector<ChromeFileSystemAccessPermissionContext::BlockPathRule>
-        extra_rules,
-    ChromeFileSystemAccessPermissionContext::BlockPathRules block_path_rules) {
-  DCHECK(!path.empty());
-  DCHECK(path.IsAbsolute());
-
-  path = ChromeFileSystemAccessPermissionContext::NormalizeFilePath(path);
-  for (auto& rule : extra_rules) {
-    rule.path =
-        ChromeFileSystemAccessPermissionContext::NormalizeFilePath(rule.path);
-  }
-
-#if BUILDFLAG(IS_WIN)
-  // On Windows, local UNC paths are rejected, as UNC path can be written in a
-  // way that can bypass the blocklist.
-  if (MaybeIsLocalUNCPath(path)) {
-    return true;
-  }
-#endif
-
-  base::FilePath nearest_ancestor;
-  BlockType nearest_ancestor_block_type = BlockType::kDontBlockChildren;
-  auto should_block_with_rule = [&](const base::FilePath& block_path,
-                                    BlockType block_type) -> bool {
-    if (path == block_path || path.IsParent(block_path)) {
-      VLOG(1) << "Blocking access to " << path << " because it is a parent of "
-              << block_path;
-      return true;
-    }
-
-    if (block_path.IsParent(path) &&
-        (nearest_ancestor.empty() || nearest_ancestor.IsParent(block_path))) {
-      nearest_ancestor = block_path;
-      nearest_ancestor_block_type = block_type;
-    }
-    return false;
-  };
-
-  for (const auto* block_rules_ptr :
-       {&extra_rules, &block_path_rules.block_path_rules_}) {
-    for (const auto& block : *block_rules_ptr) {
-      if (should_block_with_rule(block.path, block.type)) {
-        return true;
-      }
-    }
-  }
-
-  // The path we're checking is not in a potentially blocked directory, or the
-  // nearest ancestor does not block access to its children. Grant access.
-  if (nearest_ancestor.empty() ||
-      nearest_ancestor_block_type == BlockType::kDontBlockChildren) {
-    VLOG(1) << "Not blocking access to " << path << " because it is inside "
-            << nearest_ancestor << " and it's kDontBlockChildren";
-    return false;
-  }
-
-  // The path we're checking is a file, and the nearest ancestor only blocks
-  // access to directories. Grant access.
-  if (handle_type == HandleType::kFile &&
-      nearest_ancestor_block_type == BlockType::kBlockNestedDirectories) {
-    VLOG(1) << "Not blocking access to " << path << " because it is inside "
-            << nearest_ancestor << " and it's kBlockNestedDirectories";
-    return false;
-  }
-
-  // The nearest ancestor blocks access to its children, so block access.
-  VLOG(1) << "Blocking access to " << path << " because it is inside "
-          << nearest_ancestor << " and it's kBlockAllChildren";
-  return true;
-}
-
 std::string GenerateLastPickedDirectoryKey(const std::string& id) {
   return id.empty() ? kDefaultLastPickedDirectoryKey
                     : base::StrCat({kCustomLastPickedDirectoryKey, "-", id});
@@ -250,7 +131,7 @@ class FileSystemAccessPermissionContext::PermissionGrantImpl
                       const content::PathInfo& path_info,
                       HandleType handle_type,
                       GrantType type,
-                      UserAction user_action)
+                      AccessTrigger access_trigger)
       : context_{std::move(context)},
         origin_{origin},
         handle_type_{handle_type},
@@ -272,7 +153,7 @@ class FileSystemAccessPermissionContext::PermissionGrantImpl
                   type_ == GrantType::kWrite ? "writable" : "readable");
 
       bool granted = permission_manager->CheckPermissionWithDetails(
-          blink::PermissionType::FILE_SYSTEM, nullptr, origin_.GetURL(),
+          ElectronPermissionType::kFileSystem, nullptr, origin_.GetURL(),
           std::move(details));
       return granted ? PermissionStatus::GRANTED : PermissionStatus::DENIED;
     }
@@ -356,7 +237,6 @@ class FileSystemAccessPermissionContext::PermissionGrantImpl
       std::move(callback).Run(PermissionRequestOutcome::kThirdPartyContext);
       return;
     }
-    auto origin = rfh->GetLastCommittedOrigin().GetURL();
 
     auto* permission_manager =
         static_cast<electron::ElectronPermissionManager*>(
@@ -372,11 +252,9 @@ class FileSystemAccessPermissionContext::PermissionGrantImpl
     details.Set("fileAccessType",
                 type_ == GrantType::kWrite ? "writable" : "readable");
 
-    const blink::PermissionType type = blink::PermissionType::FILE_SYSTEM;
     permission_manager->RequestPermissionWithDetails(
-        content::PermissionDescriptorUtil::
-            CreatePermissionDescriptorForPermissionType(type),
-        rfh, origin, rfh->HasTransientUserActivation(), std::move(details),
+        ElectronPermissionType::kFileSystem, rfh,
+        rfh->HasTransientUserActivation(), std::move(details),
         base::BindOnce(&PermissionGrantImpl::OnPermissionRequestResult, this,
                        std::move(callback)));
   }
@@ -564,7 +442,7 @@ FileSystemAccessPermissionContext::GetReadPermissionGrant(
     const url::Origin& origin,
     const content::PathInfo& path_info,
     HandleType handle_type,
-    UserAction user_action) {
+    AccessTrigger access_trigger) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // operator[] might insert a new OriginState in |active_permissions_map_|,
   // but that is exactly what we want.
@@ -584,7 +462,7 @@ FileSystemAccessPermissionContext::GetReadPermissionGrant(
   if (creating_new_grant) {
     grant = base::MakeRefCounted<PermissionGrantImpl>(
         weak_factory_.GetWeakPtr(), origin, path_info, handle_type,
-        GrantType::kRead, user_action);
+        GrantType::kRead, access_trigger);
     existing_grant = grant.get();
   } else {
     grant = existing_grant;
@@ -596,20 +474,21 @@ FileSystemAccessPermissionContext::GetReadPermissionGrant(
       AncestorHasActivePermission(origin, path_info.path, GrantType::kRead)) {
     grant->SetStatus(PermissionStatus::GRANTED);
   } else {
-    switch (user_action) {
-      case UserAction::kOpen:
-      case UserAction::kSave:
+    switch (access_trigger) {
+      case AccessTrigger::kOpen:
+      case AccessTrigger::kSave:
         // Open and Save dialog only grant read access for individual files.
         if (handle_type == HandleType::kDirectory) {
           break;
         }
         [[fallthrough]];
-      case UserAction::kDragAndDrop:
+      case AccessTrigger::kDragAndDrop:
         // Drag&drop grants read access for all handles.
         grant->SetStatus(PermissionStatus::GRANTED);
         break;
-      case UserAction::kLoadFromStorage:
-      case UserAction::kNone:
+      case AccessTrigger::kLoadFromStorage:
+      case AccessTrigger::kProgrammaticRead:
+      case AccessTrigger::kProgrammaticWrite:
         break;
     }
   }
@@ -622,7 +501,7 @@ FileSystemAccessPermissionContext::GetWritePermissionGrant(
     const url::Origin& origin,
     const content::PathInfo& path_info,
     HandleType handle_type,
-    UserAction user_action) {
+    AccessTrigger access_trigger) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // operator[] might insert a new OriginState in |active_permissions_map_|,
   // but that is exactly what we want.
@@ -642,7 +521,7 @@ FileSystemAccessPermissionContext::GetWritePermissionGrant(
   if (creating_new_grant) {
     grant = base::MakeRefCounted<PermissionGrantImpl>(
         weak_factory_.GetWeakPtr(), origin, path_info, handle_type,
-        GrantType::kWrite, user_action);
+        GrantType::kWrite, access_trigger);
     existing_grant = grant.get();
   } else {
     grant = existing_grant;
@@ -654,15 +533,16 @@ FileSystemAccessPermissionContext::GetWritePermissionGrant(
       AncestorHasActivePermission(origin, path_info.path, GrantType::kWrite)) {
     grant->SetStatus(PermissionStatus::GRANTED);
   } else {
-    switch (user_action) {
-      case UserAction::kSave:
+    switch (access_trigger) {
+      case AccessTrigger::kSave:
         // Only automatically grant write access for save dialogs.
         grant->SetStatus(PermissionStatus::GRANTED);
         break;
-      case UserAction::kOpen:
-      case UserAction::kDragAndDrop:
-      case UserAction::kLoadFromStorage:
-      case UserAction::kNone:
+      case AccessTrigger::kOpen:
+      case AccessTrigger::kDragAndDrop:
+      case AccessTrigger::kLoadFromStorage:
+      case AccessTrigger::kProgrammaticRead:
+      case AccessTrigger::kProgrammaticWrite:
         break;
     }
   }
@@ -698,7 +578,7 @@ void FileSystemAccessPermissionContext::ConfirmSensitiveEntryAccess(
     const url::Origin& origin,
     const content::PathInfo& path_info,
     HandleType handle_type,
-    UserAction user_action,
+    AccessTrigger access_trigger,
     content::GlobalRenderFrameHostId frame_id,
     base::OnceCallback<void(SensitiveEntryResult)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -710,29 +590,38 @@ void FileSystemAccessPermissionContext::ConfirmSensitiveEntryAccess(
   restricted_path_callbacks_.emplace(request_id, std::move(callback));
   auto after_blocklist_check_callback = base::BindOnce(
       &FileSystemAccessPermissionContext::DidCheckPathAgainstBlocklist,
-      GetWeakPtr(), request_id, origin, path_info, handle_type, user_action,
+      GetWeakPtr(), request_id, origin, path_info, handle_type, access_trigger,
       frame_id);
-  CheckPathAgainstBlocklist(path_info, handle_type,
+  CheckPathAgainstBlocklist(path_info, handle_type, access_trigger,
                             std::move(after_blocklist_check_callback));
 }
 
 void FileSystemAccessPermissionContext::CheckShouldBlockAccessToPathAndReply(
     base::FilePath path,
     HandleType handle_type,
+    AccessTrigger access_trigger,
     std::vector<ChromeFileSystemAccessPermissionContext::BlockPathRule>
         extra_rules,
     base::OnceCallback<void(bool)> callback,
     ChromeFileSystemAccessPermissionContext::BlockPathRules block_path_rules) {
+  // Uses Chrome's own matcher so that suffix rules, kBlockWrite rules (which
+  // only apply to AccessTrigger::kSave and AccessTrigger::kProgrammaticWrite)
+  // and the Windows local UNC path checks stay in sync with upstream. The
+  // profile path is only consulted for ChromeOS profile-based rules.
   base::ThreadPool::PostTaskAndReplyWithResult(
       FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-      base::BindOnce(&ShouldBlockAccessToPath, path, handle_type, extra_rules,
-                     block_path_rules),
+      base::BindOnce(
+          &ChromeFileSystemAccessPermissionContext::ShouldBlockAccessToPath,
+          /*should_normalize_file_path=*/true, std::move(path), handle_type,
+          access_trigger, std::move(extra_rules), std::move(block_path_rules),
+          browser_context()->GetPath()),
       std::move(callback));
 }
 
 void FileSystemAccessPermissionContext::CheckPathAgainstBlocklist(
     const content::PathInfo& path_info,
     HandleType handle_type,
+    AccessTrigger access_trigger,
     base::OnceCallback<void(bool)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   // TODO(crbug.com/40101272): Figure out what external paths should be
@@ -755,9 +644,9 @@ void FileSystemAccessPermissionContext::CheckPathAgainstBlocklist(
   if (is_block_path_rules_init_complete_) {
     // The rules initialization is completed, we can just post the task to a
     // anonymous blocking traits.
-    CheckShouldBlockAccessToPathAndReply(path_info.path, handle_type,
-                                         extra_rules, std::move(callback),
-                                         *block_path_rules_.get());
+    CheckShouldBlockAccessToPathAndReply(
+        path_info.path, handle_type, access_trigger, extra_rules,
+        std::move(callback), *block_path_rules_.get());
     return;
   }
   // The check must be performed after the rules initialization is done.
@@ -765,7 +654,7 @@ void FileSystemAccessPermissionContext::CheckPathAgainstBlocklist(
       base::BindOnce(&FileSystemAccessPermissionContext::
                          CheckShouldBlockAccessToPathAndReply,
                      weak_factory_.GetWeakPtr(), path_info.path, handle_type,
-                     extra_rules, std::move(callback))));
+                     access_trigger, extra_rules, std::move(callback))));
 }
 
 void FileSystemAccessPermissionContext::PerformAfterWriteChecks(
@@ -797,12 +686,13 @@ void FileSystemAccessPermissionContext::DidCheckPathAgainstBlocklist(
     const url::Origin& origin,
     const content::PathInfo& path_info,
     HandleType handle_type,
-    UserAction user_action,
+    AccessTrigger access_trigger,
     content::GlobalRenderFrameHostId frame_id,
     bool should_block) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  if (user_action == UserAction::kNone) {
+  if (access_trigger == AccessTrigger::kProgrammaticRead ||
+      access_trigger == AccessTrigger::kProgrammaticWrite) {
     auto result = should_block ? SensitiveEntryResult::kAbort
                                : SensitiveEntryResult::kAllowed;
     RunRestrictedPathCallback(request_id, result);
@@ -1046,7 +936,7 @@ void FileSystemAccessPermissionContext::MaybeRestoreReadPermission(
     grant_it->second->SetStatus(PermissionStatus::GRANTED);
 }
 
-void FileSystemAccessPermissionContext::NotifyEntryRemoved(
+void FileSystemAccessPermissionContext::NotifyEntryRemovalAttempted(
     const url::Origin& origin,
     const content::PathInfo& path) {
   CHECK(base::FeatureList::IsEnabled(
@@ -1108,36 +998,6 @@ void FileSystemAccessPermissionContext::RevokeActiveGrants(
       }
     }
   }
-}
-
-bool FileSystemAccessPermissionContext::OriginHasReadAccess(
-    const url::Origin& origin) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  auto it = active_permissions_map_.find(origin);
-  if (it != active_permissions_map_.end()) {
-    return std::ranges::any_of(it->second.read_grants, [&](const auto& grant) {
-      return grant.second->GetActivePermissionStatus() ==
-             PermissionStatus::GRANTED;
-    });
-  }
-
-  return false;
-}
-
-bool FileSystemAccessPermissionContext::OriginHasWriteAccess(
-    const url::Origin& origin) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  auto it = active_permissions_map_.find(origin);
-  if (it != active_permissions_map_.end()) {
-    return std::ranges::any_of(it->second.write_grants, [&](const auto& grant) {
-      return grant.second->GetActivePermissionStatus() ==
-             PermissionStatus::GRANTED;
-    });
-  }
-
-  return false;
 }
 
 void FileSystemAccessPermissionContext::NavigatedAwayFromOrigin(

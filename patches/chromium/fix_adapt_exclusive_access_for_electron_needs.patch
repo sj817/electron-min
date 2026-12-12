@@ -16,19 +16,52 @@ Linux or Windows to un-fullscreen in some circumstances without this
 change.
 
 diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
-index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e294e81d15 100644
+index 5a0809dcb51c4e628fa9cd6a2e005bd0a4f06898..dd156687866f1e2c545d7982c5e47a830dc18523 100644
 --- a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
 +++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
-@@ -48,7 +48,7 @@
+@@ -39,7 +39,7 @@
+ #include "media/media_buildflags.h"
+ #include "services/metrics/public/cpp/metrics_utils.h"
+ 
+-#if BUILDFLAG(ENABLE_MEDIA_REMOTING)
++#if 0
+ #include "chrome/browser/media/cast_remoting_connector.h"
+ #endif
+ #include "services/metrics/public/cpp/ukm_builders.h"
+@@ -54,7 +54,7 @@
  #include "components/prefs/pref_service.h"
  #endif
  
 -#if !BUILDFLAG(IS_ANDROID)
 +#if 0
  #include "chrome/browser/ui/blocked_content/popunder_preventer.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
  #endif  // !BUILDFLAG(IS_ANDROID)
+@@ -80,12 +80,11 @@ bool IsAnotherScreen(const WebContents& web_contents,
+ // by the FullscreenAllowed enterprise policy). The pref is not registered on
+ // Mac, where fullscreen is always allowed.
+ bool IsFullscreenAllowedByPref(ExclusiveAccessContext* context) {
+-#if BUILDFLAG(IS_MAC)
+-  return true;
+-#else
++#if 0
+   Profile* profile = context->GetProfile();
+   return profile && profile->GetPrefs()->GetBoolean(prefs::kFullscreenAllowed);
+ #endif
++  return true;
+ }
  
-@@ -201,7 +201,7 @@ void FullscreenController::EnterFullscreenModeForTab(
+ }  // namespace
+@@ -218,7 +217,7 @@ void FullscreenController::EnterFullscreenModeForTab(
+   CHECK(web_contents, base::NotFatalUntil::M162);
+ 
+   if (MaybeToggleFullscreenWithinTab(web_contents, true)) {
+-#if BUILDFLAG(ENABLE_MEDIA_REMOTING)
++#if 0
+     if (auto* connector = CastRemotingConnector::Get(web_contents)) {
+       connector->DidAcquireFullscreen(requesting_frame);
+     }
+@@ -228,7 +227,7 @@ void FullscreenController::EnterFullscreenModeForTab(
      return;
    }
  
@@ -37,7 +70,25 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
    if (!popunder_preventer_) {
      popunder_preventer_ = std::make_unique<PopunderPreventer>(web_contents);
    } else {
-@@ -333,12 +333,14 @@ void FullscreenController::ExitFullscreenModeForTab(WebContents* web_contents) {
+@@ -288,7 +287,7 @@ void FullscreenController::EnterFullscreenModeForTab(
+         requesting_another_screen) {
+       EnterFullscreenModeInternal(FullscreenInternalOption::kTab,
+                                   requesting_frame, fullscreen_tab_params);
+-#if BUILDFLAG(ENABLE_MEDIA_REMOTING)
++#if 0
+       if (auto* connector = CastRemotingConnector::Get(web_contents)) {
+         connector->DidAcquireFullscreen(requesting_frame);
+       }
+@@ -302,7 +301,7 @@ void FullscreenController::EnterFullscreenModeForTab(
+     exclusive_access_manager()->UpdateBubble(base::NullCallback());
+   }
+ 
+-#if BUILDFLAG(ENABLE_MEDIA_REMOTING)
++#if 0
+   if (auto* connector = CastRemotingConnector::Get(web_contents)) {
+     connector->DidAcquireFullscreen(requesting_frame);
+   }
+@@ -381,12 +380,14 @@ void FullscreenController::ExitFullscreenModeForTab(WebContents* web_contents) {
  void FullscreenController::FullscreenTabOpeningPopup(
      content::WebContents* opener,
      content::WebContents* popup) {
@@ -46,13 +97,13 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
      return;
    }
  
-   DCHECK_EQ(exclusive_access_tab(), opener);
+   CHECK_EQ(exclusive_access_tab(), opener, base::NotFatalUntil::M162);
    popunder_preventer_->AddPotentialPopunder(popup);
 +#endif
  }
  #endif  // !BUILDFLAG(IS_ANDROID)
  
-@@ -413,14 +415,14 @@ void FullscreenController::WindowFullscreenStateChanged() {
+@@ -476,14 +477,14 @@ void FullscreenController::WindowFullscreenStateChanged() {
  #endif  // DCHECK_IS_ON()
    tab_fullscreen_target_display_id_ = display::kInvalidDisplayId;
    started_fullscreen_transition_ = false;
@@ -66,10 +117,10 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
  #endif  // !BUILDFLAG(IS_ANDROID)
  
 +#if 0
+ #if !BUILDFLAG(IS_ANDROID)
    if (browser_command_controller_) {
      browser_command_controller_->FullscreenStateChanged();
-   }
-@@ -428,9 +430,11 @@ void FullscreenController::WindowFullscreenStateChanged() {
+@@ -493,9 +494,11 @@ void FullscreenController::WindowFullscreenStateChanged() {
      bookmark_bar_controller_->UpdateBookmarkBarState(
          BookmarkBarController::StateChangeReason::kToggleFullscreen);
    }
@@ -78,10 +129,10 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
  
  void FullscreenController::FullscreenTopUIStateChanged() {
 +#if 0
+ #if !BUILDFLAG(IS_ANDROID)
    if (browser_command_controller_) {
      browser_command_controller_->FullscreenStateChanged();
-   }
-@@ -438,6 +442,7 @@ void FullscreenController::FullscreenTopUIStateChanged() {
+@@ -505,6 +508,7 @@ void FullscreenController::FullscreenTopUIStateChanged() {
      bookmark_bar_controller_->UpdateBookmarkBarState(
          BookmarkBarController::StateChangeReason::kToolbarOptionChange);
    }
@@ -89,16 +140,7 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
  }
  
  void FullscreenController::RunOrDeferUntilTransitionIsComplete(
-@@ -562,7 +567,7 @@ void FullscreenController::EnterFullscreenModeInternal(
-     FullscreenInternalOption option,
-     content::RenderFrameHost* requesting_frame,
-     FullscreenTabParams fullscreen_tab_params) {
--#if !BUILDFLAG(IS_MAC)
-+#if 0
- 
-   Profile* profile = exclusive_access_manager()->context()->GetProfile();
-   // Do not enter fullscreen mode if disallowed by pref. This prevents the user
-@@ -575,9 +580,12 @@ void FullscreenController::EnterFullscreenModeInternal(
+@@ -644,9 +648,12 @@ void FullscreenController::EnterFullscreenModeInternal(
    fullscreen_parameters_ = fullscreen_tab_params;
    started_fullscreen_transition_ = true;
    toggled_into_fullscreen_ = true;
@@ -111,7 +153,7 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
    if (option == FullscreenInternalOption::kTab) {
      origin = GetRequestingOrigin();
      tab_fullscreen_ = true;
-@@ -615,6 +623,7 @@ void FullscreenController::EnterFullscreenModeInternal(
+@@ -685,6 +692,7 @@ void FullscreenController::EnterFullscreenModeInternal(
        origin = url::Origin::Create(extension_url_.value());
      }
    }
@@ -119,7 +161,7 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
  
    fullscreen_start_time_ = base::TimeTicks::Now();
    if (option == FullscreenInternalOption::kBrowser) {
-@@ -636,6 +645,7 @@ void FullscreenController::ExitFullscreenModeInternal() {
+@@ -706,6 +714,7 @@ void FullscreenController::ExitFullscreenModeInternal() {
      return;
    }
  
@@ -127,7 +169,7 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
    // `fullscreen_start_time_` is null if a fullscreen tab moves to a new window.
    if (fullscreen_start_time_ && exclusive_access_tab()) {
      ukm::SourceId source_id =
-@@ -647,13 +657,14 @@ void FullscreenController::ExitFullscreenModeInternal() {
+@@ -717,13 +726,14 @@ void FullscreenController::ExitFullscreenModeInternal() {
          .Record(ukm::UkmRecorder::Get());
      fullscreen_start_time_.reset();
    }
@@ -144,7 +186,7 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
    // state_prior_to_tab_fullscreen_ to match them else other logic using
    // state_prior_to_tab_fullscreen_ will be incorrect.
    // On Android the state of fullscreen is keep in the Java Fullscreen
-@@ -663,7 +674,7 @@ void FullscreenController::ExitFullscreenModeInternal() {
+@@ -733,7 +743,7 @@ void FullscreenController::ExitFullscreenModeInternal() {
    if (!weak_ptr) {
      return;
    }
@@ -154,10 +196,10 @@ index 5b198cf05cbfca501341e57dfc37f7b1368058b2..fdc5859a111661482ec191cfb54378e2
    if (!weak_ptr) {
      return;
 diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.h b/chrome/browser/ui/exclusive_access/fullscreen_controller.h
-index 902872e60f6bfaf3e81d306ae2ce4d9b606c5b7b..f61a308c2d261f2fd8fdb6db867e9de52a9e7882 100644
+index e7b74c2146a96bb7021bf67910bb38cde53ffcba..ebdec89be1fdef1f0c6ca998a3bcf236096a0f2d 100644
 --- a/chrome/browser/ui/exclusive_access/fullscreen_controller.h
 +++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.h
-@@ -273,7 +273,7 @@ class FullscreenController : public ExclusiveAccessControllerBase {
+@@ -280,7 +280,7 @@ class FullscreenController : public ExclusiveAccessControllerBase {
    // Set of parameters used to enter fullscreen
    std::optional<FullscreenTabParams> fullscreen_parameters_;
  

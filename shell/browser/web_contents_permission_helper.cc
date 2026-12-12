@@ -11,10 +11,8 @@
 #include "components/webrtc/media_stream_devices_controller.h"
 #include "content/browser/web_contents/web_contents_impl.h"  // nogncheck
 #include "content/public/browser/browser_context.h"
-#include "content/public/browser/permission_descriptor_util.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
-#include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 #include "shell/browser/electron_browser_context.h"
@@ -31,25 +29,6 @@ using blink::mojom::MediaStreamRequestResult;
 using blink::mojom::MediaStreamType;
 
 namespace {
-
-// Returns the local-root frame in |web_contents|' primary frame tree that owns
-// |widget|, i.e. the document that asked for pointer or keyboard lock. Falls
-// back to the primary main frame if the widget is unknown.
-content::RenderFrameHost* FrameForLockWidget(
-    content::WebContents* web_contents,
-    content::RenderWidgetHost* widget) {
-  content::RenderFrameHost* result = nullptr;
-  if (widget) {
-    web_contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
-        [&](content::RenderFrameHost* rfh) {
-          if (rfh->GetRenderWidgetHost() != widget)
-            return content::RenderFrameHost::FrameIterationAction::kContinue;
-          result = rfh;
-          return content::RenderFrameHost::FrameIterationAction::kStop;
-        });
-  }
-  return result ? result : web_contents->GetPrimaryMainFrame();
-}
 
 constexpr std::string_view MediaStreamTypeToString(
     blink::mojom::MediaStreamType type) {
@@ -147,8 +126,16 @@ void HandleUserMediaRequest(const content::MediaStreamRequest& request,
     // webContents.getMediaSourceId(), which is bound to the requesting
     // contents, or through getDisplayMedia().
     auto dm_id = GetScreenId(request.requested_video_device_ids);
+    bool is_picker_session = false;
+#if BUILDFLAG(IS_MAC)
+    // On macOS only the browser issues picker session ids; accepting one here
+    // would hand another page's picker selection to this renderer.
+    is_picker_session =
+        dm_id.id_type == content::DesktopMediaID::IdType::kNativePickerSession;
+#endif
     if (dm_id.is_null() ||
-        dm_id.type == content::DesktopMediaID::TYPE_WEB_CONTENTS) {
+        dm_id.type == content::DesktopMediaID::TYPE_WEB_CONTENTS ||
+        is_picker_session) {
       std::move(callback).Run(blink::mojom::StreamDevicesSet(),
                               MediaStreamRequestResult::INVALID_STATE, nullptr);
       return;
@@ -252,23 +239,20 @@ WebContentsPermissionHelper::~WebContentsPermissionHelper() = default;
 
 void WebContentsPermissionHelper::RequestPermission(
     content::RenderFrameHost* requesting_frame,
-    blink::PermissionType permission,
+    PermissionType permission,
     base::OnceCallback<void(bool)> callback,
     bool user_gesture,
     base::DictValue details) {
   auto* permission_manager = static_cast<ElectronPermissionManager*>(
       web_contents_->GetBrowserContext()->GetPermissionControllerDelegate());
-  auto origin = requesting_frame->GetLastCommittedOrigin().GetURL();
   permission_manager->RequestPermissionWithDetails(
-      content::PermissionDescriptorUtil::
-          CreatePermissionDescriptorForPermissionType(permission),
-      requesting_frame, origin, user_gesture, std::move(details),
+      permission, requesting_frame, user_gesture, std::move(details),
       base::BindOnce(&OnPermissionResponse, std::move(callback)));
 }
 
 bool WebContentsPermissionHelper::CheckPermission(
     content::RenderFrameHost* requesting_frame,
-    blink::PermissionType permission,
+    PermissionType permission,
     base::DictValue details) const {
   auto* permission_manager = static_cast<ElectronPermissionManager*>(
       web_contents_->GetBrowserContext()->GetPermissionControllerDelegate());
@@ -280,8 +264,7 @@ bool WebContentsPermissionHelper::CheckPermission(
 void WebContentsPermissionHelper::RequestFullscreenPermission(
     content::RenderFrameHost* requesting_frame,
     base::OnceCallback<void(bool)> callback) {
-  RequestPermission(requesting_frame,
-                    blink::PermissionType::ELECTRON_FULLSCREEN,
+  RequestPermission(requesting_frame, ElectronPermissionType::kFullscreen,
                     std::move(callback));
 }
 
@@ -344,14 +327,17 @@ void WebContentsPermissionHelper::RequestPointerLockPermission(
     bool last_unlocked_by_target,
     base::OnceCallback<void(content::WebContents*, bool, bool, bool)>
         callback) {
-  // content records the requesting widget before asking the delegate, so the
-  // request can be attributed to the frame that called requestPointerLock()
-  // rather than to the top-level document. GetPointerLockWidget() only
-  // answers once the lock is held; the pending widget is only exposed through
-  // this accessor.
-  auto* requesting_frame = FrameForLockWidget(
-      web_contents_, static_cast<content::WebContentsImpl*>(web_contents_)
-                         ->mouse_lock_widget_for_testing());
+  // content records the frame that called requestPointerLock() before asking
+  // the delegate, so the request is attributed to that document rather than
+  // to the top-level document or to the local root whose widget carried it.
+  content::RenderFrameHost* requesting_frame =
+      static_cast<content::WebContentsImpl*>(web_contents_)
+          ->GetPointerLockRequestingFrame();
+  if (!requesting_frame) {
+    std::move(callback).Run(web_contents_, user_gesture,
+                            last_unlocked_by_target, false);
+    return;
+  }
   RequestPermission(requesting_frame, blink::PermissionType::POINTER_LOCK,
                     base::BindOnce(std::move(callback), web_contents_,
                                    user_gesture, last_unlocked_by_target),
@@ -361,11 +347,20 @@ void WebContentsPermissionHelper::RequestPointerLockPermission(
 void WebContentsPermissionHelper::RequestKeyboardLockPermission(
     bool esc_key_locked,
     base::OnceCallback<void(content::WebContents*, bool, bool)> callback) {
-  auto* requesting_frame = FrameForLockWidget(
-      web_contents_, static_cast<content::WebContentsImpl*>(web_contents_)
-                         ->GetKeyboardLockWidget());
+  // navigator.keyboard.lock() is only honoured for the primary main frame;
+  // content rejects it from any document that has a parent before we are
+  // asked (see KeyboardLockServiceImpl::RequestKeyboardLock). The request
+  // only names a widget, so if that invariant ever stops holding we cannot
+  // tell which document asked: refuse rather than attribute it to the main
+  // frame.
+  content::RenderFrameHost* main_frame = web_contents_->GetPrimaryMainFrame();
+  if (static_cast<content::WebContentsImpl*>(web_contents_)
+          ->GetKeyboardLockWidget() != main_frame->GetRenderWidgetHost()) {
+    std::move(callback).Run(web_contents_, esc_key_locked, false);
+    return;
+  }
   RequestPermission(
-      requesting_frame, blink::PermissionType::KEYBOARD_LOCK,
+      main_frame, blink::PermissionType::KEYBOARD_LOCK,
       base::BindOnce(std::move(callback), web_contents_, esc_key_locked));
 }
 
@@ -385,15 +380,12 @@ void WebContentsPermissionHelper::RequestOpenExternalPermission(
     auto* permission_manager = static_cast<ElectronPermissionManager*>(
         web_contents_->GetBrowserContext()->GetPermissionControllerDelegate());
     permission_manager->RequestPermissionWithDetails(
-        content::PermissionDescriptorUtil::
-            CreatePermissionDescriptorForPermissionType(
-                blink::PermissionType::OPEN_EXTERNAL),
-        requesting_frame, requester->origin.GetURL(), user_gesture,
+        ElectronPermissionType::kOpenExternal, requesting_frame, user_gesture,
         std::move(details),
         base::BindOnce(&OnPermissionResponse, std::move(callback)));
     return;
   }
-  RequestPermission(requesting_frame, blink::PermissionType::OPEN_EXTERNAL,
+  RequestPermission(requesting_frame, ElectronPermissionType::kOpenExternal,
                     std::move(callback), user_gesture, std::move(details));
 }
 
@@ -415,7 +407,7 @@ bool WebContentsPermissionHelper::CheckSerialAccessPermission(
   base::DictValue details;
   details.Set("securityOrigin",
               requesting_frame->GetLastCommittedOrigin().GetURL().spec());
-  return CheckPermission(requesting_frame, blink::PermissionType::SERIAL,
+  return CheckPermission(requesting_frame, ElectronPermissionType::kSerial,
                          std::move(details));
 }
 

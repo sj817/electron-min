@@ -14,7 +14,270 @@ This document uses the following convention to categorize breaking changes:
 * **Deprecated:** An API was marked as deprecated. The API will continue to function, but will emit a deprecation warning, and will be removed in a future release.
 * **Removed:** An API or feature was removed, and is no longer supported by Electron.
 
+## Breaking API Changes (47.0)
+
+### Removed: `level`, `message`, `line`, and `sourceId` arguments in `console-message` event on `WebContents`
+
+The positional arguments of the `console-message` event on `WebContents`,
+deprecated in Electron 35, have been removed. Use the properties of the `Event`
+argument instead.
+
+```js
+// Removed
+webContents.on('console-message', (event, level, message, line, sourceId) => {})
+
+// Replace with:
+webContents.on('console-message', ({ level, message, lineNumber, sourceId, frame }) => {})
+```
+
+Note that `level` on the `Event` is a string with possible values of `info`,
+`warning`, `error`, and `debug`.
+
+The `console-message` event on `<webview>` is unchanged.
+
+### Behavior Changed: `useSystemPicker` follows `displaySurface`
+
+On macOS 15+, `session.setDisplayMediaRequestHandler(handler, { useSystemPicker: true })`
+now opens the same system picker Chrome uses:
+
+* The picker offers what the page asks for: windows for
+  `getDisplayMedia({ video: { displaySurface: 'window' } })`, screens for
+  `'monitor'`, and windows, applications and screens otherwise (screens only
+  on macOS 15.0 and 15.1). Previously it always offered everything.
+* When the page also asks for audio, the stream now includes system audio,
+  unless the page opts out. Previously the stream was video only. See
+  [`ses.setDisplayMediaRequestHandler`](api/session.md#sessetdisplaymediarequesthandlerhandler-opts).
+* The video track reports the picked kind: a screen now reports
+  `displaySurface: 'monitor'` instead of `'window'`. Its `deviceId` also
+  changes format.
+
+### Removed: `top-level-storage-access` permission
+
+Chromium has removed the `top-level-storage-access` permission type, so it is
+no longer a possible `permission` value in
+[`ses.setPermissionRequestHandler(handler)`](api/session.md#sessetpermissionrequesthandlerhandler)
+or [`ses.setPermissionCheckHandler(handler)`](api/session.md#sessetpermissioncheckhandlerhandler).
+Web content lost the ability to trigger this permission in Electron 46 when
+`document.requestStorageAccessFor` was removed.
+
+### Removed: `enableDeprecatedPaste` and `deprecated-sync-clipboard-read` permission
+
+The `enableDeprecatedPaste` option on `WebPreferences` and the associated
+`deprecated-sync-clipboard-read` permission type, deprecated in Electron 33,
+have been removed. `document.execCommand("paste")` from page script is now
+always disallowed, matching Chromium's default. Use the
+[async Clipboard API](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard_API)
+(`navigator.clipboard.readText()`, gated by the `clipboard-read` permission)
+in the renderer, or the [`clipboard`](api/clipboard.md) module in the main
+process, instead.
+
+```js
+// Removed
+const win = new BrowserWindow({ webPreferences: { enableDeprecatedPaste: true } })
+document.execCommand('paste')
+
+// Replace with:
+const text = await navigator.clipboard.readText()
+```
+
+### Deprecated: `preconnect` event on `session`
+
+The `preconnect` event on `Session` is deprecated. Use the
+[`preconnect` event on `WebFrameMain`](api/web-frame-main.md#event-preconnect)
+instead, since preconnection hints belong to the frame that requested them.
+The session event continues to forward hints from live frames with a
+deprecation warning. Hints from frames that have already been destroyed are
+no longer emitted.
+
+```js
+// Deprecated
+win.webContents.session.on('preconnect', (event, url, allowCredentials, frame) => {})
+
+// Replace with:
+win.webContents.mainFrame.on('preconnect', (event, url, allowCredentials) => {})
+
+// To observe newly created frames, including subframes:
+win.webContents.on('frame-created', (event, { frame }) => {
+  frame?.on('preconnect', (event, url, allowCredentials) => {})
+})
+```
+
 ## Breaking API Changes (46.0)
+
+### Removed: `--experimental-transform-types` command-line switch
+
+Node.js 26 removed the `--experimental-transform-types` flag, so Electron no
+longer accepts it. Electron ignores it on its command line, and
+`ELECTRON_RUN_AS_NODE` exits with a "bad option" error, as Node.js does.
+Type stripping of TypeScript files is still enabled by default; compile
+TypeScript-only syntax such as `enum` and `namespace` with a TypeScript
+compiler or bundler instead.
+
+### Behavior Changed: `--no-stdio-init` command-line switch is ignored
+
+The `--no-stdio-init` command-line switch no longer affects stdio initialization.
+It is still accepted and silently ignored, including in `ELECTRON_RUN_AS_NODE`
+mode, so existing launch arguments do not prevent startup.
+
+On Windows, Electron now automatically skips Node.js stdio initialization when
+the `NUL` device cannot be opened, instead of aborting startup. This applies to
+both regular Electron processes and `ELECTRON_RUN_AS_NODE` mode. Stdio
+initialization remains enabled when `NUL` is available.
+
+Remove this switch from application launch arguments. No replacement is needed
+for the Windows `NUL` device workaround.
+
+### Behavior Changed: `utilityProcess` `child.kill()` no longer force-kills the child
+
+`child.kill()` used to send `SIGTERM` and then `SIGKILL` two seconds later if the
+child had not exited. It now matches Node's `child_process.kill()`: it sends
+`SIGTERM` on POSIX (or terminates the process on Windows) and returns, and a
+child that handles `SIGTERM` decides when, or whether, to exit. A child that
+ignores `SIGTERM` is no longer terminated by `kill()`; have it exit from its
+`SIGTERM` handler instead.
+
+### Behavior Changed: inspector commands that run JavaScript wait for a busy thread
+
+When debugging the main process, a utility process or a worker thread with
+`--inspect`, Chrome DevTools Protocol commands that can run JavaScript, such as
+`Runtime.evaluate`, `Runtime.callFunctionOn` and `Runtime.enable`, are no longer
+handled while that thread is busy running JavaScript. They now run once the
+thread returns to the event loop or pauses. Previously they ran in the middle of
+the busy code. To inspect a thread that does not return, pause it first, with
+`Debugger.pause` or the Pause button in DevTools, and evaluate in the pause.
+
+Commands that do not run JavaScript, such as `Debugger.enable`, `Debugger.pause`
+and the `Profiler` commands, still run while the thread is busy and may be
+answered before earlier commands that are waiting. This matches how Chromium
+handles renderer processes.
+
+### Removed: `safeStorage.isEncryptionAvailable()`, `safeStorage.encryptString()` and `safeStorage.decryptString()`
+
+The synchronous `safeStorage` methods, deprecated in Electron 45, have been
+removed along with Chromium's synchronous OSCrypt backend. Use
+`safeStorage.isAsyncEncryptionAvailable()`, `safeStorage.encryptStringAsync()`
+and `safeStorage.decryptStringAsync()` instead. They use the same per-platform
+key stores, so data encrypted with `safeStorage.encryptString()` by earlier
+versions of Electron decrypts with `safeStorage.decryptStringAsync()`.
+
+### Behavior Changed: captured page images have the page's scale factor
+
+The [`NativeImage`](api/native-image.md) returned by `webContents.capturePage()`
+(and `win.capturePage()` / `<webview>.capturePage()`), passed to the offscreen
+`paint` event, and passed to the `webContents.beginFrameSubscription()`
+callback now has the page's device scale factor. These images used to always
+be marked as 1x, so on a HiDPI display, or with
+`webPreferences.offscreen.deviceScaleFactor`, `image.getSize()` returned pixels.
+It now returns DIPs, and `image.crop()` and `image.resize()` take DIPs. The
+pixel data returned by `toBitmap()`, `toPNG()`, `toJPEG()` and `toDataURL()` is
+unchanged.
+
+```js
+const image = await win.webContents.capturePage()
+const [scaleFactor] = image.getScaleFactors()
+const { width, height } = image.getSize() // DIPs
+console.log(width * scaleFactor, height * scaleFactor) // pixels, as before
+```
+
+### Removed: `document.requestStorageAccessFor`
+
+Chromium has removed `document.requestStorageAccessFor` and the
+`top-level-storage-access` permission descriptor. Calling
+`navigator.permissions.query({ name: 'top-level-storage-access' })` now rejects
+with a `TypeError`, and web content can no longer trigger a
+`top-level-storage-access` permission request or check. Setting the
+[`enableBlinkFeatures`](api/structures/web-preferences.md) web preference to
+`RequestStorageAccessFor`, which restored the API in Electron 45, no longer has
+any effect. See
+[Chromium's intent to remove discussion](https://groups.google.com/a/chromium.org/g/blink-dev/c/bqHGZYHWxnQ)
+for more information.
+
+### Behavior Changed: `unload` event handlers no longer run on http(s) pages by default
+
+Chromium now [deprecates the `unload` event](https://developer.chrome.com/docs/web-platform/deprecating-unload)
+by disabling the `unload` Permissions Policy feature by default for `http:` and
+`https:` documents. In those documents `window.addEventListener('unload', ...)`
+and `window.onunload` handlers are not registered, so they never run. The check
+uses each frame's own origin, so it also applies to an `http:` or `https:`
+iframe embedded in a `file:` page. Documents loaded from `file:` or from a
+custom protocol (for example one registered with
+[`protocol.handle`](api/protocol.md#protocolhandlescheme-handler)) are not
+affected. `beforeunload`, `pagehide` and `visibilitychange` handlers are not
+affected either.
+
+Move `unload` logic to `pagehide`, which fires at the same point when a page is
+navigated away from or closed, or to `visibilitychange` if you also want to
+save state whenever the page is hidden:
+
+```js
+// Before
+window.addEventListener('unload', () => {
+  saveState()
+})
+
+// After
+window.addEventListener('pagehide', () => {
+  saveState()
+})
+
+// or
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    saveState()
+  }
+})
+```
+
+A top-level page served over `http:` or `https:` can opt back in by sending the
+`Permissions-Policy: unload=*` response header. An iframe can only opt in when
+its parent document also enables `unload` through its own Permissions-Policy
+header. To temporarily restore the old behavior for your whole app, disable the
+`DeprecateUnload` feature:
+
+```js
+// main.js (right beneath your require/import statements)
+app.commandLine.appendSwitch('disable-features', 'DeprecateUnload')
+```
+
+## Breaking API Changes (45.0)
+
+### Removed: Node.js module shims and `Buffer`, `setImmediate`, `clearImmediate` globals in sandboxed preload scripts
+
+Sandboxed preload scripts (the default since Electron 20) and service worker preload
+scripts no longer have access to the `events`, `timers` and `url` Node.js module
+shims through `require`, and are no longer run with `Buffer`, `setImmediate` and
+`clearImmediate` in scope. These were browser polyfills bundled into every sandboxed
+renderer rather than the Node.js implementations. `require` in a sandboxed preload
+now only loads `electron` (and `electron/renderer`, `electron/common`); `process`
+and `global` are still provided.
+
+Use the equivalent Web APIs instead, or bundle the polyfill you need into your
+preload script:
+
+| Removed | Use instead |
+| --- | --- |
+| `require('events')` / `EventEmitter` | `EventTarget` and `Event`, or bundle the `events` package |
+| `require('timers')`, `setImmediate`, `clearImmediate` | `setTimeout` / `clearTimeout`, `queueMicrotask` |
+| `require('url')` | `URL`, `URLSearchParams` |
+| `Buffer` | `Uint8Array`, `TextEncoder` / `TextDecoder`, `atob` / `btoa`, or bundle the `buffer` package |
+
+`ipcRenderer` and the preload's `process` object keep their `EventEmitter` methods
+(`on`, `once`, `off`, `emit`, `removeListener`, `removeAllListeners`, ...).
+Preload scripts for renderers with `sandbox: false` are unaffected and continue to
+have the full Node.js environment.
+
+### Behavior Changed: `ipcRenderer` and `process` in sandboxed preload scripts use a native `EventEmitter`
+
+In sandboxed preload scripts and service worker preload scripts, `ipcRenderer`,
+`webFrame` and the preload's `process` object now inherit from an `EventEmitter`
+implemented natively by Electron instead of one from a bundled copy of the `events`
+npm package. It provides the same instance API as before (`on`, `once`, `off`,
+`emit`, `addListener`, `removeListener`, `removeAllListeners`, `prependListener`,
+`prependOnceListener`, `listeners`, `rawListeners`, `listenerCount`, `eventNames`,
+`setMaxListeners`, `getMaxListeners`, the `newListener` / `removeListener` events and
+the max-listener warning) with the same behavior. The static helpers that were only
+reachable through `require('events')` (`once`, `listenerCount`, `init`) are not
+provided.
 
 ### Behavior Changed: workers created by subframes need `nodeIntegrationInSubFrames` for Node.js integration
 
@@ -24,6 +287,8 @@ the iframe itself had none. Workers now only get Node.js integration when the
 frame that creates them has it: the main frame, or any frame when
 `nodeIntegrationInSubFrames` is enabled.
 
+This change was also backported to Electron 44.3.0, 43.7.0 and 42.11.3.
+
 ### Behavior Changed: preload scripts only run in DevTools extension frames hosted by DevTools
 
 A `chrome-extension://` document used to receive the window's preload script
@@ -32,14 +297,69 @@ when it is a top-level frame or is hosted inside the DevTools front-end (a
 `devtools_page` or panel); an extension frame embedded in an ordinary page is
 treated like any other subframe and follows `nodeIntegrationInSubFrames`.
 
-## Breaking API Changes (45.0)
+This change was also backported to Electron 44.3.0, 43.7.0 and 42.11.3.
+
+### Behavior Changed: `getUserMedia` with `chromeMediaSource: 'desktop'` rejects WebContents source ids
+
+The legacy `chromeMediaSource: 'desktop'` constraint now only accepts screen and
+window source ids from [`desktopCapturer.getSources`](api/desktop-capturer.md#desktopcapturergetsourcesoptions).
+Passing a WebContents source id there now fails with an "Invalid state" error.
+To capture a WebContents, use `chromeMediaSource: 'tab'` with an id from
+[`webContents.getMediaSourceId()`](api/web-contents.md#contentsgetmediasourceidrequestwebcontents),
+or use [`ses.setDisplayMediaRequestHandler`](api/session.md#sessetdisplaymediarequesthandlerhandler-opts).
+
+```js
+// Main process
+const sourceId = targetContents.getMediaSourceId(requestingContents)
+
+// Renderer process of requestingContents
+const stream = await navigator.mediaDevices.getUserMedia({
+  video: {
+    mandatory: {
+      chromeMediaSource: 'tab',
+      chromeMediaSourceId: sourceId
+    }
+  }
+})
+```
+
+This change was also backported to Electron 44.3.0, 43.7.0 and 42.11.3.
 
 ### Removed: `contentTracing.enableHeapProfiling()`
 
 The experimental `contentTracing.enableHeapProfiling()` API has been removed.
 Chromium removed the memlog implementation that backed this API and replaced it
-with a Perfetto heap-profiling data source. Heap profiling through Electron's
-`contentTracing` API is unavailable until that data source is integrated.
+with a Perfetto heap-profiling data source. Pass a `nativeHeapProfiling` option
+to `contentTracing.startRecording()` to enable heap profiling for the duration
+of a trace. Like all recordings, heap-enabled recordings use the
+[Perfetto protobuf format](https://perfetto.dev/docs/reference/trace-packet-proto).
+
+The old options map to the new ones as follows:
+
+* `samplingRate` is now `nativeHeapProfiling.samplingInterval`.
+* `mode` has no direct equivalent. Every traced process is profiled; use
+  `included_process_ids` in a `TraceConfig` to limit which processes are traced.
+* `stackMode` has no equivalent.
+
+```js
+await contentTracing.startRecording({
+  nativeHeapProfiling: {
+    samplingInterval: 128 * 1024
+  }
+})
+```
+
+### Behavior Changed: `contentTracing` recordings use the Perfetto protobuf format
+
+`contentTracing.stopRecording()` used to write traces in the legacy JSON trace
+format. It now always writes the
+[Perfetto protobuf format](https://perfetto.dev/docs/reference/trace-packet-proto),
+and the JSON format is no longer available. Open recordings in the
+[Perfetto UI](https://ui.perfetto.dev), or query them with Perfetto's
+[Trace Processor](https://perfetto.dev/docs/analysis/trace-processor). If you
+still need the legacy JSON format, Perfetto's
+[`traceconv`](https://perfetto.dev/docs/quickstart/traceconv) tool can convert
+a recording to it.
 
 ### Behavior Changed: screen capture requests are reported as `display-capture` in `setPermissionRequestHandler`
 
@@ -139,6 +459,28 @@ win.webContents.setWindowOpenHandler(() => ({
 Setting `nodeIntegration: true` in the override also makes the child unsandboxed and has
 the same effect.
 
+### Deprecated: `safeStorage.isEncryptionAvailable()`, `safeStorage.encryptString()` and `safeStorage.decryptString()`
+
+The synchronous `safeStorage` methods are deprecated and will be removed in
+Electron 46, following Chromium's removal of the synchronous OSCrypt backend
+they are built on. Use the asynchronous methods instead, which use the same
+per-platform key stores. Data encrypted with `safeStorage.encryptString()` can
+be decrypted with `safeStorage.decryptStringAsync()`.
+
+```js
+// Deprecated
+if (safeStorage.isEncryptionAvailable()) {
+  const encrypted = safeStorage.encryptString('secret')
+  const decrypted = safeStorage.decryptString(encrypted)
+}
+
+// Replace with
+if (await safeStorage.isAsyncEncryptionAvailable()) {
+  const encrypted = await safeStorage.encryptStringAsync('secret')
+  const { result: decrypted } = await safeStorage.decryptStringAsync(encrypted)
+}
+```
+
 ## Breaking API Changes (44.0)
 
 ### Behavior Changed: `webContents` may be `null` in `select-client-certificate`
@@ -197,7 +539,7 @@ must also set `Sec-Fetch-Mode` to `navigate`.
 
 ### Removed: Unity desktop environment support on Linux
 
-Unity has not been the default desktop environment in Ubuntu LTS since version 16.04, which is not supported by current versions of Electron. The deprecation does not
+Unity has not been the default desktop environment in Ubuntu LTS since version 16.04, which is not supported by current versions of Electron. The removal does not
 prevent Electron from running on Unity if it is installed in a newer distribution, but it will no longer offer unique functionality. In general, Electron supports
 modern [Freedesktop](https://specifications.freedesktop.org/) standards on Linux rather than APIs which only work in specific environments.
 
@@ -315,7 +657,7 @@ now reached through a new `clipboard.selection` sub-namespace.
 ```js
 const { clipboard, ClipboardItem } = require('electron')
 
-function getClipboardToUse (clipboardType) {
+function getClipboardToUse(clipboardType) {
   if (clipboardType === 'selection') {
     return clipboard.selection
   } else {
@@ -323,10 +665,10 @@ function getClipboardToUse (clipboardType) {
   }
 }
 
-async function readClipboard (format, clipboardType) {
+async function readClipboard(format, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   const clipboardItems = await clipboardToUse.read()
-  const foundItem = clipboardItems.find(clipboardItem => {
+  const foundItem = clipboardItems.find((clipboardItem) => {
     return clipboardItem.types.includes(format)
   })
   if (foundItem) {
@@ -336,7 +678,7 @@ async function readClipboard (format, clipboardType) {
   }
 }
 
-async function writeClipboard (format, text, clipboardType) {
+async function writeClipboard(format, text, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   return clipboardToUse.write([
     new ClipboardItem({
@@ -345,10 +687,10 @@ async function writeClipboard (format, text, clipboardType) {
   ])
 }
 
-async function readBuffer (format, clipboardType) {
+async function readBuffer(format, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   const clipboardItems = await clipboardToUse.read()
-  const foundItem = clipboardItems.find(clipboardItem => {
+  const foundItem = clipboardItems.find((clipboardItem) => {
     return clipboardItem.types.includes(format)
   })
   if (foundItem) {
@@ -358,7 +700,7 @@ async function readBuffer (format, clipboardType) {
   }
 }
 
-async function writeBuffer (format, buffer, clipboardType) {
+async function writeBuffer(format, buffer, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   return clipboardToUse.write([
     new ClipboardItem({
@@ -367,7 +709,7 @@ async function writeBuffer (format, buffer, clipboardType) {
   ])
 }
 
-async function availableFormats (clipboardType) {
+async function availableFormats(clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   const clipboardItems = await clipboardToUse.read()
   const clipboardFormats = []
@@ -381,7 +723,7 @@ async function availableFormats (clipboardType) {
   return clipboardFormats
 }
 
-async function has (format, clipboardType, isRawFormat) {
+async function has(format, clipboardType, isRawFormat) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   let mimeType = format
   if (isRawFormat) {
@@ -391,10 +733,10 @@ async function has (format, clipboardType, isRawFormat) {
 }
 
 const BOOKMARK_MIME_TYPE = 'electron application/bookmark'
-async function readBookmark (clipboardType) {
+async function readBookmark(clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   const clipboardItems = await clipboardToUse.read()
-  const foundItem = clipboardItems.find(clipboardItem => {
+  const foundItem = clipboardItems.find((clipboardItem) => {
     return clipboardItem.types.includes(BOOKMARK_MIME_TYPE)
   })
   if (foundItem) {
@@ -404,7 +746,7 @@ async function readBookmark (clipboardType) {
   }
 }
 
-async function writeBookmark (title, url, clipboardType) {
+async function writeBookmark(title, url, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   return clipboardToUse.write([
     new ClipboardItem({
@@ -414,41 +756,39 @@ async function writeBookmark (title, url, clipboardType) {
 }
 
 const FIND_TEXT_MIME_TYPE = 'electron application/findtext'
-async function readFindText () {
+async function readFindText() {
   return readClipboard(FIND_TEXT_MIME_TYPE)
 }
 
-async function writeFindText (text) {
+async function writeFindText(text) {
   return writeClipboard(FIND_TEXT_MIME_TYPE, text)
 }
 
 const HTML_MIME_TYPE = 'text/html'
-async function readHTML (clipboardType) {
+async function readHTML(clipboardType) {
   return readClipboard(HTML_MIME_TYPE, clipboardType)
 }
 
-async function writeHTML (markup, clipboardType) {
+async function writeHTML(markup, clipboardType) {
   return writeClipboard(HTML_MIME_TYPE, markup, clipboardType)
 }
 
 const PNG_MIME_TYPE = 'image/png'
 const JPEG_MIME_TYPE = 'image/jpeg'
-async function readImage (clipboardType) {
+async function readImage(clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   const clipboardItems = await clipboardToUse.read()
   // Look for PNG first
-  let foundItem = clipboardItems.find(clipboardItem => {
+  let foundItem = clipboardItems.find((clipboardItem) => {
     return clipboardItem.types.includes(PNG_MIME_TYPE)
   })
   if (!foundItem) {
-    foundItem = clipboardItems.find(clipboardItem => {
+    foundItem = clipboardItems.find((clipboardItem) => {
       return clipboardItem.types.includes(JPEG_MIME_TYPE)
     })
   }
   if (foundItem) {
-    const mimeType = foundItem.types.includes(PNG_MIME_TYPE)
-      ? PNG_MIME_TYPE
-      : JPEG_MIME_TYPE
+    const mimeType = foundItem.types.includes(PNG_MIME_TYPE) ? PNG_MIME_TYPE : JPEG_MIME_TYPE
     // getType() resolves to a Blob; convert it to a Buffer for nativeImage.
     const blob = await foundItem.getType(mimeType)
     const buffer = Buffer.from(await blob.arrayBuffer())
@@ -456,7 +796,7 @@ async function readImage (clipboardType) {
   }
 }
 
-async function writeImage (image, clipboardType) {
+async function writeImage(image, clipboardType) {
   const clipboardToUse = getClipboardToUse(clipboardType)
   return clipboardToUse.write([
     new ClipboardItem({
@@ -466,11 +806,11 @@ async function writeImage (image, clipboardType) {
 }
 
 const RTF_MIME_TYPE = 'text/rtf'
-async function readRTF (clipboardType) {
+async function readRTF(clipboardType) {
   return readClipboard(RTF_MIME_TYPE, clipboardType)
 }
 
-async function writeRTF (text, clipboardType) {
+async function writeRTF(text, clipboardType) {
   return writeClipboard(RTF_MIME_TYPE, text, clipboardType)
 }
 ```
@@ -596,7 +936,7 @@ npm install electron --save-dev --ignore-scripts
 # will download the binary on demand before starting electron process
 npx electron .
 
-# subsequent runs will used the binary downloaded from the first run
+# subsequent runs will use the binary downloaded from the first run
 npx electron .
 ```
 
@@ -712,10 +1052,7 @@ Electron 45 and no longer has any effect):
 
 ```js
 // main.js (right beneath your require/import statements)
-app.commandLine.appendSwitch(
-  'disable-features',
-  'MacCatapLoopbackAudioForScreenShare'
-)
+app.commandLine.appendSwitch('disable-features', 'MacCatapLoopbackAudioForScreenShare')
 ```
 
 ### Behavior Changed: shared texture OSR `paint` event data structure
@@ -1034,7 +1371,9 @@ protocol.registerFileProtocol('other', () => {
 })
 
 const mainWindow = new BrowserWindow()
-mainWindow.loadURL('data:text/html,<script src="loaded-from-dataurl.js"></script>', { baseURLForDataURL: 'other://C:\\myapp' })
+mainWindow.loadURL('data:text/html,<script src="loaded-from-dataurl.js"></script>', {
+  baseURLForDataURL: 'other://C:\\myapp'
+})
 mainWindow.loadURL('other://C:\\myapp\\index.html')
 
 // Replace with
@@ -1112,7 +1451,7 @@ electron.showFilePath(file)
 const { contextBridge, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('electron', {
-  showFilePath (file) {
+  showFilePath(file) {
     // It's best not to expose the full file path to the web content if
     // possible.
     const path = webUtils.getPathForFile(file)
@@ -1173,7 +1512,7 @@ See [crbug.com/332584706](https://issues.chromium.org/issues/332584706) for more
 
 ### Behavior Changed: `window.flashFrame(bool)` will flash dock icon continuously on macOS
 
-This brings the behavior to parity with Windows and Linux. Prior behavior: The first `flashFrame(true)` bounces the dock icon only once (using the [NSInformationalRequest](https://developer.apple.com/documentation/appkit/nsrequestuserattentiontype/nsinformationalrequest) level) and `flashFrame(false)` does nothing. New behavior: Flash continuously until `flashFrame(false)` is called. This uses the [NSCriticalRequest](https://developer.apple.com/documentation/appkit/nsrequestuserattentiontype/nscriticalrequest) level instead. To explicitly use `NSInformationalRequest` to cause a single dock icon bounce, it is still possible to use [`dock.bounce('informational')`](https://www.electronjs.org/docs/latest/api/dock#dockbouncetype-macos).
+This brings the behavior to parity with Windows and Linux. Prior behavior: The first `flashFrame(true)` bounces the dock icon only once (using the [NSInformationalRequest](https://developer.apple.com/documentation/appkit/nsapplication/requestuserattentiontype/informationalrequest?language=objc) level) and `flashFrame(false)` does nothing. New behavior: Flash continuously until `flashFrame(false)` is called. This uses the [NSCriticalRequest](https://developer.apple.com/documentation/appkit/nsapplication/requestuserattentiontype/criticalrequest?language=objc) level instead. To explicitly use `NSInformationalRequest` to cause a single dock icon bounce, it is still possible to use [`dock.bounce('informational')`](https://www.electronjs.org/docs/latest/api/dock#dockbouncetype-macos).
 
 ## Breaking API Changes (30.0)
 
@@ -1251,10 +1590,14 @@ Use the new `render-process-gone` event instead.
 
 ```js
 // Removed
-app.on('renderer-process-crashed', (event, webContents, killed) => { /* ... */ })
+app.on('renderer-process-crashed', (event, webContents, killed) => {
+  /* ... */
+})
 
 // Replace with
-app.on('render-process-gone', (event, webContents, details) => { /* ... */ })
+app.on('render-process-gone', (event, webContents, details) => {
+  /* ... */
+})
 ```
 
 ### Removed: `crashed` event on `WebContents` and `<webview>`
@@ -1264,12 +1607,20 @@ Use the new `render-process-gone` event instead.
 
 ```js
 // Removed
-win.webContents.on('crashed', (event, killed) => { /* ... */ })
-webview.addEventListener('crashed', (event) => { /* ... */ })
+win.webContents.on('crashed', (event, killed) => {
+  /* ... */
+})
+webview.addEventListener('crashed', (event) => {
+  /* ... */
+})
 
 // Replace with
-win.webContents.on('render-process-gone', (event, details) => { /* ... */ })
-webview.addEventListener('render-process-gone', (event) => { /* ... */ })
+win.webContents.on('render-process-gone', (event, details) => {
+  /* ... */
+})
+webview.addEventListener('render-process-gone', (event) => {
+  /* ... */
+})
 ```
 
 ### Removed: `gpu-process-crashed` event on `app`
@@ -1279,10 +1630,14 @@ Use the new `child-process-gone` event instead.
 
 ```js
 // Removed
-app.on('gpu-process-crashed', (event, killed) => { /* ... */ })
+app.on('gpu-process-crashed', (event, killed) => {
+  /* ... */
+})
 
 // Replace with
-app.on('child-process-gone', (event, details) => { /* ... */ })
+app.on('child-process-gone', (event, details) => {
+  /* ... */
+})
 ```
 
 ## Breaking API Changes (28.0)
@@ -1355,10 +1710,14 @@ Use the new `render-process-gone` event instead.
 
 ```js
 // Deprecated
-app.on('renderer-process-crashed', (event, webContents, killed) => { /* ... */ })
+app.on('renderer-process-crashed', (event, webContents, killed) => {
+  /* ... */
+})
 
 // Replace with
-app.on('render-process-gone', (event, webContents, details) => { /* ... */ })
+app.on('render-process-gone', (event, webContents, details) => {
+  /* ... */
+})
 ```
 
 ### Deprecated: `params.inputFormType` property on `context-menu` on `WebContents`
@@ -1374,12 +1733,20 @@ Use the new `render-process-gone` event instead.
 
 ```js
 // Deprecated
-win.webContents.on('crashed', (event, killed) => { /* ... */ })
-webview.addEventListener('crashed', (event) => { /* ... */ })
+win.webContents.on('crashed', (event, killed) => {
+  /* ... */
+})
+webview.addEventListener('crashed', (event) => {
+  /* ... */
+})
 
 // Replace with
-win.webContents.on('render-process-gone', (event, details) => { /* ... */ })
-webview.addEventListener('render-process-gone', (event) => { /* ... */ })
+win.webContents.on('render-process-gone', (event, details) => {
+  /* ... */
+})
+webview.addEventListener('render-process-gone', (event) => {
+  /* ... */
+})
 ```
 
 ### Deprecated: `gpu-process-crashed` event on `app`
@@ -1389,10 +1756,14 @@ Use the new `child-process-gone` event instead.
 
 ```js
 // Deprecated
-app.on('gpu-process-crashed', (event, killed) => { /* ... */ })
+app.on('gpu-process-crashed', (event, killed) => {
+  /* ... */
+})
 
 // Replace with
-app.on('child-process-gone', (event, details) => { /* ... */ })
+app.on('child-process-gone', (event, details) => {
+  /* ... */
+})
 ```
 
 ## Breaking API Changes (27.0)
@@ -1421,11 +1792,17 @@ Use the new `updated` event on the `nativeTheme` module instead.
 
 ```js
 // Removed
-systemPreferences.on('inverted-color-scheme-changed', () => { /* ... */ })
-systemPreferences.on('high-contrast-color-scheme-changed', () => { /* ... */ })
+systemPreferences.on('inverted-color-scheme-changed', () => {
+  /* ... */
+})
+systemPreferences.on('high-contrast-color-scheme-changed', () => {
+  /* ... */
+})
 
 // Replace with
-nativeTheme.on('updated', () => { /* ... */ })
+nativeTheme.on('updated', () => {
+  /* ... */
+})
 ```
 
 ### Removed: Some `window.setVibrancy` options on macOS
@@ -1646,13 +2023,13 @@ const imagePath = path.join('path', 'to', 'capybara.png')
 
 // Scaling up a smaller image.
 const upSize = { width: 256, height: 256 }
-nativeImage.createThumbnailFromPath(imagePath, upSize).then(result => {
+nativeImage.createThumbnailFromPath(imagePath, upSize).then((result) => {
   console.log(result.getSize()) // { width: 256, height: 256 }
 })
 
 // Scaling down a larger image.
 const downSize = { width: 64, height: 64 }
-nativeImage.createThumbnailFromPath(imagePath, downSize).then(result => {
+nativeImage.createThumbnailFromPath(imagePath, downSize).then((result) => {
   console.log(result.getSize()) // { width: 64, height: 64 }
 })
 ```
@@ -1663,7 +2040,7 @@ Previous Behavior (on Windows):
 // a 128x128 image
 const imagePath = path.join('path', 'to', 'capybara.png')
 const size = { width: 256, height: 256 }
-nativeImage.createThumbnailFromPath(imagePath, size).then(result => {
+nativeImage.createThumbnailFromPath(imagePath, size).then((result) => {
   console.log(result.getSize()) // { width: 128, height: 128 }
 })
 ```
@@ -1718,13 +2095,13 @@ const w = new BrowserWindow({ show: false })
 
 // Removed in Electron 23
 w.webContents.incrementCapturerCount()
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
   w.webContents.decrementCapturerCount()
 })
 
 // Replace with
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
 })
 ```
@@ -1739,13 +2116,13 @@ const w = new BrowserWindow({ show: false })
 
 // Removed in Electron 23
 w.webContents.incrementCapturerCount()
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
   w.webContents.decrementCapturerCount()
 })
 
 // Replace with
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
 })
 ```
@@ -1762,13 +2139,13 @@ const w = new BrowserWindow({ show: false })
 
 // Removed in Electron 23
 w.webContents.incrementCapturerCount()
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
   w.webContents.decrementCapturerCount()
 })
 
 // Replace with
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
 })
 ```
@@ -1783,13 +2160,13 @@ const w = new BrowserWindow({ show: false })
 
 // Removed in Electron 23
 w.webContents.incrementCapturerCount()
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
   w.webContents.decrementCapturerCount()
 })
 
 // Replace with
-w.capturePage().then(image => {
+w.capturePage().then((image) => {
   console.log(image.toDataURL())
 })
 ```
@@ -1905,30 +2282,33 @@ address changes upstream that made our previous implementation untenable and rif
 // Main process
 const { webContents } = require('electron')
 
-webContents.printToPDF({
-  landscape: true,
-  displayHeaderFooter: true,
-  printBackground: true,
-  scale: 2,
-  pageSize: 'Ledger',
-  margins: {
-    top: 2,
-    bottom: 2,
-    left: 2,
-    right: 2
-  },
-  pageRanges: '1-5, 8, 11-13',
-  headerTemplate: '<h1>Title</h1>',
-  footerTemplate: '<div><span class="pageNumber"></span></div>',
-  preferCSSPageSize: true
-}).then(data => {
-  fs.writeFile(pdfPath, data, (error) => {
-    if (error) throw error
-    console.log(`Wrote PDF successfully to ${pdfPath}`)
+webContents
+  .printToPDF({
+    landscape: true,
+    displayHeaderFooter: true,
+    printBackground: true,
+    scale: 2,
+    pageSize: 'Ledger',
+    margins: {
+      top: 2,
+      bottom: 2,
+      left: 2,
+      right: 2
+    },
+    pageRanges: '1-5, 8, 11-13',
+    headerTemplate: '<h1>Title</h1>',
+    footerTemplate: '<div><span class="pageNumber"></span></div>',
+    preferCSSPageSize: true
   })
-}).catch(error => {
-  console.log(`Failed to write PDF to ${pdfPath}: `, error)
-})
+  .then((data) => {
+    fs.writeFile(pdfPath, data, (error) => {
+      if (error) throw error
+      console.log(`Wrote PDF successfully to ${pdfPath}`)
+    })
+  })
+  .catch((error) => {
+    console.log(`Failed to write PDF to ${pdfPath}: `, error)
+  })
 ```
 
 ## Breaking API Changes (20.0)
@@ -2000,10 +2380,7 @@ If you need this functionality, it can be replaced as follows:
 // Main process
 const { ipcMain, desktopCapturer } = require('electron')
 
-ipcMain.handle(
-  'DESKTOP_CAPTURER_GET_SOURCES',
-  (event, opts) => desktopCapturer.getSources(opts)
-)
+ipcMain.handle('DESKTOP_CAPTURER_GET_SOURCES', (event, opts) => desktopCapturer.getSources(opts))
 ```
 
 ```js
@@ -2485,7 +2862,9 @@ The APIs are now synchronous and the optional callback is no longer needed.
 
 ```js
 // Deprecated
-protocol.unregisterProtocol(scheme, () => { /* ... */ })
+protocol.unregisterProtocol(scheme, () => {
+  /* ... */
+})
 // Replace with
 protocol.unregisterProtocol(scheme)
 ```
@@ -2514,7 +2893,9 @@ The APIs are now synchronous and the optional callback is no longer needed.
 
 ```js
 // Deprecated
-protocol.registerFileProtocol(scheme, handler, () => { /* ... */ })
+protocol.registerFileProtocol(scheme, handler, () => {
+  /* ... */
+})
 // Replace with
 protocol.registerFileProtocol(scheme, handler)
 ```
@@ -2529,7 +2910,9 @@ and `protocol.isProtocolIntercepted` instead.
 
 ```js
 // Deprecated
-protocol.isProtocolHandled(scheme).then(() => { /* ... */ })
+protocol.isProtocolHandled(scheme).then(() => {
+  /* ... */
+})
 // Replace with
 const isRegistered = protocol.isProtocolRegistered(scheme)
 const isIntercepted = protocol.isProtocolIntercepted(scheme)
@@ -2746,11 +3129,17 @@ Use the new `updated` event on the `nativeTheme` module instead.
 
 ```js
 // Deprecated
-systemPreferences.on('inverted-color-scheme-changed', () => { /* ... */ })
-systemPreferences.on('high-contrast-color-scheme-changed', () => { /* ... */ })
+systemPreferences.on('inverted-color-scheme-changed', () => {
+  /* ... */
+})
+systemPreferences.on('high-contrast-color-scheme-changed', () => {
+  /* ... */
+})
 
 // Replace with
-nativeTheme.on('updated', () => { /* ... */ })
+nativeTheme.on('updated', () => {
+  /* ... */
+})
 ```
 
 ### Deprecated: methods in `systemPreferences`
@@ -2833,13 +3222,11 @@ webFrame.setIsolatedWorldContentSecurityPolicy(worldId, csp)
 webFrame.setIsolatedWorldHumanReadableName(worldId, name)
 webFrame.setIsolatedWorldSecurityOrigin(worldId, securityOrigin)
 // Replace with
-webFrame.setIsolatedWorldInfo(
-  worldId,
-  {
-    securityOrigin: 'some_origin',
-    name: 'human_readable_name',
-    csp: 'content_security_policy'
-  })
+webFrame.setIsolatedWorldInfo(worldId, {
+  securityOrigin: 'some_origin',
+  name: 'human_readable_name',
+  csp: 'content_security_policy'
+})
 ```
 
 ### Removed: `marked` property on `getBlinkMemoryInfo`
@@ -3053,13 +3440,11 @@ webFrame.setIsolatedWorldContentSecurityPolicy(worldId, csp)
 webFrame.setIsolatedWorldHumanReadableName(worldId, name)
 webFrame.setIsolatedWorldSecurityOrigin(worldId, securityOrigin)
 // Replace with
-webFrame.setIsolatedWorldInfo(
-  worldId,
-  {
-    securityOrigin: 'some_origin',
-    name: 'human_readable_name',
-    csp: 'content_security_policy'
-  })
+webFrame.setIsolatedWorldInfo(worldId, {
+  securityOrigin: 'some_origin',
+  name: 'human_readable_name',
+  csp: 'content_security_policy'
+})
 ```
 
 ### API Changed: `webFrame.setSpellCheckProvider` now takes an asynchronous callback
@@ -3076,7 +3461,7 @@ webFrame.setSpellCheckProvider('en-US', true, {
 // Replace with
 webFrame.setSpellCheckProvider('en-US', {
   spellCheck: (words, callback) => {
-    callback(words.filter(text => spellchecker.isMisspelled(text)))
+    callback(words.filter((text) => spellchecker.isMisspelled(text)))
   }
 })
 ```
@@ -3328,8 +3713,12 @@ webview.setAttribute('guestinstance', instanceId)
 // There is no replacement for this API
 
 // Keyboard listeners no longer work on webview tag
-webview.onkeydown = () => { /* handler */ }
-webview.onkeyup = () => { /* handler */ }
+webview.onkeydown = () => {
+  /* handler */
+}
+webview.onkeyup = () => {
+  /* handler */
+}
 ```
 
 ### Node Headers URL

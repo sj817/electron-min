@@ -1,7 +1,6 @@
 import("//build/config/locales.gni")
 import("//build/config/ui.gni")
 import("//build/config/win/manifest.gni")
-import("//components/os_crypt/sync/features.gni")
 import("//components/spellcheck/spellcheck_build_features.gni")
 import("//content/public/app/mac_helpers.gni")
 import("//content/public/common/features.gni")
@@ -19,13 +18,13 @@ import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
 import("//v8/gni/snapshot_toolchain.gni")
 import("//v8/gni/v8.gni")
 import("build/asar.gni")
+import("build/bundle/bundle.gni")
 import("build/electron_paks.gni")
 import("build/extract_symbols.gni")
 import("build/js2c_toolchain.gni")
 import("build/npm.gni")
 import("build/templated_file.gni")
 import("build/tsc.gni")
-import("build/webpack/webpack.gni")
 import("buildflags/buildflags.gni")
 import("filenames.auto.gni")
 import("filenames.gni")
@@ -43,6 +42,10 @@ declare_args() {
   # same mechanism that makes V8's mksnapshot cross-arch correct. Cross-OS is
   # untested and stays off.
   electron_generate_js2c_code_cache = host_os == target_os
+
+  # Generating the credits file requires walking the full source tree for
+  # third-party licenses, which is slow in developer builds.
+  generate_chromium_licenses = is_official_build
 }
 
 if (is_mac) {
@@ -53,12 +56,40 @@ if (is_mac) {
   assert(
       mac_deployment_target == "13.0",
       "Chromium has updated the mac_deployment_target, please update this assert and flag this as a breaking change (docs/breaking-changes.md)")
+
+  # shell/browser/feature_list_mac.mm enables this unexported content feature
+  # by name; fail here rather than silently if a Chromium roll removes it.
+  assert(
+      filter_include(
+              read_file(
+                  "//content/browser/renderer_host/render_widget_host_view_mac.mm",
+                  "list lines"),
+              [ "BASE_FEATURE(kThrottleResizeIpc,*" ]) != [],
+      "kThrottleResizeIpc is gone from render_widget_host_view_mac.mm; update shell/browser/feature_list_mac.mm")
 }
 
 if (is_linux) {
+  import("//build/config/linux/gtk/gtk.gni")
   import("//build/config/linux/pkg_config.gni")
   import("//electron/build/linux/strip_binary.gni")
   import("//tools/generate_stubs/rules.gni")
+
+  pkg_config("electron_gtk_config") {
+    packages = [
+      "gmodule-2.0",
+      "gthread-2.0",
+    ]
+    if (gtk_version == 3) {
+      packages += [ "gtk+-3.0" ]
+    } else {
+      assert(gtk_version == 4)
+      packages += [ "gtk4" ]
+    }
+  }
+
+  group("electron_gtk") {
+    public_configs = [ ":electron_gtk_config" ]
+  }
 
   pkg_config("gio_unix") {
     packages = [ "gio-unix-2.0" ]
@@ -192,7 +223,8 @@ config("electron_lib_config") {
 # the repo-root write is a fixed shared path, instantiating this action in more
 # than one toolchain races two concurrent truncate-then-write generators on it.
 # Generate it once in the default toolchain and forward to that instance
-# everywhere else.
+# everywhere else. The lib/ type check only depends on source files, so there is
+# no point repeating it per toolchain either.
 if (current_toolchain == default_toolchain) {
   npm_action("build_electron_definitions") {
     script = "gn-typescript-definitions"
@@ -201,82 +233,72 @@ if (current_toolchain == default_toolchain) {
 
     outputs = [ "$target_gen_dir/tsc/typings/electron.d.ts" ]
   }
+
+  # Type checks lib/ against tsconfig.electron.json for the electron_bundle
+  # targets below, which only strip types.
+  npm_action("electron_lib_typecheck") {
+    deps = [ ":build_electron_definitions" ]
+
+    script = "typecheck"
+    inputs = auto_filenames.lib_typecheck_sources + [ "yarn.lock" ]
+    outputs = [ "$target_gen_dir/electron_lib_typecheck.stamp" ]
+    args = [
+      "--project",
+      rebase_path("tsconfig.electron.json"),
+      "--stamp",
+      rebase_path(outputs[0]),
+    ]
+  }
 } else {
   group("build_electron_definitions") {
     public_deps = [ ":build_electron_definitions($default_toolchain)" ]
   }
+
+  group("electron_lib_typecheck") {
+    public_deps = [ ":electron_lib_typecheck($default_toolchain)" ]
+  }
 }
 
-webpack_build("electron_browser_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_browser_bundle") {
+  bundle = "browser"
   inputs = auto_filenames.browser_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.browser.js"
   out_file = "$root_gen_dir/internal/electron/js2c/browser_init.js"
 }
 
-webpack_build("electron_renderer_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_renderer_bundle") {
+  bundle = "renderer"
   inputs = auto_filenames.renderer_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.renderer.js"
   out_file = "$root_gen_dir/internal/electron/js2c/renderer_init.js"
 }
 
-webpack_build("electron_worker_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_worker_bundle") {
+  bundle = "worker"
   inputs = auto_filenames.worker_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.worker.js"
   out_file = "$root_gen_dir/internal/electron/js2c/worker_init.js"
 }
 
-webpack_build("electron_sandboxed_renderer_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
-  inputs = auto_filenames.sandbox_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.sandboxed_renderer.js"
-  out_file = "$root_gen_dir/internal/electron/js2c/sandbox_bundle.js"
+electron_bundle("electron_webview_bundle") {
+  bundle = "webview"
+  inputs = auto_filenames.webview_bundle_deps
+  out_file = "$root_gen_dir/internal/electron/js2c/webview_bundle.js"
 }
 
-webpack_build("electron_isolated_renderer_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_isolated_renderer_bundle") {
+  bundle = "isolated_renderer"
   inputs = auto_filenames.isolated_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.isolated_renderer.js"
   out_file = "$root_gen_dir/internal/electron/js2c/isolated_bundle.js"
 }
 
-webpack_build("electron_node_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_node_bundle") {
+  bundle = "node"
   inputs = auto_filenames.node_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.node.js"
   out_file = "$root_gen_dir/internal/electron/js2c/node_init.js"
 }
 
-webpack_build("electron_utility_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
+electron_bundle("electron_utility_bundle") {
+  bundle = "utility"
   inputs = auto_filenames.utility_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.utility.js"
   out_file = "$root_gen_dir/internal/electron/js2c/utility_init.js"
-}
-
-webpack_build("electron_preload_realm_bundle") {
-  deps = [ ":build_electron_definitions" ]
-
-  inputs = auto_filenames.preload_realm_bundle_deps
-
-  config_file = "//electron/build/webpack/webpack.config.preload_realm.js"
-  out_file = "$root_gen_dir/internal/electron/js2c/preload_realm_bundle.js"
 }
 
 action("electron_js2c") {
@@ -284,10 +306,9 @@ action("electron_js2c") {
     ":electron_browser_bundle",
     ":electron_isolated_renderer_bundle",
     ":electron_node_bundle",
-    ":electron_preload_realm_bundle",
     ":electron_renderer_bundle",
-    ":electron_sandboxed_renderer_bundle",
     ":electron_utility_bundle",
+    ":electron_webview_bundle",
     ":electron_worker_bundle",
     "//third_party/electron_node:node_js2c($electron_js2c_toolchain)",
   ]
@@ -296,10 +317,9 @@ action("electron_js2c") {
     "$root_gen_dir/internal/electron/js2c/browser_init.js",
     "$root_gen_dir/internal/electron/js2c/isolated_bundle.js",
     "$root_gen_dir/internal/electron/js2c/node_init.js",
-    "$root_gen_dir/internal/electron/js2c/preload_realm_bundle.js",
     "$root_gen_dir/internal/electron/js2c/renderer_init.js",
-    "$root_gen_dir/internal/electron/js2c/sandbox_bundle.js",
     "$root_gen_dir/internal/electron/js2c/utility_init.js",
+    "$root_gen_dir/internal/electron/js2c/webview_bundle.js",
     "$root_gen_dir/internal/electron/js2c/worker_init.js",
   ]
 
@@ -321,10 +341,6 @@ action("generate_config_gypi") {
   script = "script/generate-config-gypi.py"
   inputs = [ "//third_party/electron_node/configure.py" ]
   args = rebase_path(outputs) + [ target_cpu ]
-
-  if (v8_cppgc_microtask_queue) {
-    args += [ "--v8-enable-cppgc-microtask-queue" ]
-  }
 }
 
 target_gen_default_app_js = "$target_gen_dir/js/default_app"
@@ -356,8 +372,41 @@ asar("default_app_asar") {
   outputs = [ "$root_out_dir/resources/default_app.asar" ]
 }
 
+action("electron_resource_ids") {
+  script = "build/generate_resource_ids.py"
+  inputs = [
+    "build/resource_ids.spec",
+    "//build/action_helpers.py",
+    "//build/gn_helpers.py",
+    "//tools/gritsettings/resource_ids.spec",
+  ]
+
+  # The script imports GRIT's modules from //tools/grit. Like
+  # :electron_generate_preload_realm_bindings, read GRIT's own .pydeps so that
+  # upstream changes to those modules are picked up on rolls.
+  _grit_pydeps = "//tools/grit/grit.pydeps"
+  _grit_pydeps_entries =
+      filter_exclude(read_file(_grit_pydeps, "list lines"), [ "#*" ])
+  inputs +=
+      rebase_path(_grit_pydeps_entries, ".", "//tools/grit") + [ _grit_pydeps ]
+
+  outputs = [ "$target_gen_dir/resource_ids" ]
+  depfile = "$target_gen_dir/$target_name.d"
+  args = [
+    "--chromium-spec",
+    rebase_path("//tools/gritsettings/resource_ids.spec", root_build_dir),
+    "--electron-spec",
+    rebase_path("build/resource_ids.spec", root_build_dir),
+    "--output",
+    rebase_path(outputs[0], root_build_dir),
+    "--depfile",
+    rebase_path(depfile, root_build_dir),
+  ]
+}
+
 grit("resources") {
   source = "build/electron_resources.grd"
+  resource_ids = "$target_gen_dir/resource_ids"
 
   outputs = [
     "grit/electron_resources.h",
@@ -391,7 +440,10 @@ grit("resources") {
     grit_flags += [ "--translate-genders" ]
   }
 
-  deps = [ ":copy_shell_devtools_discovery_page" ]
+  deps = [
+    ":copy_shell_devtools_discovery_page",
+    ":electron_resource_ids",
+  ]
 
   output_dir = "$target_gen_dir"
 }
@@ -470,8 +522,9 @@ action("electron_generate_node_defines") {
   script = "build/generate_node_defines.py"
 
   inputs = [
-    "//third_party/electron_node/src/tracing/trace_event_common.h",
     "//third_party/electron_node/src/tracing/trace_event.h",
+    "//third_party/electron_node/src/tracing/trace_event_legacy.h",
+    "//third_party/electron_node/src/tracing/trace_event_legacy_inl.h",
     "//third_party/electron_node/src/util.h",
   ]
 
@@ -481,6 +534,102 @@ action("electron_generate_node_defines") {
   ]
 
   args = [ rebase_path(target_gen_dir) ] + rebase_path(inputs)
+}
+
+action("electron_generate_preload_realm_bindings") {
+  script = "build/generate_preload_realm_bindings.py"
+
+  core_idl_files = [
+    "//third_party/blink/renderer/core/dom/abort_controller.idl",
+    "//third_party/blink/renderer/core/dom/abort_signal.idl",
+    "//third_party/blink/renderer/core/dom/dom_exception.idl",
+    "//third_party/blink/renderer/core/dom/events/custom_event.idl",
+    "//third_party/blink/renderer/core/dom/events/event.idl",
+    "//third_party/blink/renderer/core/dom/events/event_target.idl",
+    "//third_party/blink/renderer/core/dom/observable.idl",
+    "//third_party/blink/renderer/core/dom/quota_exceeded_error.idl",
+    "//third_party/blink/renderer/core/dom/subscriber.idl",
+    "//third_party/blink/renderer/core/dom/void_function.idl",
+    "//third_party/blink/renderer/core/events/error_event.idl",
+    "//third_party/blink/renderer/core/events/promise_rejection_event.idl",
+    "//third_party/blink/renderer/core/frame/universal_global_scope.idl",
+    "//third_party/blink/renderer/core/messaging/structured_serialize_options.idl",
+    "//third_party/blink/renderer/core/streams/byte_length_queuing_strategy.idl",
+    "//third_party/blink/renderer/core/streams/count_queuing_strategy.idl",
+    "//third_party/blink/renderer/core/streams/readable_byte_stream_controller.idl",
+    "//third_party/blink/renderer/core/streams/readable_stream.idl",
+    "//third_party/blink/renderer/core/streams/readable_stream_byob_reader.idl",
+    "//third_party/blink/renderer/core/streams/readable_stream_byob_request.idl",
+    "//third_party/blink/renderer/core/streams/readable_stream_default_controller.idl",
+    "//third_party/blink/renderer/core/streams/readable_stream_default_reader.idl",
+    "//third_party/blink/renderer/core/streams/transform_stream.idl",
+    "//third_party/blink/renderer/core/streams/transform_stream_default_controller.idl",
+    "//third_party/blink/renderer/core/streams/writable_stream.idl",
+    "//third_party/blink/renderer/core/streams/writable_stream_default_controller.idl",
+    "//third_party/blink/renderer/core/streams/writable_stream_default_writer.idl",
+    "//third_party/blink/renderer/core/url/url.idl",
+    "//third_party/blink/renderer/core/url/url_search_params.idl",
+    "//third_party/blink/renderer/core/url_pattern/url_pattern.idl",
+  ]
+  modules_idl_files = [
+    "//third_party/blink/renderer/modules/compression/compression_stream.idl",
+    "//third_party/blink/renderer/modules/compression/decompression_stream.idl",
+    "//third_party/blink/renderer/modules/encoding/text_decoder.idl",
+    "//third_party/blink/renderer/modules/encoding/text_decoder_stream.idl",
+    "//third_party/blink/renderer/modules/encoding/text_encoder.idl",
+    "//third_party/blink/renderer/modules/encoding/text_encoder_stream.idl",
+  ]
+  idl_file = "shell/renderer/preload_realm_global_scope.idl"
+  runtime_enabled_features =
+      "//third_party/blink/renderer/platform/runtime_enabled_features.json5"
+  wrapper_type_info_header =
+      "//third_party/blink/renderer/platform/bindings/wrapper_type_info.h"
+
+  inputs = [
+             idl_file,
+             runtime_enabled_features,
+             wrapper_type_info_header,
+           ] + core_idl_files + modules_idl_files
+
+  # Read Blink's own .pydeps files directly instead of using action_with_pydeps
+  # (which expects a checked-in build/generate_preload_realm_bindings.pydeps)
+  # so we automatically pick up upstream Blink bindings script changes on rolls
+  # without manually maintaining a duplicate .pydeps file in //electron.
+  _blink_scripts_dir = "//third_party/blink/renderer/bindings/scripts"
+  _pydeps_files = [
+    "$_blink_scripts_dir/collect_idl_files.pydeps",
+    "$_blink_scripts_dir/generate_bindings.pydeps",
+  ]
+  _pydeps_lines = []
+  foreach(_pydeps_file, _pydeps_files) {
+    _pydeps_lines += read_file(_pydeps_file, "list lines")
+  }
+  _pydeps_entries = filter_exclude(_pydeps_lines, [ "#*" ])
+  inputs +=
+      rebase_path(_pydeps_entries, ".", _blink_scripts_dir) + _pydeps_files
+
+  outputs = [
+    "$target_gen_dir/preload_realm/v8_preload_realm_global_scope.cc",
+    "$target_gen_dir/preload_realm/v8_preload_realm_global_scope.h",
+  ]
+
+  args =
+      [
+        "--root-src-dir",
+        rebase_path("//", root_build_dir),
+        "--root-gen-dir",
+        rebase_path(root_gen_dir, root_build_dir),
+        "--output-reldir",
+        rebase_path("$target_gen_dir/preload_realm", root_gen_dir),
+        "--idl-file",
+        rebase_path(idl_file, root_build_dir),
+        "--runtime-enabled-features",
+        rebase_path(runtime_enabled_features, root_build_dir),
+        "--wrapper-type-info-header",
+        rebase_path(wrapper_type_info_header, root_build_dir),
+        "--core-idl-files",
+      ] + rebase_path(core_idl_files, root_build_dir) +
+      [ "--modules-idl-files" ] + rebase_path(modules_idl_files, root_build_dir)
 }
 
 source_set("electron_lib") {
@@ -495,7 +644,6 @@ source_set("electron_lib") {
   ]
 
   deps = [
-    ":electron_fuses",
     ":electron_generate_node_defines",
     ":electron_js2c",
     ":electron_version_header",
@@ -514,6 +662,7 @@ source_set("electron_lib") {
     "//chrome/app/resources:platform_locale_settings",
     "//chrome/common/notifications",
     "//components/cbor",
+    "//components/cdm/renderer",
     "//components/certificate_transparency",
     "//components/compose:buildflags",
     "//components/embedder_support:user_agent",
@@ -528,7 +677,6 @@ source_set("electron_lib") {
     "//components/omnibox/browser:buildflags",
     "//components/os_crypt/async/browser",
     "//components/os_crypt/async/browser:key_provider_interface",
-    "//components/os_crypt/sync",
     "//components/pref_registry",
     "//components/prefs",
     "//components/security_state/content",
@@ -550,6 +698,7 @@ source_set("electron_lib") {
     "//gin",
     "//gpu/ipc/client",
     "//media/capture/mojom:video_capture",
+    "//media/cdm:cdm_paths",
     "//media/mojo/mojom",
     "//media/mojo/mojom:web_speech_recognition",
     "//net:extras",
@@ -560,13 +709,13 @@ source_set("electron_lib") {
     "//services/device/public/cpp/hid",
     "//services/device/public/mojom",
     "//services/proxy_resolver:lib",
+    "//services/tracing/public/cpp",
     "//services/video_capture/public/mojom:constants",
     "//services/viz/privileged/mojom/compositing",
     "//services/viz/public/mojom",
     "//skia",
     "//third_party/blink/public:blink",
     "//third_party/blink/public:blink_devtools_inspector_resources",
-    "//third_party/blink/public/platform/media",
     "//third_party/boringssl",
     "//third_party/electron_node:libnode",
 
@@ -578,9 +727,11 @@ source_set("electron_lib") {
     "//third_party/inspector_protocol:crdtp",
     "//third_party/leveldatabase",
     "//third_party/libyuv",
+    "//third_party/perfetto/protos/perfetto/config:cpp",
     "//third_party/webrtc_overrides:webrtc_component",
     "//third_party/widevine/cdm:headers",
     "//third_party/zlib/google:zip",
+    "//tools/v8_context_snapshot:buildflags",
     "//ui/base:ozone_buildflags",
     "//ui/base/idle",
     "//ui/compositor",
@@ -603,7 +754,11 @@ source_set("electron_lib") {
     deps += [ ":mksnapshot_checksum_gen" ]
   }
 
+  # These generate headers that are listed in sources, which makes them
+  # public headers of this target, so GN requires them to be public_deps.
   public_deps = [
+    ":electron_fuses",
+    ":electron_generate_preload_realm_bindings",
     "//base",
     "//base:i18n",
     "//build/config/compiler:compiler_buildflags",
@@ -664,7 +819,8 @@ source_set("electron_lib") {
 
   deps += [ "//electron/build/config:generate_mas_config" ]
 
-  sources = filenames.lib_sources
+  sources = filenames.lib_sources +
+            get_target_outputs(":electron_generate_preload_realm_bindings")
   if (is_win) {
     sources += filenames.lib_sources_win
   }
@@ -679,6 +835,10 @@ source_set("electron_lib") {
   }
   if (!is_mac) {
     sources += filenames.lib_sources_views
+  }
+  if (is_debug || dcheck_always_on) {
+    sources += [ "shell/common/api/electron_api_testing.cc" ]
+    deps += [ "shell/common:v8_code_cache_test_helpers" ]
   }
 
   if (is_min_electron_build) {
@@ -702,13 +862,6 @@ source_set("electron_lib") {
     defines += [ "NODE_SHARED_MODE" ]
   }
 
-  if (enable_fake_location_provider) {
-    sources += [
-      "shell/browser/fake_location_provider.cc",
-      "shell/browser/fake_location_provider.h",
-    ]
-  }
-
   if (enable_prompt_api) {
     sources += [
       "shell/browser/ai/proxying_ai_manager.cc",
@@ -721,17 +874,15 @@ source_set("electron_lib") {
   }
 
   if (is_mac) {
-    # Disable C++ modules to resolve linking error when including MacOS SDK
-    # headers from third_party/electron_node/deps/uv/include/uv/darwin.h
-    # TODO(samuelmaddock): consider revisiting this in the future
-    use_libcxx_modules = false
-
     deps += [
+      "shell/common:app_shim",
       "//components/os_crypt/async/browser:keychain_key_provider",
       "//components/os_crypt/common:keychain_password_mac",
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/browser",
       "//content/browser:mac_helpers",
+      "//mojo/core/embedder",
+      "//mojo/public/cpp/platform",
       "//ui/accelerated_widget_mac",
     ]
 
@@ -740,6 +891,7 @@ source_set("electron_lib") {
     }
 
     frameworks = [
+      "Accessibility.framework",
       "AuthenticationServices.framework",
       "AVFoundation.framework",
       "Carbon.framework",
@@ -787,9 +939,9 @@ source_set("electron_lib") {
   if (is_linux) {
     libs = [ "xshmfence" ]
     deps += [
+      ":electron_gtk",
       ":electron_gtk_stubs",
       ":libnotify_loader",
-      "//build/config/linux/gtk",
       "//components/crash/content/browser",
       "//components/os_crypt/async/browser:freedesktop_secret_key_provider",
       "//components/os_crypt/async/browser:posix_key_provider",
@@ -808,10 +960,7 @@ source_set("electron_lib") {
     ]
     if (ozone_platform_x11) {
       sources += filenames.lib_sources_linux_x11
-      public_deps += [
-        "//ui/base/x",
-        "//ui/ozone/platform/x11",
-      ]
+      public_deps += [ "//ui/base/x" ]
     }
     configs += [ ":gio_unix" ]
     defines += [
@@ -839,6 +988,7 @@ source_set("electron_lib") {
       "//components/crash/core/app:crash_export_thunks",
       "//components/os_crypt/async/browser:dpapi_key_provider",
       "//third_party/libxml:xml_writer",
+      "//ui/color:accent_color_observer",
       "//ui/wm",
       "//ui/wm/public",
     ]
@@ -885,6 +1035,7 @@ source_set("electron_lib") {
       "shell/common/extensions/api:extensions_features",
       "//chrome/browser/resources:component_extension_resources",
       "//components/guest_view/common:mojom",
+      "//components/storage_monitor",
       "//components/update_client",
       "//components/zoom",
       "//extensions/browser",
@@ -894,6 +1045,7 @@ source_set("electron_lib") {
       "//extensions/common",
       "//extensions/common:core_api_provider",
       "//extensions/renderer",
+      "//services/preferences/public/cpp",
     ]
   }
 
@@ -927,10 +1079,6 @@ source_set("electron_lib") {
   }
 
   sources += get_target_outputs(":electron_fuses")
-
-  if (allow_runtime_configurable_key_storage) {
-    defines += [ "ALLOW_RUNTIME_CONFIGURABLE_KEY_STORAGE" ]
-  }
 }
 
 # Host tool that emits a V8 code cache for a JS file, keyed to whichever V8
@@ -1007,7 +1155,9 @@ if (electron_generate_js2c_code_cache) {
 
   # One generated cache per process flavor: V8's code-cache key includes
   # FlagList::Hash() over non-default flags, which differs per process type.
-  # The flag deltas below were captured from live processes.
+  # The flag deltas below were captured from live processes. Node.js adds
+  # --external-memory-max-reasonable-size=0 in every process that initializes
+  # it (ProcessGlobalArgsInternal in src/node.cc).
   # `node_builtins`: whether the flavor also carries a cache for Node's own
   # builtins, i.e. whether its processes bootstrap their Node.js environment
   # from scratch on this build instead of deserializing it from the embedded
@@ -1025,17 +1175,20 @@ if (electron_generate_js2c_code_cache) {
     {
       name = "renderer"
       flags = "--enable-sharedarraybuffer-per-context --rehash-snapshot " +
-              "--no-freeze-flags-after-init"
+              "--no-freeze-flags-after-init " +
+              "--external-memory-max-reasonable-size=0"
       node_builtins = true
     },
     {
       name = "utility"
-      flags = "--rehash-snapshot --no-freeze-flags-after-init"
+      flags = "--rehash-snapshot --no-freeze-flags-after-init " +
+              "--external-memory-max-reasonable-size=0"
       node_builtins = !node_use_node_snapshot
     },
     {
       name = "worker"
-      flags = "--rehash-snapshot --no-freeze-flags-after-init"
+      flags = "--rehash-snapshot --no-freeze-flags-after-init " +
+              "--external-memory-max-reasonable-size=0"
       node_builtins = false
     },
   ]
@@ -1048,7 +1201,8 @@ if (electron_generate_js2c_code_cache) {
     _js2c_cc_flavors += [
       {
         name = "browser"
-        flags = "--rehash-snapshot --no-freeze-flags-after-init"
+        flags = "--rehash-snapshot --no-freeze-flags-after-init " +
+                "--external-memory-max-reasonable-size=0"
         node_builtins = true
       },
     ]
@@ -1108,7 +1262,8 @@ if (electron_generate_js2c_code_cache) {
         # real node_snapshot is linked).
         rebase_path("$root_out_dir/snapshot_blob.bin", root_build_dir),
         "browser",
-        "--rehash-snapshot --no-freeze-flags-after-init",
+        "--rehash-snapshot --no-freeze-flags-after-init " +
+            "--external-memory-max-reasonable-size=0",
 
         # Processes created from the Node snapshot deserialize Node's builtins'
         # code cache from it.
@@ -1160,15 +1315,18 @@ if (electron_use_resource_allowlist) {
   electron_resource_allowlist_file =
       "$target_gen_dir/electron_resource_allowlist.txt"
 
-  # TODO: on Windows this should extract from electron.exe.pdb instead of the
-  # inputs pseudo-link (and the executable must then stop depending on
-  # :packed_resources to avoid a dependency cycle).
-  generate_resource_allowlist("electron_resource_allowlist") {
-    deps = [ ":electron_resource_allowlist_inputs" ]
-    inputs = [
-      "$root_out_dir/libelectron_resource_allowlist_inputs$shlib_extension",
-    ]
-    output = electron_resource_allowlist_file
+  # On macOS this target is defined with the framework below.
+  if (!is_mac) {
+    # TODO: on Windows this should extract from electron.exe.pdb instead of the
+    # inputs pseudo-link (and the executable must then stop depending on
+    # :packed_resources to avoid a dependency cycle).
+    generate_resource_allowlist("electron_resource_allowlist") {
+      deps = [ ":electron_resource_allowlist_inputs" ]
+      inputs = [
+        "$root_out_dir/libelectron_resource_allowlist_inputs$shlib_extension",
+      ]
+      output = electron_resource_allowlist_file
+    }
   }
 }
 
@@ -1299,6 +1457,20 @@ if (is_mac) {
     deps = [ ":electron_swiftshader_binaries" ]
   }
 
+  # The executable of an app shim. Apps copy it into the shim bundles they make;
+  # it links nothing from Electron and loads the host app's framework.
+  executable("electron_app_shim_loader") {
+    output_name = "app_shim_loader"
+    sources = [ "shell/app_shim/app_shim_loader_mac.mm" ]
+    frameworks = [ "Cocoa.framework" ]
+  }
+
+  bundle_data("electron_app_shim_loader_bundle_data") {
+    sources = [ "$root_out_dir/app_shim_loader" ]
+    outputs = [ "{{bundle_contents_dir}}/Helpers/{{source_file_part}}" ]
+    public_deps = [ ":electron_app_shim_loader" ]
+  }
+
   bundle_data("electron_crashpad_helper") {
     sources = [ "$root_out_dir/chrome_crashpad_handler" ]
 
@@ -1313,27 +1485,39 @@ if (is_mac) {
     }
   }
 
-  # Deps that determine the native code linked into the Electron Framework
-  # (all of Electron's native code lives in the framework on macOS, so its
-  # link inputs, not the app shim's, determine the reachable resource set).
-  # Shared with :electron_resource_allowlist_inputs below so the resource
-  # allowlist is computed from exactly the same link inputs as the shipped
-  # framework.
-  electron_framework_link_deps = [
-    ":electron_lib",
-    "//third_party/electron_node:libnode",
-  ]
-
   if (electron_use_resource_allowlist) {
-    # Pseudo-link sharing the Electron Framework's link inputs:
-    # --collect-inputs-only makes linker_driver.py skip the real link and
-    # write the list of link inputs instead. generate_resource_allowlist
-    # greps those inputs for ui::AllowlistedResource<id> markers.
-    shared_library("electron_resource_allowlist_inputs") {
-      ldflags = [ "--collect-inputs-only" ]
-      include_dirs = [ "." ]
-      sources = filenames.framework_sources
-      deps = electron_framework_link_deps
+    # Read the markers back from the linked framework's symbol table (the
+    # dSYM's copy when the framework itself is stripped). The locale paks that
+    # consume this reach the framework through bundle_deps, not the link, so
+    # there is no cycle.
+    if (enable_dsyms) {
+      _allowlist_binary = "$root_out_dir/$electron_framework_name.dSYM/Contents/Resources/DWARF/$electron_framework_name"
+    } else if (save_unstripped_output) {
+      _allowlist_binary = "$root_out_dir/$electron_framework_name.unstripped"
+    } else {
+      _allowlist_binary =
+          get_label_info(":electron_framework_shared_library",
+                         "target_out_dir") +
+          "/electron_framework_shared_library/$electron_framework_name"
+    }
+
+    action("electron_resource_allowlist") {
+      script = "build/mac_resource_allowlist.py"
+      deps = [ ":electron_framework+link_nested" ]
+      _nm = "//third_party/llvm-build/Release+Asserts/bin/llvm-nm"
+      inputs = [
+        _allowlist_binary,
+        _nm,
+      ]
+      outputs = [ electron_resource_allowlist_file ]
+      args = [
+        "--nm",
+        rebase_path(_nm, root_build_dir),
+        "--input",
+        rebase_path(_allowlist_binary, root_build_dir),
+        "--output",
+        rebase_path(electron_resource_allowlist_file, root_build_dir),
+      ]
     }
   }
 
@@ -1372,16 +1556,23 @@ if (is_mac) {
     if (!is_mas_build) {
       framework_contents += [ "Helpers" ]
     }
-    public_deps =
-        [ ":electron_framework_libraries" ] + electron_framework_link_deps
-    deps = [
+    public_deps = [ ":electron_lib" ]
+    deps = [ "//third_party/electron_node:libnode" ]
+
+    # bundle_deps reach the bundle but not the framework's link, which
+    # :electron_resource_allowlist (and through it :packed_resources) depends
+    # on; bundle_data on the link would leak to every consumer of the paks.
+    bundle_deps = [
       ":electron_framework_libraries",
       ":electron_framework_resources",
       ":electron_swiftshader_library",
       ":electron_xibs",
     ]
     if (!is_mas_build) {
-      deps += [ ":electron_crashpad_helper" ]
+      bundle_deps += [
+        ":electron_app_shim_loader_bundle_data",
+        ":electron_crashpad_helper",
+      ]
     }
     info_plist = "shell/common/resources/mac/Info.plist"
 
@@ -1398,6 +1589,12 @@ if (is_mac) {
       "-Wl,-install_name,@rpath/$output_name.framework/$output_name",
       "-rpath",
       "@loader_path/Libraries",
+
+      # The folder this framework is in, where its sibling frameworks are. The
+      # app's executable has it as an rpath too, but an app shim loads this
+      # framework from an executable in another bundle.
+      "-rpath",
+      "@loader_path/../../..",
 
       # Required for exporting all symbols of libuv.
       "-Wl,-force_load,obj/third_party/electron_node/deps/uv/libuv.a",
@@ -1767,6 +1964,10 @@ if (is_mac) {
         "//components/crash/core/app:run_as_crashpad_handler",
       ]
 
+      # Ship the WER runtime exception helper next to the executable so that
+      # crashpad can register it; see :electron_wer.
+      data_deps += [ ":electron_wer" ]
+
       ldflags = [ "/DELAYLOAD:ffmpeg.dll" ]
 
       libs = [
@@ -1825,6 +2026,20 @@ if (is_mac) {
     }
   }
 
+  if (is_win) {
+    # Windows Error Reporting runtime exception helper module. WerFault.exe
+    # loads this DLL out-of-process for crashes that bypass crashpad's
+    # in-process handler (e.g. __fastfail / STATUS_STACK_BUFFER_OVERRUN) and
+    # it asks the crashpad handler to dump the crashed process. It is
+    # registered by ElectronCrashReporterClient::GetWerRuntimeExceptionModule
+    # as <exe name>_wer.dll.
+    copy("electron_wer") {
+      sources = [ "$root_out_dir/crashpad_wer.dll" ]
+      outputs = [ "$root_out_dir/${electron_project_name}_wer.dll" ]
+      deps = [ "//third_party/crashpad/crashpad/handler/win/wer:crashpad_wer" ]
+    }
+  }
+
   if (is_official_build) {
     if (is_linux) {
       _target_executable_suffix = ""
@@ -1866,6 +2081,10 @@ template("dist_zip") {
   action(target_name) {
     script = "//electron/build/zip.py"
     deps = [ ":$_runtime_deps_target" ]
+    if (defined(invoker.build_deps)) {
+      # Ordered before the zip without contributing to its runtime deps.
+      deps += invoker.build_deps
+    }
     forward_variables_from(invoker,
                            [
                              "outputs",
@@ -1893,10 +2112,61 @@ copy("electron_license") {
   outputs = [ "$root_build_dir/{{source_file_part}}" ]
 }
 
-copy("chromium_licenses") {
-  deps = [ "//components/resources:about_credits" ]
-  sources = [ "$root_gen_dir/components/resources/about_credits.html" ]
-  outputs = [ "$root_build_dir/LICENSES.chromium.html" ]
+_license_check_inputs = [
+  "//build/action_helpers.py",
+  "//build/find_depot_tools.py",
+  "//build/gn_helpers.py",
+  "//electron/build/licenses/README.chromium",
+  "//tools/licenses/licenses.py",
+  "//tools/licenses/spdx_writer.py",
+]
+
+if (generate_chromium_licenses) {
+  action("chromium_licenses") {
+    script = "//electron/script/generate-credits.py"
+    depfile = "$target_gen_dir/$target_name.d"
+
+    inputs =
+        _license_check_inputs + [
+          "//components/webui/about/resources/about_credits.tmpl",
+          "//components/webui/about/resources/about_credits_entry.tmpl",
+          "//components/webui/about/resources/about_credits_reciprocal.tmpl",
+        ]
+
+    outputs = [ "$root_build_dir/LICENSES.chromium.html" ]
+
+    args = [
+      "credits",
+      "--target-os=$target_os",
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+} else {
+  # These builds skip the full-tree scan, but still check Electron's own
+  # license metadata so that CI catches errors in it before an official build.
+  action("chromium_licenses_metadata_check") {
+    script = "//electron/script/generate-credits.py"
+    depfile = "$target_gen_dir/$target_name.d"
+
+    inputs = _license_check_inputs
+
+    outputs = [ "$target_gen_dir/$target_name.stamp" ]
+
+    args = [
+      "check-metadata",
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+
+  copy("chromium_licenses") {
+    deps = [ ":chromium_licenses_metadata_check" ]
+    sources = [ "//components/resources/sample_credits.html" ]
+    outputs = [ "$root_build_dir/LICENSES.chromium.html" ]
+  }
 }
 
 group("licenses") {
@@ -1927,10 +2197,7 @@ dist_zip("electron_dist_zip") {
   }
   deps = data_deps
   if (electron_use_resource_allowlist) {
-    # Build-order dep only (not data_deps): the check must pass before the
-    # dist zip is created, but its stamp output must not be packed into the
-    # zip's runtime deps.
-    deps += [ ":electron_resource_allowlist_check" ]
+    build_deps = [ ":electron_resource_allowlist_check" ]
   }
   outputs = [ "$root_build_dir/dist.zip" ]
 }
@@ -2055,11 +2322,36 @@ dist_zip("libcxxabi_headers_zip") {
   outputs = [ "$root_build_dir/libcxxabi_headers.zip" ]
 }
 
-action("libcxx_objects_zip") {
-  deps = [ "//buildtools/third_party/libc++" ]
-  script = "build/zip_libcxx.py"
-  outputs = [ "$root_build_dir/libcxx_objects.zip" ]
-  args = rebase_path(outputs)
+if (is_linux) {
+  # Empty loadable_module so BUILDCONFIG.gn pulls in libc++ and libc++abi via
+  # its public template contract instead of patching libc++'s visibility or
+  # referencing private //build/config:*_deps groups. Uses loadable_module
+  # (solink_module) rather than shared_library (solink) because solink uses a
+  # restat .TOC file whose unchanged contents would skip rebuilding
+  # libcxx_objects.zip when libc++.a changes.
+  loadable_module("libcxx_objects_dep") {
+    visibility = [ ":libcxx_objects_zip" ]
+    output_dir = target_out_dir
+    sources = []
+  }
+
+  action("libcxx_objects_zip") {
+    deps = [ ":libcxx_objects_dep" ]
+    script = "build/zip_libcxx.py"
+    outputs = [ "$root_build_dir/libcxx_objects.zip" ]
+    args = rebase_path(outputs)
+  }
+}
+
+if (is_debug || dcheck_always_on) {
+  # Test runners receive these assets rather than a full V8 checkout.
+  copy("v8_code_cache_spec_assets") {
+    sources = [
+      "//v8/LICENSE",
+      "//v8/test/mjsunit/wasm/wasm-module-builder.js",
+    ]
+    outputs = [ "$root_gen_dir/electron/v8-code-cache/{{source_file_part}}" ]
+  }
 }
 
 group("min_electron") {
@@ -2071,6 +2363,9 @@ group("min_electron") {
 
 group("electron") {
   public_deps = [ ":electron_app" ]
+  if (is_debug || dcheck_always_on) {
+    data_deps = [ ":v8_code_cache_spec_assets" ]
+  }
 }
 
 ##### node_headers
@@ -2142,6 +2437,9 @@ group("testing_build") {
     ":electron_mksnapshot_zip",
     ":node_headers",
   ]
+  if (is_debug || dcheck_always_on) {
+    data_deps = [ ":v8_code_cache_spec_assets" ]
+  }
   if (!is_mas_build) {
     public_deps += [ ":electron_xcache_zip" ]
   }
@@ -2162,7 +2460,12 @@ group("release_build") {
   }
 }
 
-if (is_linux && is_official_build) {
+# Release binary stripping is only packaged in the default toolchain (where
+# $root_out_dir == $root_build_dir); evaluating these targets in a secondary
+# toolchain like $v8_snapshot_toolchain is unnecessary and doubles the
+# toolchain subdir if $root_out_dir is prepended to a root_build_dir-relative
+# path.
+if (is_linux && is_official_build && current_toolchain == default_toolchain) {
   strip_binary("strip_electron_binary") {
     binary_input = "$root_out_dir/$electron_project_name"
     symbol_output = "$root_out_dir/debug/$electron_project_name.debug"
@@ -2211,8 +2514,8 @@ if (is_linux && is_official_build) {
                     ":v8_context_snapshot_generator($v8_snapshot_toolchain)",
                     "root_out_dir") + "/mksnapshot",
             root_build_dir)
-    binary_input = "$root_out_dir/$_binary_path"
-    symbol_output = "$root_out_dir/debug/${_binary_path}.debug"
+    binary_input = "$root_build_dir/$_binary_path"
+    symbol_output = "$root_build_dir/debug/${_binary_path}.debug"
     compress_debug_sections = true
     deps = mksnapshot_deps
   }
@@ -2223,8 +2526,8 @@ if (is_linux && is_official_build) {
                     ":v8_context_snapshot_generator($v8_snapshot_toolchain)",
                     "root_out_dir") + "/v8_context_snapshot_generator",
             root_build_dir)
-    binary_input = "$root_out_dir/$_binary_path"
-    symbol_output = "$root_out_dir/debug/${_binary_path}.debug"
+    binary_input = "$root_build_dir/$_binary_path"
+    symbol_output = "$root_build_dir/debug/${_binary_path}.debug"
     compress_debug_sections = true
     deps = mksnapshot_deps
   }

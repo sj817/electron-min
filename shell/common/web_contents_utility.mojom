@@ -1,13 +1,8 @@
 module electron.mojom;
 
 import "mojo/public/mojom/base/big_buffer.mojom";
-import "third_party/blink/public/mojom/permissions/permission_status.mojom";
 import "third_party/blink/public/mojom/tokens/tokens.mojom";
 import "url/mojom/origin.mojom";
-
-enum PermissionName {
-  DEPRECATED_SYNC_CLIPBOARD_READ,
-};
 
 interface ElectronWebContentsUtility {
   // Informs underlying WebContents that first non-empty layout was performed
@@ -16,10 +11,22 @@ interface ElectronWebContentsUtility {
 
   SetTemporaryZoomLevel(double zoom_level);
 
+  // window.close() from the top-level document of a renderer with Node.js
+  // integration closes its BrowserWindow regardless of who opened it.
+  CloseWindow();
+
+  // A <webview> guest's window gained or lost focus.
+  NotifyGuestFocusChange(bool focus);
+
+  // For the deprecated webFrame.routingId / webFrame.findFrameByRoutingId():
+  // map between the caller's process's frame tokens and routing IDs.
+  // |routing_id| is 0 and |frame_token| null when there is no such frame.
   [Sync]
-  CanAccessClipboardDeprecated(
-      PermissionName name,
-      blink.mojom.LocalFrameToken frame_token) => (blink.mojom.PermissionStatus status);
+  GetFrameRoutingIdDeprecated(blink.mojom.LocalFrameToken frame_token)
+      => (int32 routing_id);
+  [Sync]
+  GetFrameTokenDeprecated(int32 routing_id)
+      => (blink.mojom.LocalFrameToken? frame_token);
 
   // Reports a V8 code cache produced by compiling a preload script, plus the
   // sha256 of the source that was compiled. The browser only accepts the

@@ -46,7 +46,8 @@ class Environment;
 
 namespace ui {
 class LinuxUiGetter;
-class DarkModeManagerLinux;
+class PortalSettingsLinux;
+class SelectFileDialogFactory;
 }  // namespace ui
 
 namespace views {
@@ -100,6 +101,12 @@ class ElectronBrowserMainParts : public content::BrowserMainParts {
   Browser* browser() { return browser_.get(); }
   BrowserProcessImpl* browser_process() { return fake_browser_process_.get(); }
 
+#if BUILDFLAG(IS_LINUX)
+  // Exits the browser cleanly when the display server or D-Bus session bus
+  // disconnects, with a watchdog fallback if shutdown hangs.
+  static void ExitOnSessionLoss();
+#endif
+
  protected:
   // content::BrowserMainParts:
   int PreEarlyInitialization() override;
@@ -112,7 +119,7 @@ class ElectronBrowserMainParts : public content::BrowserMainParts {
   void PostCreateMainMessageLoop() override;
   void PostMainMessageLoopRun() override;
   void PreCreateMainMessageLoop() override;
-  void PostCreateThreads() override;
+  int PostCreateThreads() override;
   void PostDestroyThreads() override;
 
  private:
@@ -149,7 +156,7 @@ class ElectronBrowserMainParts : public content::BrowserMainParts {
 
   base::PlatformThreadHandle system_fontconfig_thread_;
 
-  std::unique_ptr<ui::DarkModeManagerLinux> dark_mode_manager_;
+  std::unique_ptr<ui::PortalSettingsLinux> portal_settings_;
   std::unique_ptr<ui::LinuxUiGetter> linux_ui_getter_;
 #endif
 
@@ -192,6 +199,10 @@ class ElectronBrowserMainParts : public content::BrowserMainParts {
 #if BUILDFLAG(ENABLE_PRINTING)
   std::unique_ptr<printing::PrintingContextLinux::PrintDialogFactory>
       print_dialog_factory_;
+#endif
+
+#if BUILDFLAG(IS_WIN)
+  std::unique_ptr<ui::SelectFileDialogFactory> select_file_dialog_factory_;
 #endif
 
   static ElectronBrowserMainParts* self_;

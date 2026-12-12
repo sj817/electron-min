@@ -19,10 +19,10 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/strings/string_util.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/types/pass_key.h"
 #include "base/uuid.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/predictors/predictors_traffic_annotations.h"  // nogncheck
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/pref_names.h"
 #include "components/download/public/common/download_danger_type.h"
@@ -58,6 +58,7 @@
 #include "net/http/http_auth_preferences.h"
 #include "net/http/http_cache.h"
 #include "net/http/http_util.h"
+#include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/network/network_service.h"
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/request_destination.h"
@@ -132,6 +133,22 @@ using content::BrowsingDataRemover;
 using content::StoragePartition;
 
 namespace {
+
+constexpr net::NetworkTrafficAnnotationTag kPreconnectTrafficAnnotation =
+    net::DefineNetworkTrafficAnnotation("electron_session_preconnect", R"(
+        semantics {
+          sender: "Electron Session"
+          description:
+            "Preemptively opens sockets to an origin so that later requests "
+            "to it can skip DNS resolution, TCP connection and TLS setup."
+          trigger: "Using session.preconnect"
+          data: "No user data is sent; only a connection is established."
+          destination: OTHER
+        }
+        policy {
+          cookies_allowed: NO
+          setting: "This feature cannot be disabled."
+        })");
 
 struct ClearStorageDataOptions {
   blink::StorageKey storage_key;
@@ -499,7 +516,29 @@ void DownloadIdCallback(content::DownloadManager* download_manager,
       download::DownloadItem::INTERRUPTED,
       download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
       download::DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT, false, base::Time(),
-      false, std::vector<download::DownloadItem::ReceivedSlice>());
+      false, std::vector<download::DownloadItem::ReceivedSlice>(),
+      base::FilePath());
+}
+
+// Runs as its own task because DownloadManager dispatches OnDownloadCreated
+// over a non-reentrant observer list and the caller may be a will-download
+// handler.
+void CreateInterruptedDownloadItem(
+    base::WeakPtr<ElectronBrowserContext> browser_context,
+    const base::FilePath& path,
+    const std::vector<GURL>& url_chain,
+    const std::string& mime_type,
+    int64_t offset,
+    int64_t length,
+    const std::string& last_modified,
+    const std::string& etag,
+    const base::Time& start_time) {
+  if (!browser_context)
+    return;
+  auto* download_manager = browser_context->GetDownloadManager();
+  download_manager->GetNextId(base::BindOnce(
+      &DownloadIdCallback, download_manager, path, url_chain, mime_type, offset,
+      length, last_modified, etag, start_time));
 }
 
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
@@ -560,8 +599,7 @@ Session::Session(v8::Isolate* isolate, ElectronBrowserContext* browser_context)
       network_emulation_token_(base::UnguessableToken::Create()),
       network_emulation_client_id_(base::UnguessableToken::Create()),
       browser_context_{browser_context} {
-  gin::PerIsolateData* data = gin::PerIsolateData::From(isolate);
-  data->AddDisposeObserver(this);
+  MicrotasksRunner::AddWrappableObserver(this);
   // Observe DownloadManager to get download notifications.
   browser_context->GetDownloadManager()->AddObserver(this);
 
@@ -838,18 +876,18 @@ void Session::EnableNetworkEmulation(const gin_helper::Dictionary& options) {
 
   auto* network_context =
       browser_context_->GetDefaultStoragePartition()->GetNetworkContext();
-  network_context->SetNetworkConditions(network_emulation_token_,
-                                        network_emulation_client_id_,
-                                        std::move(matched_conditions));
+  network_context->SetNetworkConditions(
+      network_emulation_token_, network_emulation_client_id_,
+      std::move(matched_conditions), /*block_p2p=*/false);
 }
 
 void Session::DisableNetworkEmulation() {
   auto* network_context =
       browser_context_->GetDefaultStoragePartition()->GetNetworkContext();
   std::vector<network::mojom::MatchedNetworkConditionsPtr> network_conditions;
-  network_context->SetNetworkConditions(network_emulation_token_,
-                                        network_emulation_client_id_,
-                                        std::move(network_conditions));
+  network_context->SetNetworkConditions(
+      network_emulation_token_, network_emulation_client_id_,
+      std::move(network_conditions), /*block_p2p=*/false);
 }
 
 void Session::SetCertVerifyProc(v8::Local<v8::Value> val,
@@ -888,12 +926,12 @@ void Session::SetPermissionRequestHandler(v8::Local<v8::Value> val,
   }
   permission_manager->SetPermissionRequestHandler(base::BindRepeating(
       [](ElectronPermissionManager::RequestHandler* handler,
-         content::WebContents* web_contents,
-         blink::PermissionType permission_type,
+         content::WebContents* web_contents, PermissionType permission_type,
          ElectronPermissionManager::StatusCallback callback,
          const base::Value& details) {
 #if (BUILDFLAG(IS_MAC))
-        if (permission_type == blink::PermissionType::GEOLOCATION) {
+        if (permission_type ==
+            PermissionType{blink::PermissionType::GEOLOCATION}) {
           if (ElectronPermissionManager::
                   IsGeolocationDisabledViaCommandLine()) {
             auto original_callback = std::move(callback);
@@ -929,10 +967,17 @@ void Session::SetPermissionCheckHandler(v8::Local<v8::Value> val,
 }
 
 void Session::SetDisplayMediaRequestHandler(v8::Isolate* isolate,
-                                            v8::Local<v8::Value> val) {
+                                            v8::Local<v8::Value> val,
+                                            gin::Arguments* args) {
+  bool use_system_picker = false;
+  gin_helper::Dictionary opts;
+  if (args->GetNext(&opts)) {
+    opts.Get("useSystemPicker", &use_system_picker);
+  }
+
   if (val->IsNull()) {
     browser_context_->SetDisplayMediaRequestHandler(
-        DisplayMediaRequestHandler());
+        DisplayMediaRequestHandler(), /*use_system_picker=*/false);
     return;
   }
   DisplayMediaRequestHandler handler;
@@ -941,7 +986,7 @@ void Session::SetDisplayMediaRequestHandler(v8::Isolate* isolate,
         "Display media request handler must be null or a function");
     return;
   }
-  browser_context_->SetDisplayMediaRequestHandler(handler);
+  browser_context_->SetDisplayMediaRequestHandler(handler, use_system_picker);
 }
 
 void Session::SetDevicePermissionHandler(v8::Local<v8::Value> val,
@@ -1104,16 +1149,16 @@ void Session::CreateInterruptedDownload(const gin_helper::Dictionary& options) {
         isolate_, "Must pass an offset value less than length.")));
     return;
   }
-  auto* download_manager = browser_context()->GetDownloadManager();
-  download_manager->GetNextId(base::BindRepeating(
-      &DownloadIdCallback, download_manager, path, url_chain, mime_type, offset,
-      length, last_modified, etag,
-      base::Time::FromSecondsSinceUnixEpoch(start_time)));
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&CreateInterruptedDownloadItem,
+                     browser_context()->GetWeakPtr(), path, url_chain,
+                     mime_type, offset, length, last_modified, etag,
+                     base::Time::FromSecondsSinceUnixEpoch(start_time)));
 }
 
-std::string Session::RegisterPreloadScript(
-    gin_helper::ErrorThrower thrower,
-    const PreloadScript& new_preload_script) {
+std::string Session::RegisterPreloadScript(gin_helper::ErrorThrower thrower,
+                                           PreloadScript new_preload_script) {
   auto* prefs = SessionPreferences::FromBrowserContext(browser_context());
   DCHECK(prefs);
 
@@ -1144,11 +1189,16 @@ std::string Session::RegisterPreloadScript(
     }
   }
 
-  preload_scripts.push_back(new_preload_script);
+  if (std::string error; !new_preload_script.ParseUrlPatterns(&error)) {
+    thrower.ThrowError(error);
+    return "";
+  }
+
+  preload_scripts.push_back(std::move(new_preload_script));
   // A service worker that starts after this point picks up the new preload
   // automatically — GetServiceWorkerStartupData() rebuilds from
   // SessionPreferences on every StartWorker.
-  return new_preload_script.id;
+  return preload_scripts.back().id;
 }
 
 void Session::UnregisterPreloadScript(gin_helper::ErrorThrower thrower,
@@ -1413,8 +1463,8 @@ static void StartPreconnectOnUI(ElectronBrowserContext* browser_context,
       {url::Origin::Create(url), num_sockets_to_preconnect,
        net::NetworkAnonymizationKey::CreateSameSite(
            net::SchemefulSite(origin))}};
-  browser_context->GetPreconnectManager()->Start(
-      url, requests, predictors::kLoadingPredictorPreconnectTrafficAnnotation);
+  browser_context->GetPreconnectManager()->Start(url, requests,
+                                                 kPreconnectTrafficAnnotation);
 }
 
 void Session::Preconnect(const gin_helper::Dictionary& options,
@@ -1804,8 +1854,7 @@ Session* Session::FromPath(gin::Arguments* args,
     return nullptr;
   }
 
-  browser_context =
-      ElectronBrowserContext::FromPath(std::move(path), std::move(options));
+  browser_context = ElectronBrowserContext::FromPath(path, std::move(options));
 
   return FromOrCreate(args->isolate(), browser_context);
 }
@@ -1818,85 +1867,87 @@ void Session::New() {
 
 void Session::FillObjectTemplate(v8::Isolate* isolate,
                                  v8::Local<v8::ObjectTemplate> templ) {
-  gin::ObjectTemplateBuilder(isolate, GetClassName(), templ)
-      .SetMethod("resolveHost", &Session::ResolveHost)
-      .SetMethod("resolveProxy", &Session::ResolveProxy)
-      .SetMethod("getCacheSize", &Session::GetCacheSize)
-      .SetMethod("clearCache", &Session::ClearCache)
-      .SetMethod("clearStorageData", &Session::ClearStorageData)
-      .SetMethod("flushStorageData", &Session::FlushStorageData)
-      .SetMethod("setProxy", &Session::SetProxy)
-      .SetMethod("forceReloadProxyConfig", &Session::ForceReloadProxyConfig)
-      .SetMethod("setDownloadPath", &Session::SetDownloadPath)
-      .SetMethod("enableNetworkEmulation", &Session::EnableNetworkEmulation)
-      .SetMethod("disableNetworkEmulation", &Session::DisableNetworkEmulation)
-      .SetMethod("setCertificateVerifyProc", &Session::SetCertVerifyProc)
-      .SetMethod("setPermissionRequestHandler",
-                 &Session::SetPermissionRequestHandler)
-      .SetMethod("setPermissionCheckHandler",
-                 &Session::SetPermissionCheckHandler)
-      .SetMethod("_setDisplayMediaRequestHandler",
-                 &Session::SetDisplayMediaRequestHandler)
-      .SetMethod("setDevicePermissionHandler",
-                 &Session::SetDevicePermissionHandler)
-      .SetMethod("setUSBProtectedClassesHandler",
-                 &Session::SetUSBProtectedClassesHandler)
-      .SetMethod("setBluetoothPairingHandler",
-                 &Session::SetBluetoothPairingHandler)
-      .SetMethod("clearHostResolverCache", &Session::ClearHostResolverCache)
-      .SetMethod("clearAuthCache", &Session::ClearAuthCache)
-      .SetMethod("allowNTLMCredentialsForDomains",
-                 &Session::AllowNTLMCredentialsForDomains)
-      .SetMethod("isPersistent", &Session::IsPersistent)
-      .SetMethod("setUserAgent", &Session::SetUserAgent)
-      .SetMethod("getUserAgent", &Session::GetUserAgent)
-      .SetMethod("setSSLConfig", &Session::SetSSLConfig)
-      .SetMethod("getBlobData", &Session::GetBlobData)
-      .SetMethod("downloadURL", &Session::DownloadURL)
-      .SetMethod("createInterruptedDownload",
-                 &Session::CreateInterruptedDownload)
-      .SetMethod("registerPreloadScript", &Session::RegisterPreloadScript)
-      .SetMethod("unregisterPreloadScript", &Session::UnregisterPreloadScript)
-      .SetMethod("getPreloadScripts", &Session::GetPreloadScripts)
-      .SetMethod("getSharedDictionaryUsageInfo",
-                 &Session::GetSharedDictionaryUsageInfo)
-      .SetMethod("getSharedDictionaryInfo", &Session::GetSharedDictionaryInfo)
-      .SetMethod("clearSharedDictionaryCache",
-                 &Session::ClearSharedDictionaryCache)
-      .SetMethod("clearSharedDictionaryCacheForIsolationKey",
-                 &Session::ClearSharedDictionaryCacheForIsolationKey)
+  // gin_helper::ObjectTemplateBuilder so that a Session made inert at shutdown
+  // throws "Object has been destroyed" rather than gin's conversion error.
+  gin_helper::ObjectTemplateBuilder(isolate, templ)
+      .SetMethod<&Session::ResolveHost>("resolveHost")
+      .SetMethod<&Session::ResolveProxy>("resolveProxy")
+      .SetMethod<&Session::GetCacheSize>("getCacheSize")
+      .SetMethod<&Session::ClearCache>("clearCache")
+      .SetMethod<&Session::ClearStorageData>("clearStorageData")
+      .SetMethod<&Session::FlushStorageData>("flushStorageData")
+      .SetMethod<&Session::SetProxy>("setProxy")
+      .SetMethod<&Session::ForceReloadProxyConfig>("forceReloadProxyConfig")
+      .SetMethod<&Session::SetDownloadPath>("setDownloadPath")
+      .SetMethod<&Session::EnableNetworkEmulation>("enableNetworkEmulation")
+      .SetMethod<&Session::DisableNetworkEmulation>("disableNetworkEmulation")
+      .SetMethod<&Session::SetCertVerifyProc>("setCertificateVerifyProc")
+      .SetMethod<&Session::SetPermissionRequestHandler>(
+          "setPermissionRequestHandler")
+      .SetMethod<&Session::SetPermissionCheckHandler>(
+          "setPermissionCheckHandler")
+      .SetMethod<&Session::SetDisplayMediaRequestHandler>(
+          "setDisplayMediaRequestHandler")
+      .SetMethod<&Session::SetDevicePermissionHandler>(
+          "setDevicePermissionHandler")
+      .SetMethod<&Session::SetUSBProtectedClassesHandler>(
+          "setUSBProtectedClassesHandler")
+      .SetMethod<&Session::SetBluetoothPairingHandler>(
+          "setBluetoothPairingHandler")
+      .SetMethod<&Session::ClearHostResolverCache>("clearHostResolverCache")
+      .SetMethod<&Session::ClearAuthCache>("clearAuthCache")
+      .SetMethod<&Session::AllowNTLMCredentialsForDomains>(
+          "allowNTLMCredentialsForDomains")
+      .SetMethod<&Session::IsPersistent>("isPersistent")
+      .SetMethod<&Session::SetUserAgent>("setUserAgent")
+      .SetMethod<&Session::GetUserAgent>("getUserAgent")
+      .SetMethod<&Session::SetSSLConfig>("setSSLConfig")
+      .SetMethod<&Session::GetBlobData>("getBlobData")
+      .SetMethod<&Session::DownloadURL>("downloadURL")
+      .SetMethod<&Session::CreateInterruptedDownload>(
+          "createInterruptedDownload")
+      .SetMethod<&Session::RegisterPreloadScript>("registerPreloadScript")
+      .SetMethod<&Session::UnregisterPreloadScript>("unregisterPreloadScript")
+      .SetMethod<&Session::GetPreloadScripts>("getPreloadScripts")
+      .SetMethod<&Session::GetSharedDictionaryUsageInfo>(
+          "getSharedDictionaryUsageInfo")
+      .SetMethod<&Session::GetSharedDictionaryInfo>("getSharedDictionaryInfo")
+      .SetMethod<&Session::ClearSharedDictionaryCache>(
+          "clearSharedDictionaryCache")
+      .SetMethod<&Session::ClearSharedDictionaryCacheForIsolationKey>(
+          "clearSharedDictionaryCacheForIsolationKey")
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
-      .SetMethod("getSpellCheckerLanguages", &Session::GetSpellCheckerLanguages)
-      .SetMethod("setSpellCheckerLanguages", &Session::SetSpellCheckerLanguages)
-      .SetProperty("availableSpellCheckerLanguages",
-                   &spellcheck::SpellCheckLanguages)
-      .SetMethod("setSpellCheckerDictionaryDownloadURL",
-                 &SetSpellCheckerDictionaryDownloadURL)
-      .SetMethod("listWordsInSpellCheckerDictionary",
-                 &Session::ListWordsInSpellCheckerDictionary)
-      .SetMethod("addWordToSpellCheckerDictionary",
-                 &Session::AddWordToSpellCheckerDictionary)
-      .SetMethod("removeWordFromSpellCheckerDictionary",
-                 &Session::RemoveWordFromSpellCheckerDictionary)
-      .SetMethod("setSpellCheckerEnabled", &Session::SetSpellCheckerEnabled)
-      .SetMethod("isSpellCheckerEnabled", &Session::IsSpellCheckerEnabled)
-      .SetProperty("spellCheckerEnabled", &Session::IsSpellCheckerEnabled,
-                   &Session::SetSpellCheckerEnabled)
+      .SetMethod<&Session::GetSpellCheckerLanguages>("getSpellCheckerLanguages")
+      .SetMethod<&Session::SetSpellCheckerLanguages>("setSpellCheckerLanguages")
+      .SetProperty<&spellcheck::SpellCheckLanguages>(
+          "availableSpellCheckerLanguages")
+      .SetMethod<&SetSpellCheckerDictionaryDownloadURL>(
+          "setSpellCheckerDictionaryDownloadURL")
+      .SetMethod<&Session::ListWordsInSpellCheckerDictionary>(
+          "listWordsInSpellCheckerDictionary")
+      .SetMethod<&Session::AddWordToSpellCheckerDictionary>(
+          "addWordToSpellCheckerDictionary")
+      .SetMethod<&Session::RemoveWordFromSpellCheckerDictionary>(
+          "removeWordFromSpellCheckerDictionary")
+      .SetMethod<&Session::SetSpellCheckerEnabled>("setSpellCheckerEnabled")
+      .SetMethod<&Session::IsSpellCheckerEnabled>("isSpellCheckerEnabled")
+      .SetProperty<&Session::IsSpellCheckerEnabled,
+                   &Session::SetSpellCheckerEnabled>("spellCheckerEnabled")
 #endif
-      .SetMethod("preconnect", &Session::Preconnect)
-      .SetMethod("closeAllConnections", &Session::CloseAllConnections)
-      .SetMethod("getStoragePath", &Session::GetPath)
-      .SetMethod("setCodeCachePath", &Session::SetCodeCachePath)
-      .SetMethod("clearCodeCaches", &Session::ClearCodeCaches)
-      .SetMethod("clearData", &Session::ClearData)
-      .SetMethod("_registerLocalAIHandler", &Session::RegisterLocalAIHandler)
-      .SetProperty("cookies", &Session::Cookies)
-      .SetProperty("extensions", &Session::Extensions)
-      .SetProperty("netLog", &Session::NetLog)
-      .SetProperty("protocol", &Session::Protocol)
-      .SetProperty("serviceWorkers", &Session::ServiceWorkerContext)
-      .SetProperty("webRequest", &Session::WebRequest)
-      .SetProperty("storagePath", &Session::GetPath)
+      .SetMethod<&Session::Preconnect>("preconnect")
+      .SetMethod<&Session::CloseAllConnections>("closeAllConnections")
+      .SetMethod<&Session::GetPath>("getStoragePath")
+      .SetMethod<&Session::SetCodeCachePath>("setCodeCachePath")
+      .SetMethod<&Session::ClearCodeCaches>("clearCodeCaches")
+      .SetMethod<&Session::ClearData>("clearData")
+      .SetMethod<&Session::RegisterLocalAIHandler>("_registerLocalAIHandler")
+      .SetProperty<&Session::Cookies>("cookies")
+      .SetProperty<&Session::Extensions>("extensions")
+      .SetProperty<&Session::NetLog>("netLog")
+      .SetProperty<&Session::Protocol>("protocol")
+      .SetProperty<&Session::ServiceWorkerContext>("serviceWorkers")
+      .SetProperty<&Session::WebRequest>("webRequest")
+      .SetProperty<&Session::GetPath>("storagePath")
       .Build();
 }
 
@@ -1920,9 +1971,7 @@ const char* Session::GetHumanReadableName() const {
   return "Electron / Session";
 }
 
-void Session::OnBeforeMicrotasksRunnerDispose(v8::Isolate* isolate) {
-  gin::PerIsolateData* data = gin::PerIsolateData::From(isolate);
-  data->RemoveDisposeObserver(this);
+void Session::OnBeforeMicrotasksRunnerDispose() {
   Dispose();
   weak_factory_.Invalidate();
   browser_context_ = nullptr;
@@ -1963,8 +2012,8 @@ void Initialize(v8::Local<v8::Object> exports,
   gin_helper::Dictionary dict(isolate, exports);
   dict.Set("Session",
            Session::GetConstructor(isolate, context, &Session::kWrapperInfo));
-  dict.SetMethod("fromPartition", &FromPartition);
-  dict.SetMethod("fromPath", &FromPath);
+  dict.SetMethod<&FromPartition>("fromPartition");
+  dict.SetMethod<&FromPath>("fromPath");
 }
 
 }  // namespace

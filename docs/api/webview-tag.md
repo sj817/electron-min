@@ -129,7 +129,7 @@ page.
 <webview src="https://www.google.com/" nodeintegrationinsubframes></webview>
 ```
 
-A `boolean` for the experimental option for enabling NodeJS support in sub-frames such as iframes
+A `boolean` for the experimental option for enabling Node.js support in sub-frames such as iframes
 inside the `webview`. All your preloads will load for every iframe, you can
 use `process.isMainFrame` to determine if you are in the main frame or not.
 This option is disabled by default in the guest page.
@@ -214,7 +214,9 @@ value will fail with a DOM exception.
 ```
 
 A `boolean`. When this attribute is present the guest page will be allowed to open new
-windows. Popups are disabled by default.
+windows, whether through `window.open()` or a link opened into a new window
+(for example a modifier-clicked or `target="_blank"` link). Popups are
+disabled by default.
 
 ### `webpreferences`
 
@@ -232,9 +234,9 @@ Special values `yes` and `1` are interpreted as `true`, while `no` and `0` are i
 
 Security-critical preferences cannot be used to make the guest less secure than
 its embedder. When the embedder has any of `contextIsolation`, `javascript`,
-`nodeIntegration`, `nodeIntegrationInWorker`, `sandbox`, `nodeIntegrationInSubFrames`
-or `enableWebSQL` set to its more secure value, the guest inherits that value and
-the corresponding `webpreferences` entry is ignored.
+`nodeIntegration`, `nodeIntegrationInWorker`, `sandbox` or `nodeIntegrationInSubFrames`
+set to its more secure value, the guest inherits that value and the corresponding
+`webpreferences` entry is ignored.
 
 ### `enableblinkfeatures`
 
@@ -406,6 +408,15 @@ by its key, which is returned from `<webview>.insertCSS(css)`.
 
 ### `<webview>.executeJavaScript(code[, userGesture])`
 
+<!--
+```YAML history
+changes:
+  - pr-url: https://github.com/electron/electron/pull/17312
+    description: "This method now returns a Promise instead of using a callback function."
+    breaking-changes-header: api-changed-callback-based-versions-of-promisified-apis
+```
+-->
+
 * `code` string
 * `userGesture` boolean (optional) - Default `false`.
 
@@ -477,7 +488,7 @@ Executes editing command `cut` in page.
 
 Executes editing command `copy` in page.
 
-#### `<webview>.centerSelection()`
+### `<webview>.centerSelection()`
 
 Centers the current text selection in page.
 
@@ -501,15 +512,15 @@ Executes editing command `selectAll` in page.
 
 Executes editing command `unselect` in page.
 
-#### `<webview>.scrollToTop()`
+### `<webview>.scrollToTop()`
 
 Scrolls to the top of the current `<webview>`.
 
-#### `<webview>.scrollToBottom()`
+### `<webview>.scrollToBottom()`
 
 Scrolls to the bottom of the current `<webview>`.
 
-#### `<webview>.adjustSelection(options)`
+### `<webview>.adjustSelection(options)`
 
 * `options` Object
   * `start` Number (optional) - Amount to shift the start index of the current selection.
@@ -593,7 +604,7 @@ Stops any `findInPage` request for the `webview` with the provided `action`.
   * `header` string (optional) - string to be printed as page header.
   * `footer` string (optional) - string to be printed as page footer.
   * `pageSize` string | Size (optional) - Specify page size of the printed document. Can be `A3`,
-  `A4`, `A5`, `Legal`, `Letter`, `Tabloid` or an Object containing `height` in microns.
+  `A4`, `A5`, `Legal`, `Letter`, `Tabloid` or an Object containing `height` and `width`.
   * `usePrinterDefaultPageSize` boolean (optional) - Whether to use the system's default page size. Default is `false`. Cannot be combined with `pageSize`. When `deviceName` is provided, uses the default page size of that specific printer. When `deviceName` is not provided, uses the default page size of the system's default printer. If the printer's default page size cannot be retrieved, falls back to A4 (210mm x 297mm).
 
 Returns `Promise<void>`
@@ -610,11 +621,21 @@ Prints `webview`'s web page as PDF, Same as `webContents.printToPDF(options)`.
 
 ### `<webview>.capturePage([rect])`
 
+<!--
+```YAML history
+changes:
+  - pr-url: https://github.com/electron/electron/pull/53813
+    description: "The image now has the page's device scale factor, so `image.getSize()` is in DIPs."
+    breaking-changes-header: behavior-changed-captured-page-images-have-the-pages-scale-factor
+```
+-->
+
 * `rect` [Rectangle](structures/rectangle.md) (optional) - The area of the page to be captured.
 
 Returns `Promise<NativeImage>` - Resolves with a [NativeImage](native-image.md)
 
 Captures a snapshot of the page within `rect`. Omitting `rect` will capture the whole visible page.
+The image has the page's device scale factor (for offscreen rendering, `webPreferences.offscreen.deviceScaleFactor`), so `image.getSize()` is in DIPs and `image.toBitmap()` holds the full-resolution pixels.
 
 ### `<webview>.send(channel, ...args)`
 
@@ -708,6 +729,13 @@ The following DOM events are available to the `webview` tag:
 
 ### Event: 'load-commit'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/2424
+```
+-->
+
 Returns:
 
 * `url` string
@@ -719,10 +747,24 @@ asynchronous resource loads.
 
 ### Event: 'did-finish-load'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
+
 Fired when the navigation is done, i.e. the spinner of the tab will stop
 spinning, and the `onload` event is dispatched.
 
 ### Event: 'did-fail-load'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
 
 Returns:
 
@@ -736,6 +778,13 @@ cancelled, e.g. `window.stop()` is invoked.
 
 ### Event: 'did-frame-finish-load'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
+
 Returns:
 
 * `isMainFrame` boolean
@@ -744,21 +793,56 @@ Fired when a frame has done navigation.
 
 ### Event: 'did-start-loading'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
+
 Corresponds to the points in time when the spinner of the tab starts spinning.
 
 ### Event: 'did-stop-loading'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
 
 Corresponds to the points in time when the spinner of the tab stops spinning.
 
 ### Event: 'did-attach'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/7157
+```
+-->
+
 Fired when attached to the embedder web contents.
 
 ### Event: 'dom-ready'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/1525
+```
+-->
+
 Fired when document in the given frame is loaded.
 
 ### Event: 'page-title-updated'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3645
+```
+-->
 
 Returns:
 
@@ -770,6 +854,13 @@ title is synthesized from file url.
 
 ### Event: 'page-favicon-updated'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/1438
+```
+-->
+
 Returns:
 
 * `favicons` string[] - Array of URLs.
@@ -778,13 +869,34 @@ Fired when page receives favicon urls.
 
 ### Event: 'enter-html-full-screen'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/1616
+```
+-->
+
 Fired when page enters fullscreen triggered by HTML API.
 
 ### Event: 'leave-html-full-screen'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/1616
+```
+-->
+
 Fired when page leaves fullscreen triggered by HTML API.
 
 ### Event: 'console-message'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
 
 Returns:
 
@@ -806,6 +918,13 @@ webview.addEventListener('console-message', (e) => {
 ```
 
 ### Event: 'found-in-page'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3855
+```
+-->
 
 Returns:
 
@@ -831,6 +950,13 @@ console.log(requestId)
 
 ### Event: 'will-navigate'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3975
+```
+-->
+
 Returns:
 
 * `url` string
@@ -848,6 +974,13 @@ this purpose.
 Calling `event.preventDefault()` does **NOT** have any effect.
 
 ### Event: 'will-frame-navigate'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/34418
+```
+-->
 
 Returns:
 
@@ -871,6 +1004,13 @@ Calling `event.preventDefault()` does **NOT** have any effect.
 
 ### Event: 'did-start-navigation'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/12614
+```
+-->
+
 Returns:
 
 * `url` string
@@ -883,6 +1023,13 @@ Emitted when any frame (including main) starts navigating. `isInPlace` will be
 `true` for in-page navigations.
 
 ### Event: 'did-redirect-navigation'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/30457
+```
+-->
 
 Returns:
 
@@ -897,6 +1044,13 @@ redirect.
 
 ### Event: 'did-navigate'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3981
+```
+-->
+
 Returns:
 
 * `url` string
@@ -908,6 +1062,13 @@ or updating the `window.location.hash`. Use `did-navigate-in-page` event for
 this purpose.
 
 ### Event: 'did-frame-navigate'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/12723
+```
+-->
 
 Returns:
 
@@ -926,6 +1087,13 @@ this purpose.
 
 ### Event: 'did-navigate-in-page'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3975
+```
+-->
+
 Returns:
 
 * `isMainFrame` boolean
@@ -938,6 +1106,13 @@ navigation outside of the page. Examples of this occurring are when anchor links
 are clicked or when the DOM `hashchange` event is triggered.
 
 ### Event: 'close'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
 
 Fired when the guest page attempts to close itself.
 
@@ -953,6 +1128,13 @@ webview.addEventListener('close', () => {
 
 ### Event: 'ipc-message'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/924
+```
+-->
+
 Returns:
 
 * `frameId` \[number, number] - pair of `[processId, frameId]`.
@@ -960,6 +1142,10 @@ Returns:
 * `args` any[]
 
 Fired when the guest page has sent an asynchronous message to embedder page.
+`frameId` does not tell the embedder which document sent the message; when
+that matters, have the guest use `ipcRenderer.send()` and handle the guest
+`webContents`' [`ipc-message`](web-contents.md#event-ipc-message) event in the
+main process, where `event.senderFrame` identifies the sender.
 
 With `sendToHost` method and `ipc-message` event you can communicate
 between guest page and embedder page:
@@ -985,6 +1171,13 @@ ipcRenderer.on('ping', () => {
 
 ### Event: 'render-process-gone'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/23096
+```
+-->
+
 Returns:
 
 * `details` [RenderProcessGoneDetails](structures/render-process-gone-details.md)
@@ -994,17 +1187,45 @@ because it was crashed or killed.
 
 ### Event: 'destroyed'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/740
+```
+-->
+
 Fired when the WebContents is destroyed.
 
 ### Event: 'media-started-playing'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3877
+```
+-->
 
 Emitted when media starts playing.
 
 ### Event: 'media-paused'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3877
+```
+-->
+
 Emitted when media is paused or done playing.
 
 ### Event: 'did-change-theme-color'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3900
+```
+-->
 
 Returns:
 
@@ -1018,6 +1239,13 @@ Emitted when a page's theme color changes. This is usually due to encountering a
 
 ### Event: 'update-target-url'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/5903
+```
+-->
+
 Returns:
 
 * `url` string
@@ -1026,13 +1254,27 @@ Emitted when mouse moves over a link or the keyboard moves the focus to a link.
 
 ### Event: 'devtools-open-url'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/36774
+```
+-->
+
 Returns:
 
 * `url` string - URL of the link that was clicked or selected.
 
 Emitted when a link is clicked in DevTools or 'Open in new tab' is selected for a link in its context menu.
 
-#### Event: 'devtools-search-query'
+### Event: 'devtools-search-query'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/41412
+```
+-->
 
 Returns:
 
@@ -1043,13 +1285,34 @@ Emitted when 'Search' is selected for text in its context menu.
 
 ### Event: 'devtools-opened'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3974
+```
+-->
+
 Emitted when DevTools is opened.
 
 ### Event: 'devtools-closed'
 
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3974
+```
+-->
+
 Emitted when DevTools is closed.
 
 ### Event: 'devtools-focused'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/3974
+```
+-->
 
 Emitted when DevTools is focused / opened.
 
@@ -1057,6 +1320,13 @@ Emitted when DevTools is focused / opened.
 [chrome-webview]: https://developer.chrome.com/docs/extensions/reference/webviewTag/
 
 ### Event: 'context-menu'
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/8409
+```
+-->
 
 Returns:
 
@@ -1101,9 +1371,9 @@ Returns:
     `input-datetime-local`, `input-email`, `input-file`, `input-hidden`,
     `input-image`, `input-month`, `input-number`, `input-password`, `input-radio`,
     `input-range`, `input-reset`, `input-search`, `input-submit`, `input-telephone`,
-    `input-text`, `input-time`, `input-url`, `input-week`, `output`, `reset-button`,
-    `select-list`, `select-list`, `select-multiple`, `select-one`, `submit-button`,
-    and `text-area`,
+    `input-text`, `input-time`, `input-url`, `input-week`, `output`, `range-group`,
+    `reset-button`, `select-list`, `select-multiple`, `select-one`,
+    `submit-button`, and `text-area`.
   * `spellcheckEnabled` boolean - If the context is editable, whether or not spellchecking is enabled.
   * `menuSourceType` string - Input source that invoked the context menu.
     Can be `none`, `mouse`, `keyboard`, `touch`, `touchMenu`, `longPress`, `longTap`, `touchHandle`, `stylus`, `adjustSelection`, or `adjustSelectionReset`.

@@ -10,10 +10,10 @@ Subject: chore: "grandfather in" Electron Views and Delegates
 6448510: Lock further access to View::set_owned_by_client(). | https://chromium-review.googlesource.com/c/chromium/src/+/6448510
 
 diff --git a/ui/views/view.h b/ui/views/view.h
-index af4a0c943c0ed04c915b88b13bb139ca17a2a258..1b4a8c22ca565c0e9eb408bf12bb839541f6bb8f 100644
+index 670031752683c8c8dfdb7273a6bf114a15b956f1..155d6b75d6720a8d0ff94ed4edc87638160fde44 100644
 --- a/ui/views/view.h
 +++ b/ui/views/view.h
-@@ -76,6 +76,17 @@ namespace ash {
+@@ -77,6 +77,17 @@ namespace ash {
  class ArcNotificationContentView;
  }  // namespace ash
  
@@ -31,7 +31,7 @@ index af4a0c943c0ed04c915b88b13bb139ca17a2a258..1b4a8c22ca565c0e9eb408bf12bb8395
  namespace exo {
  class ShellSurfaceBase;
  }
-@@ -306,6 +317,12 @@ class VIEWS_EXPORT View : public ui::LayerDelegate,
+@@ -284,6 +295,12 @@ class VIEWS_EXPORT View : public ui::LayerDelegate,
   public:
    class OwnedByClientPassKey {
     private:
@@ -45,10 +45,10 @@ index af4a0c943c0ed04c915b88b13bb139ca17a2a258..1b4a8c22ca565c0e9eb408bf12bb8395
      // These existing cases are "grandfathered in", but there shouldn't be more.
      // See comments atop class.
 diff --git a/ui/views/widget/widget_delegate.h b/ui/views/widget/widget_delegate.h
-index fa5a0e60bcafc43f46b191f05080a2bbc51722ba..6d8c5f4cb677d1036722359fb0a091bc34302b2f 100644
+index 01cc3c15be7f4b83f7741af4eefefed585b84f69..cebb369ac208f7cf03472ce7920d98ad68a33455 100644
 --- a/ui/views/widget/widget_delegate.h
 +++ b/ui/views/widget/widget_delegate.h
-@@ -169,6 +169,12 @@ namespace crostini {
+@@ -161,6 +161,12 @@ namespace crostini {
  class AppRestartDialog;
  }
  
@@ -61,7 +61,7 @@ index fa5a0e60bcafc43f46b191f05080a2bbc51722ba..6d8c5f4cb677d1036722359fb0a091bc
  namespace exo {
  class ShellSurfaceBase;
  }
-@@ -358,6 +364,7 @@ class VIEWS_EXPORT WidgetDelegate {
+@@ -254,6 +260,7 @@ class VIEWS_EXPORT WidgetDelegate {
  
    class OwnedByWidgetPassKey {
     private:
@@ -69,7 +69,7 @@ index fa5a0e60bcafc43f46b191f05080a2bbc51722ba..6d8c5f4cb677d1036722359fb0a091bc
      // DO NOT ADD TO THIS LIST!
      // These existing cases are "grandfathered in", but there shouldn't be more.
      // See comments atop `SetOwnedByWidget()`.
-@@ -449,6 +456,7 @@ class VIEWS_EXPORT WidgetDelegate {
+@@ -336,6 +343,7 @@ class VIEWS_EXPORT WidgetDelegate {
    };
    class RegisterDeleteCallbackPassKey {
     private:
@@ -77,8 +77,8 @@ index fa5a0e60bcafc43f46b191f05080a2bbc51722ba..6d8c5f4cb677d1036722359fb0a091bc
      // DO NOT ADD TO THIS LIST!
      // These existing cases are "grandfathered in", but there shouldn't be more.
      // See comments atop `RegisterDeleteDelegateCallback()`.
-@@ -903,6 +911,7 @@ class VIEWS_EXPORT WidgetDelegateView : public WidgetDelegate, public View {
-   View* GetContentsView() override;
+@@ -899,6 +907,7 @@ class VIEWS_EXPORT WidgetDelegateView : public WidgetDelegate, public View {
+   const View* AsView(AsViewPassKey) const override;
  
   private:
 +  friend class electron::AutofillPopupView;

@@ -18,8 +18,8 @@
 #include "gin/wrappable.h"
 #include "services/network/public/mojom/host_resolver.mojom-forward.h"
 #include "services/network/public/mojom/ssl_config.mojom-forward.h"
-#include "shell/browser/api/ipc_dispatcher.h"
 #include "shell/browser/event_emitter_mixin.h"
+#include "shell/browser/microtasks_runner.h"
 #include "shell/common/gin_helper/constructible.h"
 #include "shell/common/gin_helper/self_keep_alive.h"
 
@@ -60,8 +60,6 @@ class WebRequest;
 class Session final : public gin::Wrappable<Session>,
                       public gin_helper::Constructible<Session>,
                       public gin_helper::EventEmitterMixin<Session>,
-                      public gin::PerIsolateData::DisposeObserver,
-                      public IpcDispatcher<Session>,
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
                       private SpellcheckHunspellDictionary::Observer,
 #endif
@@ -107,10 +105,7 @@ class Session final : public gin::Wrappable<Session>,
   const gin::WrapperInfo* wrapper_info() const override;
   const char* GetHumanReadableName() const override;
 
-  // gin::PerIsolateData::DisposeObserver
-  void OnBeforeDispose(v8::Isolate* isolate) override {}
-  void OnBeforeMicrotasksRunnerDispose(v8::Isolate* isolate) override;
-  void OnDisposed() override {}
+  void OnBeforeMicrotasksRunnerDispose();
 
   // Methods.
   void Dispose();
@@ -150,7 +145,7 @@ class Session final : public gin::Wrappable<Session>,
   void DownloadURL(const GURL& url, gin::Arguments* args);
   void CreateInterruptedDownload(const gin_helper::Dictionary& options);
   std::string RegisterPreloadScript(gin_helper::ErrorThrower thrower,
-                                    const PreloadScript& new_preload_script);
+                                    PreloadScript new_preload_script);
   void UnregisterPreloadScript(gin_helper::ErrorThrower thrower,
                                const std::string& script_id);
   std::vector<PreloadScript> GetPreloadScripts() const;
@@ -209,7 +204,8 @@ class Session final : public gin::Wrappable<Session>,
 
  private:
   void SetDisplayMediaRequestHandler(v8::Isolate* isolate,
-                                     v8::Local<v8::Value> val);
+                                     v8::Local<v8::Value> val,
+                                     gin::Arguments* args);
 
   cppgc::Member<api::Cookies> cookies_;
   cppgc::Member<api::Extensions> extensions_;

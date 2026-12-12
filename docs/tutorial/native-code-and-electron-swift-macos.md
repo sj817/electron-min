@@ -276,7 +276,7 @@ This bridge:
 
 ## 5) Implementing the Swift Code
 
-Now, let's implement our Objective-C code in `src/SwiftCode.swift`. This is where we'll create our native macOS GUI using SwiftUI.
+Now, let's implement our Swift code in `src/SwiftCode.swift`. This is where we'll create our native macOS GUI using SwiftUI.
 
 To make this tutorial easier to follow, we'll start with the basic structure and add features incrementally - step by step.
 
@@ -1118,7 +1118,7 @@ You're so close! We now have working Objective-C, Swift, and thread-safe ways to
 const EventEmitter = require('node:events')
 
 class SwiftAddon extends EventEmitter {
-  constructor () {
+  constructor() {
     super()
 
     if (process.platform !== 'darwin') {
@@ -1141,19 +1141,19 @@ class SwiftAddon extends EventEmitter {
     })
   }
 
-  helloWorld (input = '') {
+  helloWorld(input = '') {
     return this.addon.helloWorld(input)
   }
 
-  helloGui () {
+  helloGui() {
     this.addon.helloGui()
   }
 
-  destroy () {
+  destroy() {
     this.addon.destroy()
   }
 
-  parse (payload) {
+  parse(payload) {
     const parsed = JSON.parse(payload)
 
     return { ...parsed, date: new Date(parsed.date) }

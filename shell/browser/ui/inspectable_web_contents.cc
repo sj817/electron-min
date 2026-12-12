@@ -6,7 +6,6 @@
 #include "shell/browser/ui/inspectable_web_contents.h"
 
 #include <algorithm>
-#include <array>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -22,12 +21,14 @@
 #include "base/strings/pattern.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/supports_user_data.h"
 #include "base/timer/timer.h"
 #include "base/uuid.h"
 #include "base/values.h"
 #include "build/util/chromium_git_revision.h"
 #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
 #include "chrome/common/pref_names.h"
+#include "chrome/common/webui_url_constants.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
@@ -109,6 +110,40 @@ constexpr std::string_view kFrontendHostMethod = "method";
 constexpr std::string_view kFrontendHostParams = "params";
 constexpr std::string_view kTitleFormat = "Developer Tools - %s";
 
+// Links a managed DevTools frontend to the InspectableWebContents that owns it.
+const void* const kInspectableWebContentsKey = &kInspectableWebContentsKey;
+
+class InspectableWebContentsLink : public base::SupportsUserData::Data {
+ public:
+  explicit InspectableWebContentsLink(InspectableWebContents* owner)
+      : owner_(owner) {}
+
+  InspectableWebContents* owner() const { return owner_; }
+
+ private:
+  // The owner holds the frontend, so it outlives this link.
+  raw_ptr<InspectableWebContents> owner_;
+};
+
+// Mirrors IsLocalDevToolsFrontendURL() in
+// chrome/browser/devtools/devtools_ui_bindings.cc: only the bundled, custom
+// and blank devtools:// frontends are trusted to access profile DevTools
+// settings and the other local-only embedder messages.
+bool IsLocalDevToolsFrontendURL(const GURL& url) {
+  if (!url.is_valid() || url.IsAboutBlank() ||
+      !url.SchemeIs(content::kChromeDevToolsScheme) ||
+      url.host() != chrome::kChromeUIDevToolsHost) {
+    return false;
+  }
+  std::string_view path = url.path();
+  if (path.starts_with('/')) {
+    path = path.substr(1);
+  }
+  return path.starts_with(chrome::kChromeUIDevToolsBundledPath) ||
+         path.starts_with(chrome::kChromeUIDevToolsCustomPath) ||
+         path.starts_with(chrome::kChromeUIDevToolsBlankPath);
+}
+
 const size_t kMaxMessageChunkSize = IPC::mojom::kChannelMaximumMessageSize / 4;
 
 base::DictValue RectToDictionary(const gfx::Rect& bounds) {
@@ -138,19 +173,22 @@ void SetZoomLevelForWebContents(content::WebContents* web_contents,
 }
 
 double GetNextZoomLevel(double level, bool out) {
-  static constexpr std::array<double, 16U> kPresetFactors{
-      0.25, 0.333, 0.5,  0.666, 0.75, 0.9, 1.0, 1.1,
-      1.25, 1.5,   1.75, 2.0,   2.5,  3.0, 4.0, 5.0};
-  static constexpr size_t size = std::size(kPresetFactors);
-
+  // Step to the neighbouring preset (the same list the browser zoom menu
+  // uses), even when the current level sits between two presets. Compare
+  // factors rather than levels so a stored level for a rounded factor such as
+  // 0.333 counts as the 1/3 preset.
   const double factor = blink::ZoomLevelToZoomFactor(level);
-  for (size_t i = 0U; i < size; ++i) {
-    if (!blink::ZoomValuesEqual(kPresetFactors[i], factor))
-      continue;
-    if (out && i > 0U)
-      return blink::ZoomFactorToZoomLevel(kPresetFactors[i - 1U]);
-    if (!out && i + 1U < size)
-      return blink::ZoomFactorToZoomLevel(kPresetFactors[i + 1U]);
+  const base::span<const double> presets = blink::kPresetBrowserZoomFactors;
+  if (out) {
+    for (size_t i = presets.size(); i-- > 0;) {
+      if (presets[i] < factor && !blink::ZoomValuesEqual(presets[i], factor))
+        return blink::ZoomFactorToZoomLevel(presets[i]);
+    }
+  } else {
+    for (double preset : presets) {
+      if (preset > factor && !blink::ZoomValuesEqual(preset, factor))
+        return blink::ZoomFactorToZoomLevel(preset);
+    }
   }
   return level;
 }
@@ -329,6 +367,14 @@ class InspectableWebContents::NetworkResourceLoader
 };
 
 // static
+InspectableWebContents* InspectableWebContents::FromDevToolsWebContents(
+    content::WebContents* devtools_web_contents) {
+  auto* link = static_cast<InspectableWebContentsLink*>(
+      devtools_web_contents->GetUserData(kInspectableWebContentsKey));
+  return link ? link->owner() : nullptr;
+}
+
+// static
 void InspectableWebContents::RegisterPrefs(PrefRegistrySimple* registry) {
   registry->RegisterDictionaryPref(kDevToolsBoundsPref,
                                    RectToDictionary(gfx::Rect{0, 0, 800, 600}));
@@ -407,10 +453,6 @@ void InspectableWebContents::SetDelegate(
   delegate_ = delegate;
 }
 
-InspectableWebContentsDelegate* InspectableWebContents::GetDelegate() const {
-  return delegate_;
-}
-
 void InspectableWebContents::ReleaseWebContents() {
   web_contents_.release();
   WebContentsDestroyed();
@@ -424,6 +466,11 @@ void InspectableWebContents::SetDockState(const std::string& state) {
     can_dock_ = true;
     dock_state_ = (state.empty() || IsValidDockState(state)) ? state : "right";
   }
+}
+
+std::string InspectableWebContents::DockStateSetting() const {
+  // DevTools settings are stored JSON-encoded.
+  return "\"" + dock_state_ + "\"";
 }
 
 void InspectableWebContents::SetDevToolsTitle(const std::u16string& title) {
@@ -455,10 +502,46 @@ void InspectableWebContents::ShowDevTools(bool activate) {
   embedder_message_dispatcher_ =
       DevToolsEmbedderMessageDispatcher::CreateForDevToolsFrontend(this);
 
+  if (can_dock_) {
+    if (dock_state_.empty()) {
+      const base::DictValue& prefs =
+          pref_service_->GetDict(kDevToolsPreferences);
+      const std::string* current_dock_state =
+          prefs.FindString("currentDockState");
+      if (current_dock_state) {
+        std::string sanitized;
+        base::RemoveChars(*current_dock_state, "\"", &sanitized);
+        dock_state_ = IsValidDockState(sanitized) ? sanitized : "right";
+      } else {
+        dock_state_ = "right";
+      }
+    }
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+    auto* api_web_contents = api::WebContents::From(GetWebContents());
+    if (api_web_contents) {
+      auto* win =
+          static_cast<NativeWindowViews*>(api_web_contents->owner_window());
+      // When WCO is enabled, undock the devtools if the current dock
+      // position overlaps with the position of window controls to avoid
+      // broken layout.
+      if (win && win->IsWindowControlsOverlayEnabled()) {
+        if (IsAppRTL() && dock_state_ == "left") {
+          dock_state_ = "undocked";
+        } else if (dock_state_ == "right") {
+          dock_state_ = "undocked";
+        }
+      }
+    }
+#endif
+  }
+
   if (!external_devtools_web_contents_) {  // no external devtools
     managed_devtools_web_contents_ = content::WebContents::Create(
         content::WebContents::CreateParams(web_contents_->GetBrowserContext()));
     managed_devtools_web_contents_->SetDelegate(this);
+    managed_devtools_web_contents_->SetUserData(
+        kInspectableWebContentsKey,
+        std::make_unique<InspectableWebContentsLink>(this));
     v8::Isolate* isolate = v8::Isolate::GetCurrent();
     v8::HandleScope scope(isolate);
     api::WebContents::FromOrCreate(isolate,
@@ -561,6 +644,13 @@ void InspectableWebContents::UpdateDevToolsZoomLevel(double level) {
   pref_service_->SetDouble(kDevToolsZoomPref, level);
 }
 
+bool InspectableWebContents::IsLocalFrontend() const {
+  content::WebContents* devtools_web_contents = GetDevToolsWebContents();
+  return devtools_web_contents &&
+         IsLocalDevToolsFrontendURL(
+             devtools_web_contents->GetLastCommittedURL());
+}
+
 void InspectableWebContents::ActivateWindow() {
   if (embedder_message_dispatcher_) {
     if (managed_devtools_web_contents_ && view_) {
@@ -595,48 +685,12 @@ void InspectableWebContents::LoadCompleted() {
       view_->ShowDevTools(activate_);
 
     // If the devtools can dock, "SetIsDocked" will be called by devtools
-    // itself.
+    // itself with the currentDockState handed out by GetPreferences().
     if (!can_dock_) {
       SetIsDocked(DispatchCallback(), false);
       if (!devtools_title_.empty()) {
         view_->SetTitle(devtools_title_);
       }
-    } else {
-      if (dock_state_.empty()) {
-        const base::DictValue& prefs =
-            pref_service_->GetDict(kDevToolsPreferences);
-        const std::string* current_dock_state =
-            prefs.FindString("currentDockState");
-        if (current_dock_state) {
-          std::string sanitized;
-          base::RemoveChars(*current_dock_state, "\"", &sanitized);
-          dock_state_ = IsValidDockState(sanitized) ? sanitized : "right";
-        } else {
-          dock_state_ = "right";
-        }
-      }
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
-      auto* api_web_contents = api::WebContents::From(GetWebContents());
-      if (api_web_contents) {
-        auto* win =
-            static_cast<NativeWindowViews*>(api_web_contents->owner_window());
-        // When WCO is enabled, undock the devtools if the current dock
-        // position overlaps with the position of window controls to avoid
-        // broken layout.
-        if (win && win->IsWindowControlsOverlayEnabled()) {
-          if (IsAppRTL() && dock_state_ == "left") {
-            dock_state_ = "undocked";
-          } else if (dock_state_ == "right") {
-            dock_state_ = "undocked";
-          }
-        }
-      }
-#endif
-      std::u16string javascript = base::UTF8ToUTF16(
-          "EUI.DockController.DockController.instance().setDockSide(\"" +
-          dock_state_ + "\");");
-      GetDevToolsWebContents()->GetPrimaryMainFrame()->ExecuteJavaScript(
-          javascript, base::NullCallback());
     }
   }
 
@@ -786,7 +840,9 @@ void InspectableWebContents::SetIsDocked(DispatchCallback callback,
     std::move(callback).Run(nullptr);
 }
 
-void InspectableWebContents::OpenInNewTab(const std::string& url) {
+void InspectableWebContents::OpenInNewTab(
+    const std::string& url,
+    const std::optional<std::string>& initiator_id) {
   if (delegate_)
     delegate_->DevToolsOpenInNewTab(url);
 }
@@ -1016,12 +1072,21 @@ void InspectableWebContents::DispatchProtocolMessageFromDevToolsFrontend(
 }
 
 void InspectableWebContents::GetPreferences(DispatchCallback callback) {
-  const base::Value& prefs = pref_service_->GetValue(kDevToolsPreferences);
+  base::Value prefs = pref_service_->GetValue(kDevToolsPreferences).Clone();
+  if (can_dock_) {
+    // The frontend's DockController docks to this setting when it loads.
+    prefs.GetDict().Set("currentDockState", DockStateSetting());
+  }
   std::move(callback).Run(&prefs);
 }
 
 void InspectableWebContents::GetPreference(DispatchCallback callback,
                                            const std::string& name) {
+  if (can_dock_ && name == "currentDockState") {
+    base::Value dock_state(DockStateSetting());
+    std::move(callback).Run(&dock_state);
+    return;
+  }
   if (auto* pref = pref_service_->GetDict(kDevToolsPreferences).Find(name)) {
     std::move(callback).Run(pref);
     return;
@@ -1323,7 +1388,7 @@ content::WebContents* InspectableWebContents::OpenURLFromTab(
     return devtools_web_contents;
   }
 
-  OpenInNewTab(params.url.spec());
+  OpenInNewTab(params.url.spec(), std::nullopt);
   return nullptr;
 }
 
@@ -1350,31 +1415,25 @@ void InspectableWebContents::ReadyToCommitNavigation(
             base::Unretained(this)));
     return;
   }
-}
 
-void InspectableWebContents::DidFinishNavigation(
-    content::NavigationHandle* navigation_handle) {
-  if (navigation_handle->IsInPrimaryMainFrame() ||
-      !navigation_handle->GetURL().SchemeIs("chrome-extension") ||
-      !navigation_handle->HasCommitted())
+  if (!frontend_host_ ||
+      !navigation_handle->GetURL().SchemeIs("chrome-extension"))
     return;
-  content::RenderFrameHost* frame = navigation_handle->GetRenderFrameHost();
+
   auto origin = navigation_handle->GetURL().DeprecatedGetOriginAsURL().spec();
   auto it = extensions_api_.find(origin);
   if (it == extensions_api_.end())
     return;
-  // Injected Script from devtools frontend doesn't expose chrome,
-  // most likely bug in chromium.
-  base::ReplaceFirstSubstringAfterOffset(&it->second, 0, "var chrome",
-                                         "var chrome = window.chrome ");
+
+  // Hand the DevTools extension API to the frame before it commits so that
+  // Blink runs it from DidClearWindowObject(), ahead of any of the extension
+  // page's own scripts. Injecting it after the navigation finishes races the
+  // page and can leave chrome.devtools undefined when the page first runs.
   auto script =
       absl::StrFormat("%s(\"%s\")", it->second,
                       base::Uuid::GenerateRandomV4().AsLowercaseString());
-  // Invoking content::DevToolsFrontendHost::SetupExtensionsAPI(frame, script);
-  // should be enough, but it seems to be a noop currently.
-  frame->ExecuteJavaScriptForTests(base::UTF8ToUTF16(script),
-                                   base::NullCallback(),
-                                   content::ISOLATED_WORLD_ID_GLOBAL);
+  content::DevToolsFrontendHost::SetupExtensionsAPI(
+      navigation_handle->GetRenderFrameHost(), script);
 }
 
 void InspectableWebContents::SendMessageAck(int request_id,

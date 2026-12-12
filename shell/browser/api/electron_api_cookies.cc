@@ -28,6 +28,7 @@
 #include "shell/common/gin_converters/value_converter.h"
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/promise.h"
+#include "shell/common/gin_helper/weak_persistent.h"
 #include "shell/common/gin_helper/wrappable_pointer_tags.h"
 #include "v8/include/cppgc/allocation.h"
 #include "v8/include/v8-cppgc.h"
@@ -216,9 +217,6 @@ const std::string InclusionStatusToString(net::CookieInclusionStatus status) {
            {Reason::EXCLUDE_DOMAIN_NON_ASCII,
             "The cookie was set with a Domain attribute containing non ASCII "
             "characters."},
-           {Reason::EXCLUDE_THIRD_PARTY_BLOCKED_WITHIN_FIRST_PARTY_SET,
-            "The cookie is blocked by third-party cookie blocking but the two "
-            "sites are in the same First-Party Set"},
            {Reason::EXCLUDE_PORT_MISMATCH,
             "The cookie's source_port did not match the port of the request."},
            {Reason::EXCLUDE_SCHEME_MISMATCH,
@@ -240,7 +238,10 @@ const std::string InclusionStatusToString(net::CookieInclusionStatus status) {
             "The cookie was set with an invalid Path attribute."},
            {Reason::EXCLUDE_AMBIGUOUS_SERIALIZATION,
             "Cookie was rejected in parsing due to having an ambiguous "
-            "serialization."}});
+            "serialization."},
+           {Reason::EXCLUDE_INVALID_HOST,
+            "Cookie was accessed from or set by a URL with an invalid host "
+            "name."}});
   static_assert(
       Reasons.size() ==
           net::CookieInclusionStatus::ExclusionReasonBitset::kValueCount,
@@ -302,7 +303,7 @@ Cookies::Cookies(ElectronBrowserContext* browser_context)
   cookie_change_subscription_ =
       browser_context_->cookie_change_notifier()->RegisterCookieChangeCallback(
           base::BindRepeating(&Cookies::OnCookieChanged,
-                              base::Unretained(this)));
+                              gin_helper::WrapWeakPersistent(this)));
 }
 
 Cookies::~Cookies() = default;

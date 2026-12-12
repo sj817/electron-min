@@ -18,6 +18,7 @@
 #include "extensions/browser/mime_handler/stream_container.h"  // nogncheck
 #include "extensions/common/manifest_handlers/mime_types_handler.h"
 #include "shell/browser/api/electron_api_web_contents.h"
+#include "third_party/blink/public/mojom/loader/transferrable_url_loader.mojom.h"
 
 #if BUILDFLAG(ENABLE_PDF_VIEWER)
 #include "chrome/browser/pdf/pdf_handler_stream_delegate.h"
@@ -33,6 +34,7 @@ void StreamsPrivateAPI::SendExecuteMimeTypeHandlerEvent(
     const std::string& stream_id,
     bool embedded,
     content::FrameTreeNodeId frame_tree_node_id,
+    int64_t navigation_id,
     blink::mojom::TransferrableURLLoaderPtr transferrable_loader,
     const GURL& original_url,
     const std::string& internal_id,
@@ -81,9 +83,9 @@ void StreamsPrivateAPI::SendExecuteMimeTypeHandlerEvent(
     extensions::mime_handler::MimeHandlerStreamManager::Create(web_contents);
     extensions::mime_handler::MimeHandlerStreamManager::FromWebContents(
         web_contents)
-        ->AddStreamContainer(frame_tree_node_id, internal_id,
-                             std::move(stream_container),
-                             std::make_unique<pdf::PdfHandlerStreamDelegate>());
+        ->AddStreamContainer(
+            frame_tree_node_id, internal_id, std::move(stream_container),
+            std::make_unique<pdf::PdfHandlerStreamDelegate>(), navigation_id);
     return;
   }
 #endif  // BUILDFLAG(ENABLE_PDF_VIEWER)

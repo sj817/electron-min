@@ -29,6 +29,7 @@ class Dictionary : public gin::Dictionary {
 
   // Allow implicitly converting from gin::Dictionary, as it is absolutely
   // safe in this case.
+  // NOLINTNEXTLINE(google-explicit-constructor)
   Dictionary(const gin::Dictionary& dict)  // NOLINT(runtime/explicit)
       : gin::Dictionary(dict) {}
 
@@ -127,10 +128,29 @@ class Dictionary : public gin::Dictionary {
     return result.FromMaybe(false);
   }
 
+  bool DeleteHidden(std::string_view key) {
+    v8::Local<v8::Context> context = isolate()->GetCurrentContext();
+    v8::Local<v8::Private> privateKey = MakeHiddenKey(key);
+    return GetHandle()->DeletePrivate(context, privateKey).FromMaybe(false);
+  }
+
   template <typename T>
   bool SetMethod(std::string_view key, const T& callback) {
     auto context = isolate()->GetCurrentContext();
     auto templ = CallbackTraits<T>::CreateTemplate(isolate(), callback);
+    return GetHandle()
+        ->Set(context, MakeKey(key),
+              templ->GetFunction(context).ToLocalChecked())
+        .ToChecked();
+  }
+
+  // Naming the target as a template argument lets the call go straight from
+  // V8 to it, with no callback object in between. See
+  // CreateFunctionTemplate<kTarget>().
+  template <auto kTarget>
+  bool SetMethod(std::string_view key) {
+    auto context = isolate()->GetCurrentContext();
+    auto templ = CreateFunctionTemplate<kTarget>(isolate());
     return GetHandle()
         ->Set(context, MakeKey(key),
               templ->GetFunction(context).ToLocalChecked())
@@ -156,8 +176,8 @@ class Dictionary : public gin::Dictionary {
             [](v8::Local<v8::Name> property_name,
                const v8::PropertyCallbackInfo<v8::Value>& info) {
               AccessorValue<V> acc_value;
-              if (!gin::ConvertFromV8(info.GetIsolate(), info.Data(),
-                                      &acc_value))
+              if (!gin::ConvertFromV8(info.GetIsolate(),
+                                      info.Data().As<v8::Value>(), &acc_value))
                 return;
 
               v8::Local<v8::Value> v8_value;

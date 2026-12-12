@@ -5,14 +5,11 @@
 #include "shell/browser/extensions/electron_component_extension_resource_manager.h"
 
 #include <map>
-#include <string>
 
 #include "base/check.h"
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
-#include "base/json/json_writer.h"
 #include "base/path_service.h"
-#include "base/strings/stringprintf.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "build/chromeos_buildflags.h"
@@ -25,7 +22,6 @@
 #include "extensions/browser/extension_config_map.h"
 #include "extensions/browser/extension_config_map_factory.h"
 #include "extensions/buildflags/buildflags.h"
-#include "extensions/common/constants.h"
 #include "extensions/common/extension_id.h"
 #include "pdf/buildflags.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -47,7 +43,8 @@ ExtensionConfigProvider* GetConfigProvider(const ExtensionId& extension_id,
     return nullptr;
   }
   auto* config_map = ExtensionConfigMapFactory::GetForBrowserContext(context);
-  return config_map ? config_map->GetConfigProvider(extension_id) : nullptr;
+  return config_map ? config_map->GetConfigProviderByExtensionId(extension_id)
+                    : nullptr;
 }
 
 }  // namespace
@@ -133,11 +130,10 @@ bool ElectronComponentExtensionResourceManager::IsComponentExtensionResource(
     int* resource_id) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
-  base::FilePath directory_path = extension_path;
   base::FilePath resources_dir;
   base::FilePath relative_path;
   if (!base::PathService::Get(chrome::DIR_RESOURCES, &resources_dir) ||
-      !resources_dir.AppendRelativePath(directory_path, &relative_path)) {
+      !resources_dir.AppendRelativePath(extension_path, &relative_path)) {
     return false;
   }
   relative_path = relative_path.Append(resource_path);
@@ -168,33 +164,6 @@ ElectronComponentExtensionResourceManager::GetTemplateReplacementsForExtension(
 
   auto it = data_->template_replacements().find(extension_id);
   return it != data_->template_replacements().end() ? &it->second : nullptr;
-}
-
-bool ElectronComponentExtensionResourceManager::
-    IsDynamicComponentExtensionResource(
-        const ExtensionId& extension_id,
-        const std::string& path,
-        content::BrowserContext* context) const {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  return path == kDynamicStringsJsPath &&
-         GetConfigProvider(extension_id, context) != nullptr;
-}
-
-std::string
-ElectronComponentExtensionResourceManager::GetDynamicResourceContent(
-    const ExtensionId& extension_id,
-    const std::string& path,
-    content::BrowserContext* context) const {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  CHECK_EQ(path, kDynamicStringsJsPath);
-  CHECK(context);
-
-  auto* provider = GetConfigProvider(extension_id, context);
-  CHECK(provider);
-
-  base::DictValue dict = provider->GetLoadTimeData(*context);
-  return base::StringPrintf(kDynamicStringsModuleTemplate,
-                            base::WriteJson(dict).value_or("{}").c_str());
 }
 
 void ElectronComponentExtensionResourceManager::LazyInitData() const {

@@ -13,15 +13,16 @@
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 
 #include "base/apple/foundation_util.h"
+#include "base/containers/span.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "base/values.h"
 #include "gin/arguments.h"
 #include "shell/common/gin_converters/image_converter.h"
 #include "shell/common/gin_helper/dictionary.h"
+#include "shell/common/gin_helper/error_thrower.h"
 #include "shell/common/gin_helper/handle.h"
 #include "shell/common/gin_helper/promise.h"
-#include "shell/common/mac_util.h"
 #include "shell/common/node_util.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/size.h"
@@ -134,7 +135,7 @@ NativeImage* NativeImage::CreateMenuSymbol(gin::Arguments* args,
     }
 
     NativeImage* handle =
-        CreateFromPNG(args->isolate(), electron::util::as_byte_span(png_data));
+        CreateFromPNG(args->isolate(), base::apple::NSDataToSpan(png_data));
 
     gfx::Size size = handle->GetSize(1.0);
 
@@ -180,6 +181,7 @@ NativeImage* NativeImage::CreateFromNamedImage(gin::Arguments* args,
         if (!deprecated_warning_issued) {
           deprecated_warning_issued = true;
           util::EmitDeprecationWarning(
+              args->isolate(),
               "createFromNamedImage(name, hslShift) is deprecated, use "
               "createFromNamedImage(name, { hslShift }) instead.");
         }
@@ -264,8 +266,8 @@ NativeImage* NativeImage::CreateFromNamedImage(gin::Arguments* args,
     NSData* png_data = bufferFromNSImage(image);
 
     if (hsl_shift.size() == 3) {
-      auto gfx_image = gfx::Image::CreateFrom1xPNGBytes(
-          electron::util::as_byte_span(png_data));
+      auto gfx_image =
+          gfx::Image::CreateFrom1xPNGBytes(base::apple::NSDataToSpan(png_data));
       color_utils::HSL shift = {safeShift(hsl_shift[0], -1),
                                 safeShift(hsl_shift[1], 0.5),
                                 safeShift(hsl_shift[2], 0.5)};
@@ -275,8 +277,7 @@ NativeImage* NativeImage::CreateFromNamedImage(gin::Arguments* args,
               .AsNSImage());
     }
 
-    return CreateFromPNG(args->isolate(),
-                         electron::util::as_byte_span(png_data));
+    return CreateFromPNG(args->isolate(), base::apple::NSDataToSpan(png_data));
   }
 }
 
@@ -286,6 +287,21 @@ void NativeImage::SetTemplateImage(bool setAsTemplate) {
 
 bool NativeImage::IsTemplateImage() {
   return [image_.AsNSImage() isTemplate];
+}
+
+v8::Local<v8::Value> NativeImage::GetNativeHandle(
+    gin_helper::ErrorThrower thrower) {
+  v8::Isolate* const isolate = thrower.isolate();
+  // Returns an empty handle with an exception pending if the current context
+  // has no Node.js environment to create a Buffer in, as in a sandboxed
+  // preload.
+  if (IsEmpty())
+    return electron::Buffer::Copy(isolate, base::span<const uint8_t>())
+        .FromMaybe(v8::Local<v8::Value>());
+
+  void* ptr = (__bridge void*)image_.AsNSImage();
+  return electron::Buffer::Copy(isolate, base::byte_span_from_ref(ptr))
+      .FromMaybe(v8::Local<v8::Value>());
 }
 
 }  // namespace electron::api

@@ -19,8 +19,11 @@
 #include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
 #include "crypto/hash.h"
+#include "electron/fuses.h"
 #include "shell/common/asar/archive.h"
+#include "shell/common/node_bindings.h"
 #include "shell/common/thread_restrictions.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 
 namespace asar {
 
@@ -30,20 +33,72 @@ using ArchiveMap = std::map<base::FilePath, std::shared_ptr<Archive>>;
 
 const base::FilePath::CharType kAsarExtension[] = FILE_PATH_LITERAL(".asar");
 
-bool IsDirectoryCached(const base::FilePath& path) {
-  static base::NoDestructor<std::map<base::FilePath, bool>>
-      s_is_directory_cache;
-  static base::NoDestructor<base::Lock> lock;
+// Memo of which existing "*.asar" paths are directories.
+// GetOrCreateAsarArchive() also records every path it opens as an archive.
+struct DirectoryCache {
+  std::map<base::FilePath, bool> is_directory;
+  base::Lock lock;
+};
 
-  base::AutoLock auto_lock(*lock);
-  auto& is_directory_cache = *s_is_directory_cache;
+DirectoryCache& GetDirectoryCache() {
+  static base::NoDestructor<DirectoryCache> s_cache;
+  return *s_cache;
+}
 
-  auto it = is_directory_cache.find(path);
-  if (it != is_directory_cache.end()) {
-    return it->second;
+// Whether |path| is the app's own archive in an app that may only load from
+// one. Decided without looking at the disk, so that every process agrees: a
+// directory at this path is then refused when opened, not read in place of
+// the archive. Both spellings are accepted because the module loader asks
+// about the resolved path.
+bool IsRequiredAppArchive(const base::FilePath& path) {
+  if (!electron::fuses::IsOnlyLoadAppFromAsarEnabled())
+    return false;
+  static const base::NoDestructor<std::pair<base::FilePath, base::FilePath>>
+      s_paths([] {
+        electron::ScopedAllowBlockingForElectron allow_blocking;
+        const base::FilePath resources = electron::GetResourcesPath();
+        const base::FilePath name(FILE_PATH_LITERAL("app.asar"));
+        return std::make_pair(
+            resources.Append(name),
+            base::MakeAbsoluteFilePath(resources).Append(name));
+      }());
+  return path == s_paths->first || path == s_paths->second;
+}
+
+// Whether |path| is an existing directory. The answer is memoised only for
+// paths that exist: a "*.asar" path probed before anything is created there
+// (the win32 mkdir wrapper does exactly that) must not be pinned as "not a
+// directory" for the rest of the process.
+bool IsDirectoryCached(const base::FilePath& path, bool* exists = nullptr) {
+  DirectoryCache& cache = GetDirectoryCache();
+
+  {
+    base::AutoLock auto_lock(cache.lock);
+    auto it = cache.is_directory.find(path);
+    if (it != cache.is_directory.end()) {
+      if (exists)
+        *exists = true;
+      return it->second;
+    }
   }
-  electron::ScopedAllowBlockingForElectron allow_blocking;
-  return is_directory_cache[path] = base::DirectoryExists(path);
+  if (IsRequiredAppArchive(path)) {
+    if (exists)
+      *exists = true;
+    return false;
+  }
+  base::File::Info info;
+  bool found;
+  {
+    electron::ScopedAllowBlockingForElectron allow_blocking;
+    found = base::GetFileInfo(path, &info);
+  }
+  if (exists)
+    *exists = found;
+  if (!found)
+    return false;
+  base::AutoLock auto_lock(cache.lock);
+  cache.is_directory.emplace(path, info.is_directory);
+  return info.is_directory;
 }
 
 ArchiveMap& GetArchiveCache() {
@@ -71,6 +126,11 @@ std::shared_ptr<Archive> GetOrCreateAsarArchive(const base::FilePath& path) {
   auto archive = std::make_shared<Archive>(path);
   if (archive->Init()) {
     map.try_emplace(lower, path, archive);
+    // The file just opened is the archive for this path from now on; a
+    // directory swapped in after the open must not be read in its place.
+    DirectoryCache& cache = GetDirectoryCache();
+    base::AutoLock dir_lock(cache.lock);
+    cache.is_directory.insert_or_assign(path, false);
     return archive;
   }
 
@@ -138,6 +198,117 @@ bool GetAsarArchivePath(const base::FilePath& full_path,
     if (component_end == 0)
       return false;
   }
+}
+
+namespace {
+
+constexpr std::string_view kAsarSuffix = ".asar";
+
+bool IsPathSeparator(char c) {
+#if BUILDFLAG(IS_WIN)
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+
+// Whether the path prefix |prefix| (which ends in a "*.asar" component) is an
+// archive file rather than a directory that happens to be named that way.
+// Memoised by string so the steady state is one hash lookup; the underlying
+// directory probe is IsDirectoryCached(), shared with GetAsarArchivePath().
+bool IsArchivePrefix(std::string_view prefix) {
+  static base::NoDestructor<absl::flat_hash_map<std::string, bool>> cache;
+  static base::NoDestructor<base::Lock> lock;
+  {
+    base::AutoLock auto_lock(*lock);
+    auto it = cache->find(prefix);
+    if (it != cache->end())
+      return it->second;
+  }
+#if BUILDFLAG(IS_WIN)
+  const base::FilePath as_path = base::FilePath::FromUTF8Unsafe(prefix);
+#else
+  // A POSIX FilePath is the path's raw bytes, which |prefix| already holds.
+  // On Linux, FromUTF8Unsafe() re-encodes through the C library locale
+  // and returns an empty path for non-ASCII input in the "C" locale.
+  // Node mode never calls setlocale(), so it is always in the "C" locale.
+  const base::FilePath as_path{prefix};
+#endif
+  // Same test GetAsarArchivePath() applies to each candidate component.
+  if (!as_path.BaseName().MatchesExtension(kAsarExtension)) {
+    base::AutoLock auto_lock(*lock);
+    cache->emplace(std::string(prefix), false);
+    return false;
+  }
+  bool exists = false;
+  const bool is_archive = !IsDirectoryCached(as_path, &exists);
+  // Only remember archives backed by something on disk (see
+  // IsDirectoryCached). A directory is left to IsDirectoryCached(), whose
+  // answer changes if an archive is later opened at this path.
+  if (exists && is_archive) {
+    base::AutoLock auto_lock(*lock);
+    cache->emplace(std::string(prefix), is_archive);
+  }
+  return is_archive;
+}
+
+}  // namespace
+
+int FindArchivePrefixLength(std::string_view path, bool require_normalized) {
+  // Trailing separators never change the answer.
+  size_t end = path.size();
+  while (end > 0 && IsPathSeparator(path[end - 1]))
+    --end;
+  path = path.substr(0, end);
+
+  // Pass 1 (purely lexical): if the path both looks like it goes through an
+  // archive and has "."/".."/empty components, hand it back for normalization
+  // before anything touches the disk or the memo with this spelling.
+  if (require_normalized) {
+    bool has_candidate = false;
+    bool needs_normalization = false;
+    size_t component_start = 0;
+    for (size_t i = 0; i <= path.size(); ++i) {
+      if (i != path.size() && !IsPathSeparator(path[i]))
+        continue;
+      const std::string_view component =
+          path.substr(component_start, i - component_start);
+      if (component.empty() ? component_start != 0
+                            : (component == "." || component == ".."))
+        needs_normalization = true;
+      else if (component.size() >= kAsarSuffix.size() &&
+               base::EndsWith(component, kAsarSuffix,
+                              base::CompareCase::INSENSITIVE_ASCII))
+        has_candidate = true;
+      component_start = i + 1;
+    }
+    if (!has_candidate)
+      return kNotInArchive;
+    if (needs_normalization)
+      return kNeedsNormalization;
+  }
+
+  // Pass 2: walk components from the end; the deepest "*.asar" component
+  // that is an archive file (not a directory) wins, as in
+  // GetAsarArchivePath().
+  while (end > 0) {
+    size_t start = end;
+    while (start > 0 && !IsPathSeparator(path[start - 1]))
+      --start;
+    const std::string_view component = path.substr(start, end - start);
+    if (component.size() >= kAsarSuffix.size() &&
+        base::EndsWith(component, kAsarSuffix,
+                       base::CompareCase::INSENSITIVE_ASCII) &&
+        IsArchivePrefix(path.substr(0, end))) {
+      return static_cast<int>(end);
+    }
+    if (start == 0)
+      break;
+    end = start - 1;
+    while (end > 0 && IsPathSeparator(path[end - 1]))
+      --end;
+  }
+  return kNotInArchive;
 }
 
 bool ReadFileToString(const base::FilePath& path, std::string* contents) {

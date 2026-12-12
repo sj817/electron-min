@@ -30,8 +30,8 @@ on Windows).
 **@electron/fuses:** `FuseV1Options.RunAsNode`
 
 The `runAsNode` fuse toggles whether the [`ELECTRON_RUN_AS_NODE`](../api/environment-variables.md)
-environment variable is respected or not. With this fuse disabled, [`child_process.fork`](https://nodejs.org/api/child_process.html#child_processforkmodulepath-args-options) in the main process will not function
-as expected, as it depends on this environment variable to function. Instead, we recommend that you
+environment variable is respected or not. With this fuse disabled, [`child_process.fork`](https://nodejs.org/api/child_process.html#child_processforkmodulepath-args-options) throws,
+as it depends on this environment variable to function. Instead, we recommend that you
 use [Utility Processes](../api/utility-process.md), which work for many use cases where you need a
 standalone Node.js process (e.g. a SQLite server process).
 
@@ -156,7 +156,7 @@ The extra privileges granted to the `file://` protocol by this fuse are incomple
 
 The `wasmTrapHandlers` fuse controls whether V8 will use signal handlers to trap Out of Bounds memory
 access from WebAssembly. The feature works by surrounding the WebAssembly memory with large guard regions
-and then installing a signal handler that traps attempt to access memory in the guard region. The feature
+and then installing a signal handler that traps attempts to access memory in the guard region. The feature
 is only supported on the following 64-bit systems:
 
 * Linux, macOS, Windows - x86_64
@@ -176,6 +176,9 @@ additional processing time needed for these nodes.
 than they ideally should be.
 * This extra code, particularly the compare and branch before every memory reference,
 incurs a significant runtime cost.
+
+The fuse also applies to processes run with `ELECTRON_RUN_AS_NODE`. When it is disabled, those processes
+reject Node.js's `--no-disable-wasm-trap-handler` flag and exit with code 9.
 
 ## How do I flip fuses?
 

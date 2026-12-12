@@ -14,13 +14,13 @@
 #include "base/metrics/field_trial.h"
 #include "components/spellcheck/common/spellcheck_features.h"
 #include "content/public/common/content_features.h"
+#include "content/public/common/content_switch_dependent_feature_overrides.h"
 #include "electron/buildflags/buildflags.h"
 #include "media/base/media_switches.h"
 #include "net/base/features.h"
 #include "printing/buildflags/buildflags.h"
 #include "sandbox/policy/features.h"
 #include "services/network/public/cpp/features.h"
-#include "third_party/blink/public/common/features.h"
 #include "ui/accessibility/ax_features.mojom-features.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -34,6 +34,10 @@
 #if BUILDFLAG(IS_LINUX)
 #include "printing/printing_features.h"
 #include "ui/base/ui_base_features.h"
+#endif
+
+#if BUILDFLAG(IS_WIN)
+#include "ui/views/views_features.h"
 #endif
 
 namespace electron {
@@ -70,13 +74,7 @@ void InitializeFeatureList() {
       // See https://chromium-review.googlesource.com/c/chromium/src/+/6910012
       // Needed until we rework some of our logic and checks to enable this
       // properly.
-      std::string(",") + network::features::kLocalNetworkAccessChecks.name +
-      // See 4803165: Enable suppressing input event dispatch while
-      // paint-holding. Needed to prevent spurious input event handling
-      // failures.
-      // TODO(codebytere): Figure out how to properly wait for paint-hold.
-      std::string(",") +
-      blink::features::kDropInputEventsWhilePaintHolding.name;
+      std::string(",") + network::features::kLocalNetworkAccessChecks.name;
 
 #if BUILDFLAG(IS_WIN)
   // See https://chromium-review.googlesource.com/c/chromium/src/+/7204292
@@ -86,6 +84,12 @@ void InitializeFeatureList() {
   // See https://bit.ly/31yqMJR.: Access is denied. (0x5)
   disable_features +=
       std::string(",") + sandbox::policy::features::kNetworkServiceSandbox.name;
+
+  // Off upstream so Chromium's own Picture-in-Picture windows stay visible in
+  // remote sessions; that also makes setContentProtection(true) a no-op there.
+  enable_features +=
+      std::string(",") +
+      views::features::kAllowWindowCaptureExclusionInRemoteSessions.name;
 #endif
 
 #if BUILDFLAG(ENABLE_PDF_VIEWER)
@@ -115,7 +119,12 @@ void InitializeFeatureList() {
   if (platform_specific_disable_features.size() > 0) {
     disable_features += std::string(",") + platform_specific_disable_features;
   }
-  base::FeatureList::InitInstance(enable_features, disable_features);
+  // Apply the same switch-dependent overrides content's own startup does, so
+  // that e.g. --enable-experimental-web-platform-features enables the same
+  // features in the browser process as Blink does in the renderer.
+  base::FeatureList::InitInstance(
+      enable_features, disable_features,
+      content::GetSwitchDependentFeatureOverrides(*cmd_line));
 }
 
 void InitializeFieldTrials() {

@@ -17,12 +17,15 @@
 #include "electron/electron_version.h"
 #include "gin/object_template_builder.h"
 #include "gin/persistent.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "net/base/net_errors.h"
 #include "net/log/file_net_log_observer.h"
 #include "net/log/net_log_capture_mode.h"
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/net/system_network_context_manager.h"
 #include "shell/common/gin_converters/file_path_converter.h"
 #include "shell/common/gin_helper/dictionary.h"
+#include "shell/common/gin_helper/weak_persistent.h"
 #include "shell/common/gin_helper/wrappable_pointer_tags.h"
 #include "v8/include/cppgc/allocation.h"
 #include "v8/include/v8-cppgc.h"
@@ -143,8 +146,8 @@ v8::Local<v8::Promise> NetLog::StartLogging(base::FilePath log_path,
 
   network_context->CreateNetLogExporter(
       net_log_exporter_.BindNewPipeAndPassReceiver());
-  net_log_exporter_.set_disconnect_handler(
-      base::BindOnce(&NetLog::OnConnectionError, base::Unretained(this)));
+  net_log_exporter_.set_disconnect_handler(base::BindOnce(
+      &NetLog::OnConnectionError, gin_helper::WrapWeakPersistent(this)));
 
   file_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE, base::BindOnce(OpenFileForWriting, log_path),
@@ -178,7 +181,8 @@ void NetLog::StartNetLogAfterCreateFile(net::NetLogCaptureMode capture_mode,
   net_log_exporter_->Start(
       std::move(output_file), std::move(custom_constants), capture_mode,
       net::NetLogFileFormat::kJson, max_file_size,
-      base::BindOnce(&NetLog::NetLogStarted, base::Unretained(this)));
+      base::BindOnce(&NetLog::NetLogStarted,
+                     gin_helper::WrapWeakPersistent(this)));
 }
 
 void NetLog::NetLogStarted(int32_t error) {
@@ -208,14 +212,17 @@ v8::Local<v8::Promise> NetLog::StopLogging(v8::Isolate* const isolate) {
     // Move the net_log_exporter_ into the callback to ensure that the mojo
     // pointer lives long enough to resolve the promise. Moving it into the
     // callback will cause the instance variable to become empty.
+    // If the pipe disconnects the reply is dropped; still settle the promise.
     net_log_exporter_->Stop(
         base::DictValue(),
-        base::BindOnce(
-            [](mojo::Remote<network::mojom::NetLogExporter>,
-               gin_helper::Promise<void> promise, int32_t error) {
-              ResolvePromiseWithNetError(std::move(promise), error);
-            },
-            std::move(net_log_exporter_), std::move(promise)));
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(
+                [](mojo::Remote<network::mojom::NetLogExporter>,
+                   gin_helper::Promise<void> promise, int32_t error) {
+                  ResolvePromiseWithNetError(std::move(promise), error);
+                },
+                std::move(net_log_exporter_), std::move(promise)),
+            static_cast<int32_t>(net::ERR_FAILED)));
   } else {
     promise.RejectWithErrorMessage("No net log in progress");
   }
