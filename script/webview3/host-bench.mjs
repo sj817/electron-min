@@ -107,6 +107,8 @@ try {
   const lifecycle = await client('lifecycle');
   console.log(lifecycle);
   await stop();
+  const readback = await (await start())('readback');
+  await stop();
   const samples = { independent: [], shared: [] };
   for (let i = 0; i < count; i++) {
     for (const key of i % 2 ? ['shared', 'independent'] : ['independent', 'shared']) {
@@ -120,7 +122,9 @@ try {
     count,
     backend: lifecycle.backend,
     resumeMs: median(lifecycle.warm),
-    recreateMs: median(lifecycle.reload)
+    recreateMs: median(lifecycle.reload),
+    resumeReadbackMs: median(readback.warm),
+    recreateReadbackMs: median(readback.reload)
   };
   for (const [key, rows] of Object.entries(samples)) {
     summary[key] = {
@@ -132,7 +136,7 @@ try {
   }
   console.log(summary);
   const output = path.join(root, 'benchmark.json');
-  fs.writeFileSync(output, JSON.stringify({ summary, lifecycle, samples }, null, 2));
+  fs.writeFileSync(output, JSON.stringify({ summary, lifecycle, readback, samples }, null, 2));
   console.log(output);
 } finally {
   await stop();

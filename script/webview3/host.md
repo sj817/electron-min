@@ -61,3 +61,15 @@ node script/webview3/host-bench.mjs ./dist/webview3/v47/runtime/electron.exe 9
 改为按 ID 并发调度后，在本机展开 Chromium 源码期间又跑了 3 轮。独立组与共享组私有内存分别为 456,492 和 203,224 KiB，进程数仍为 12 和 6。恢复和重建的中位数为 3.48 和 350.45 ms。各轮受到后台磁盘活动影响，不能用不同批次的耗时判断调度改动本身的收益。
 
 回归覆盖 Cookie 和 localStorage 隔离、重复打开、不同页面同时加载、沙箱、调试器占用、冻结期间计时器停止、恢复后继续执行、淘汰与重建、渲染器异常退出后其他页面可用、调试会话丢失后的恢复。原生接口对应测试位于 spec/api-web-contents.spec.ts。
+
+### 验证新画面
+
+基准还会在独立用户目录中交替执行 11 对恢复和重建，核对合成器实际输出。两组均在计时内临时关闭后台节流，执行 JS、IPC 和 Canvas 检查，画一个每次颜色不同的矩形，等待两次 requestAnimationFrame，再用 capturePage 截取矩形内部的 8 × 8 区域。只有 Windows 位图中出现本轮预期的 BGRA 值才停止计时。截图读回包含 GPU 同步和复制成本，未测量显示器呈现时间。后台节流在每次采样后恢复。
+
+本机首次运行此项的 11 对截图全部匹配，恢复中位数 15.44 ms，重建 265.49 ms，约快 17.2 倍。首次恢复耗时 115.72 ms。同期仅检查 JS、IPC 和 Canvas 的 15 对中位数为 2.33 与 233.47 ms。三前端的 9 轮中位数为 451,968 与 205,604 KiB，后续前端启动耗时分别为 1,129.74 与 255.98 ms。
+
+加入逐轮原窗口身份及 freeze、resume 事件断言后再测，11 对截图全部匹配，恢复与重建中位数为 16.56 与 329.23 ms。仅检查 JS、IPC 和 Canvas 的中位数为 2.27 与 271.85 ms。独立组与共享组的 9 轮中位数分别为 454,496 与 204,532 KiB，首个前端 1,573.14 与 1,780.38 ms，后续前端 1,490.99 与 379.34 ms。共享的收益主要来自后续打开和复用。
+
+### 原生编译范围
+
+在 Windows x64 上用 Chromium 161.0.8214.0 和 Electron testing.gn 配置验证，保留完整构建选项（is_min_electron_build=false）。从 Ninja 用 `ninja -t commands -s obj/electron/electron_lib/electron_api_web_contents.obj` 提取 GN 的 clang-cl 编译命令，使用已生成的头文件与系统模块，分别指定独立的对象文件和 PDB 路径并去掉 /showIncludes:user。完整的 electron_api_web_contents.cc 已单独编译通过。标准 Siso 依赖图未跑完，尚未链接包含此绑定的 electron.exe。上面所有运行时数字来自官方 Nightly 的 CDP 路径。

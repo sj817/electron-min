@@ -43,6 +43,74 @@ async function open(id) {
   return { ms: performance.now() - start, pid: win.webContents.getOSProcessId(), data };
 }
 
+// Check a fresh compositor readback, not just the renderer's canvas buffer.
+// Each color is used once, so a cached screenshot cannot pass the check.
+async function readback() {
+  const warm = [];
+  const reload = [];
+  let token = 0;
+  const measure = async (id, samples) => {
+    const red = ++token * 7;
+    const start = performance.now();
+    const win = await host.open(id, hidden);
+    const wc = win.webContents;
+    // Hidden windows with paintWhenInitiallyHidden disabled have no surface
+    // until the compositor is activated. Apply the same policy to both arms.
+    wc.backgroundThrottling = false;
+    const { events } = await inspect(win, id);
+    if (id === 'one') {
+      assert.equal(win, one);
+      assert.equal(events.length, 2 * (warm.length + 1));
+      assert.deepEqual(
+        events.slice(-2).map((e) => e.type),
+        ['freeze', 'resume']
+      );
+    } else {
+      assert.equal(events.length, 0);
+    }
+    await wc.executeJavaScript(`(() => {
+      const c = document.querySelector('canvas').getContext('2d');
+      c.fillStyle = 'rgb(${red}, 118, 148)';
+      c.fillRect(16, 16, 64, 64);
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    })()`);
+    const until = performance.now() + 3000;
+    for (;;) {
+      const image = await wc.capturePage({ x: 48, y: 48, width: 8, height: 8 }).catch((error) => {
+        if (!error.message.includes('surface not available') || performance.now() >= until) throw error;
+        return null;
+      });
+      if (!image) {
+        await wait(16);
+        continue;
+      }
+      const pixel = image.toBitmap().subarray(0, 4);
+      // Windows NativeImage bitmaps use BGRA byte order.
+      if (pixel.equals(Buffer.from([148, 118, red, 255]))) break;
+      assert.ok(performance.now() < until, 'Missing compositor update: ' + pixel.toString('hex'));
+      await wait(16);
+    }
+    samples.push(performance.now() - start);
+    wc.backgroundThrottling = true;
+  };
+  const one = await host.open('one', hidden);
+  await inspect(one, 'one');
+  for (let i = 0; i < 11; i++) {
+    await host.close('two');
+    // Capture and navigation can briefly keep the document active.
+    const until = performance.now() + 2000;
+    while (!(await host.park('one'))) {
+      assert.ok(performance.now() < until, 'Cannot park after ' + i + ' readbacks');
+      await wait(16);
+    }
+    await wait(100);
+    if (i % 2) await measure('two', reload);
+    await measure('one', warm);
+    if (!(i % 2)) await measure('two', reload);
+  }
+  return { warm, reload };
+}
+
 async function lifecycle() {
   let release;
   const gate = new Promise((resolve) => {
@@ -162,6 +230,7 @@ app
         let data;
         if (op === 'open') data = await open(id);
         else if (op === 'lifecycle') data = await lifecycle();
+        else if (op === 'readback') data = await readback();
         else if (op === 'metrics') {
           data = app.getAppMetrics().map(({ pid, type, memory }) => ({
             pid,
