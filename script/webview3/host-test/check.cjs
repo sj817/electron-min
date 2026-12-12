@@ -220,7 +220,7 @@ app
   .whenReady()
   .then(async () => {
     if (!process.send) throw new Error('Use the host benchmark runner');
-    host = new ViewHost(apps, { capacity: 1, allowDebugger: true });
+    host = new ViewHost(apps, { capacity: 1, allowDebugger: process.env.WV3_REQUIRE_NATIVE !== '1' });
     process.on('message', async ({ op, id }) => {
       try {
         if (op === 'exit') {

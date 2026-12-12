@@ -105,6 +105,7 @@ try {
   const client = await start();
   console.log(versions);
   const lifecycle = await client('lifecycle');
+  if (process.env.WV3_REQUIRE_NATIVE === '1') assert.equal(lifecycle.backend, 'native');
   console.log(lifecycle);
   await stop();
   const readback = await (await start())('readback');

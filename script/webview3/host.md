@@ -70,6 +70,18 @@ node script/webview3/host-bench.mjs ./dist/webview3/v47/runtime/electron.exe 9
 
 加入逐轮原窗口身份及 freeze、resume 事件断言后再测，11 对截图全部匹配，恢复与重建中位数为 16.56 与 329.23 ms。仅检查 JS、IPC 和 Canvas 的中位数为 2.27 与 271.85 ms。独立组与共享组的 9 轮中位数分别为 454,496 与 204,532 KiB，首个前端 1,573.14 与 1,780.38 ms，后续前端 1,490.99 与 379.34 ms。共享的收益主要来自后续打开和复用。
 
-### 原生编译范围
+### 自编译 Electron 47.0.0-webview3.1
 
-在 Windows x64 上用 Chromium 161.0.8214.0 和 Electron testing.gn 配置验证，保留完整构建选项（is_min_electron_build=false）。从 Ninja 用 `ninja -t commands -s obj/electron/electron_lib/electron_api_web_contents.obj` 提取 GN 的 clang-cl 编译命令，使用已生成的头文件与系统模块，分别指定独立的对象文件和 PDB 路径并去掉 /showIncludes:user。完整的 electron_api_web_contents.cc 已单独编译通过。标准 Siso 依赖图未跑完，尚未链接包含此绑定的 electron.exe。上面所有运行时数字来自官方 Nightly 的 CDP 路径。
+2026-12-12 在 Windows x64 上以 Chromium 161.0.8214.0 编译并链接 Electron。使用 testing.gn，target_cpu="x64"，symbol_level=0，is_min_electron_build=false，use_remoteexec=false，generate_chromium_licenses=true。构建目标为 electron 和 electron:electron_dist_zip。测试配置保留 DCHECK，不能直接拿它的大小或性能代表正式优化构建。完整清单为 5,899,425 字节。ZIP 为 217,679,484 字节，解压后 72 个文件共 542,407,743 字节。ZIP 的 SHA-256 为 `0cc0a9573e7c8373782d50e84d9b36e87c8e863d0cd868f39b4202a8c09a2298`。
+
+首次宿主测试发现 BrowserWindow.hide() 通过 WasOccluded 通知 Chromium。修复后，窗口确实隐藏时允许冻结，仍拒绝冻结仅被遮挡的可见窗口。4 条冻结用例及 11 条后台节流相关用例通过。打包探针验证了预加载、隔离、IPC、Canvas、截图、PDF、WebAssembly 和 WebRTC 接口存在性。
+
+从新 ZIP 解压后，设置以下变量可禁止 CDP 回退并断言报告中 backend 为 native。
+
+```powershell
+$env:WV3_REQUIRE_NATIVE = '1'
+node script/webview3/host-bench.mjs ./dist/webview3/native/runtime/electron.exe 5
+Remove-Item Env:WV3_REQUIRE_NATIVE
+```
+
+该轮 5 对独立实例与共享宿主的私有内存中位数为 525,672 与 244,984 KiB，进程数为 12 与 6。后续前端 3,518.18 与 672.61 ms。恢复和重建的 JS 检查分别为 3.85 和 557.04 ms，截图检查分别为 34.47 和 853.69 ms。首个前端在这批为 3,583 与 2,419 ms，之前从构建目录运行的 3 轮却为 1,984 与 4,461 ms，未证明首启有稳定提升。上述收益只适用于相同自编译版内的宿主与页面复用对照。

@@ -3930,10 +3930,15 @@ bool WebContents::GetBackgroundThrottling() const {
 
 bool WebContents::SetPageFrozen(bool frozen) {
   auto* contents = web_contents();
-  // Chromium automatically thaws visible pages and forbids calling this API
-  // on them. An occluded window can become visible without an explicit show.
-  if (!contents || contents->GetVisibility() != content::Visibility::HIDDEN ||
-      contents->IsCrashed()) {
+  if (!contents || contents->IsCrashed())
+    return false;
+  // BrowserWindow::OnWindowHide uses WasOccluded, even for an explicit
+  // hide(). Distinguish that case from a visible window covered by another.
+  const auto visibility = contents->GetVisibility();
+  if (visibility == content::Visibility::VISIBLE ||
+      (visibility == content::Visibility::OCCLUDED &&
+       (!native_lifecycle_->owner_window_ ||
+        native_lifecycle_->owner_window_->IsVisible()))) {
     return false;
   }
   // Capture, PiP and initially hidden windows may still need compositor

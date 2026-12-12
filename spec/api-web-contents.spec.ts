@@ -6458,6 +6458,18 @@ describe('webContents module', { retry: 0 }, () => {
       expect(w.webContents.setPageFrozen(true)).toBe(false);
       expect(w.webContents.setPageFrozen(false)).toBe(false);
     });
+
+    it('freezes after explicitly hiding a previously visible window', async () => {
+      const w = await hiddenPage();
+      w.show();
+      await waitUntil(() => w.isVisible());
+      w.hide();
+      await waitUntil(() => !w.isVisible());
+      expect(w.webContents.setPageFrozen(true)).toBe(true);
+      expect(w.webContents.setPageFrozen(false)).toBe(true);
+      await waitUntil(async () => (await w.webContents.executeJavaScript('window.transitions.length')) === 2);
+      expect(await w.webContents.executeJavaScript('window.transitions')).toEqual(['freeze', 'resume']);
+    });
   });
 
   describe('setBackgroundThrottling()', () => {
