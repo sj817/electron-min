@@ -80,8 +80,8 @@
 #include <dlfcn.h>
 
 #include "base/environment.h"
-#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "device/bluetooth/bluetooth_adapter_factory.h"
 #include "device/bluetooth/dbus/bluez_dbus_manager.h"
 #include "device/bluetooth/dbus/dbus_bluez_manager_wrapper_linux.h"
@@ -525,10 +525,8 @@ void ElectronBrowserMainParts::PostDestroyThreads() {
   extensions_browser_client_.reset();
   extensions::ExtensionsBrowserClient::Set(nullptr);
 #endif
-#if BUILDFLAG(IS_LINUX)
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MIN_ELECTRON)
   device::BluetoothAdapterFactory::Shutdown();
-#endif
   bluez::DBusBluezManagerWrapperLinux::Shutdown();
 #endif
   fake_browser_process_->PostDestroyThreads();
@@ -693,8 +691,10 @@ void ElectronBrowserMainParts::PostCreateMainMessageLoop() {
   dbus_thread_linux::Initialize(
       base::BindRepeating(&ElectronBrowserMainParts::ExitOnSessionLoss));
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   if (!bluez::BluezDBusManager::IsInitialized())
     bluez::DBusBluezManagerWrapperLinux::Initialize();
+#endif
 #endif
 #if BUILDFLAG(IS_MAC)
   std::string app_name = electron::Browser::Get()->GetName();

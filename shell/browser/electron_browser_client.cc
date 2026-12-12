@@ -91,36 +91,38 @@
 #include "services/network/public/cpp/web_sandbox_flags.h"
 #include "shell/app/electron_crash_reporter_client.h"
 #include "shell/browser/api/electron_api_app.h"
+#include "shell/browser/api/electron_api_crash_reporter.h"
 #include "shell/browser/api/electron_api_protocol.h"
 #include "shell/browser/api/electron_api_web_contents.h"
 #include "shell/browser/api/electron_api_web_request.h"
 #if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/badging/badge_manager.h"
-#endif
-#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/bluetooth/electron_bluetooth_delegate.h"
-#include "shell/browser/hid/electron_hid_delegate.h"
-#include "shell/browser/media/media_capture_devices_dispatcher.h"
-#include "shell/browser/serial/electron_serial_delegate.h"
-#include "shell/browser/ui/devtools_manager_delegate.h"
-#include "shell/browser/usb/electron_usb_delegate.h"
-#include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
-#include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
 #endif
 #include "shell/browser/child_web_contents_tracker.h"
 #include "shell/browser/electron_api_ipc_handler_impl.h"
 #include "shell/browser/electron_api_sw_ipc_handler_impl.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/electron_autofill_driver_factory.h"
+#endif
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/electron_browser_main_parts.h"
 #include "shell/browser/electron_child_process_host_flags.h"
 #include "shell/browser/electron_navigation_throttle.h"
-#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/browser/electron_plugin_info_host_impl.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/electron_speech_recognition_manager_delegate.h"
 #endif
 #include "shell/browser/electron_web_contents_utility_handler_impl.h"
 #include "shell/browser/font_defaults.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/hid/electron_hid_delegate.h"
+#endif
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/login_handler.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/media/media_capture_devices_dispatcher.h"
+#endif
 #include "shell/browser/native_window.h"
 #include "shell/browser/net/network_context_service.h"
 #include "shell/browser/net/network_context_service_factory.h"
@@ -134,10 +136,21 @@
 #include "shell/browser/preload_script.h"
 #include "shell/browser/protocol_registry.h"
 #include "shell/browser/renderer_startup_data.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/serial/electron_serial_delegate.h"
+#endif
 #include "shell/browser/session_preferences.h"
 #include "shell/browser/tracing/electron_tracing_delegate.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/ui/devtools_manager_delegate.h"
+#include "shell/browser/usb/electron_usb_delegate.h"
+#endif
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_contents_preferences.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
+#include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
+#endif
 #include "shell/browser/window_list.h"
 #include "shell/common/api/api.mojom.h"
 #include "shell/common/application_info.h"
