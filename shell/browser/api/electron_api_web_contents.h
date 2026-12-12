@@ -213,6 +213,7 @@ class WebContents final : public gin::Wrappable<WebContents>,
   bool GetBackgroundThrottling() const override;
 
   void SetBackgroundThrottling(bool allowed);
+  bool SetPageFrozen(bool frozen);
   std::string GetColorScheme() const;
   void SetColorScheme(gin::Arguments* args);
   const std::optional<blink::mojom::PreferredColorScheme>&

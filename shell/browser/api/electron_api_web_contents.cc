@@ -3928,7 +3928,33 @@ bool WebContents::GetBackgroundThrottling() const {
   return background_throttling_;
 }
 
+bool WebContents::SetPageFrozen(bool frozen) {
+  auto* contents = web_contents();
+  // Chromium automatically thaws visible pages and forbids calling this API
+  // on them. An occluded window can become visible without an explicit show.
+  if (!contents || contents->GetVisibility() != content::Visibility::HIDDEN ||
+      contents->IsCrashed()) {
+    return false;
+  }
+  // Capture, PiP and initially hidden windows may still need compositor
+  // frames. Always allow an explicit thaw of a previously frozen hidden page.
+  if (frozen) {
+    auto* impl = static_cast<content::WebContentsImpl*>(contents);
+    if (!background_throttling_ || contents->IsLoading() ||
+        contents->IsCurrentlyAudible() || contents->IsBeingCaptured() ||
+        impl->GetPageVisibilityState() !=
+            content::PageVisibilityState::kHidden) {
+      return false;
+    }
+  }
+  contents->SetPageFrozen(frozen);
+  return true;
+}
+
 void WebContents::SetBackgroundThrottling(bool allowed) {
+  // Restore the page scheduler before forcing a hidden renderer visible.
+  if (!allowed && background_throttling_)
+    SetPageFrozen(false);
   background_throttling_ = allowed;
 
   if (native_lifecycle_->owner_window_) {
@@ -6676,6 +6702,7 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
           "getBackgroundThrottling")
       .SetMethod<&WebContents::SetBackgroundThrottling>(
           "setBackgroundThrottling")
+      .SetMethod<&WebContents::SetPageFrozen>("setPageFrozen")
       .SetProperty<&WebContents::GetBackgroundThrottling,
                    &WebContents::SetBackgroundThrottling>(
           "backgroundThrottling")

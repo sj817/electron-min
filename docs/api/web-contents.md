@@ -3585,6 +3585,22 @@ changes:
 Controls whether or not this WebContents will throttle animations and timers
 when the page becomes backgrounded. This also affects the Page Visibility API.
 
+#### `contents.setPageFrozen(frozen)`
+
+* `frozen` boolean
+
+Returns `boolean` indicating whether the browser accepted the request.
+The renderer applies the change asynchronously. A frozen page suspends
+freezable tasks such as JavaScript timers while retaining its document.
+Showing the page or disabling background throttling resumes it.
+
+Only explicitly hidden, live pages are eligible. Freezing also requires
+background throttling, a completed load, no audible playback and no ongoing
+painting requirement such as capture or picture-in-picture. Call this only
+for pages the application knows can pause. Background work such as a call,
+recording or synchronization can still depend on timers. Resume the page
+before waiting for JavaScript work or IPC replies.
+
 #### `contents.getColorScheme()`
 
 <!--
