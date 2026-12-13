@@ -613,7 +613,10 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   content::WebUIControllerFactory::RegisterFactory(
       ElectronWebUIControllerFactory::GetInstance());
 
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS) || BUILDFLAG(IS_LINUX)
   auto* command_line = base::CommandLine::ForCurrentProcess();
+#endif
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   if (command_line->HasSwitch(switches::kRemoteDebuggingPipe)) {
     // --remote-debugging-pipe
     auto on_disconnect = base::BindOnce([]() {
@@ -626,6 +629,7 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
     // --remote-debugging-port
     DevToolsManagerDelegate::StartHttpHandler();
   }
+#endif
 
 #if BUILDFLAG(IS_LINUX)
   // Read by media/audio/pulse in this process and inherited by the audio

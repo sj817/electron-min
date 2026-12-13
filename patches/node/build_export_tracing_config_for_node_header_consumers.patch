@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WebView3 maintainers <webview3@localhost>
+Subject: build: make Node tools independent of Inspector dependencies
+
+With Inspector disabled, node_mksnapshot and Electron's code cache tools
+lose the indirect Perfetto include paths used by node_internals.h.
+Export V8's tracing config together with the Node headers. On Windows,
+link the certificate store functions used by crypto_context.cc directly.
+
+diff --git a/unofficial.gni b/unofficial.gni
+index 8ccbddbb1d1b2f4107e1b45753854454ed3791f7..4d000f6b3b4c0800441f5d465f23bfc464757ed5 100644
+--- a/unofficial.gni
++++ b/unofficial.gni
+@@ -182,11 +182,12 @@ template("node_gn_build") {
+   source_set("libnode") {
+     configs += [
+       ":node_internal_config",
+-      "$node_v8_path:v8_tracing_config",
+       "//build/config/compiler:no_exit_time_destructors"
+     ]
+     public_configs = [
+       ":node_external_config",
++      # node_internals.h exposes tracing headers even without Inspector.
++      "$node_v8_path:v8_tracing_config",
+       "deps/googletest:googletest_config",
+       ":zstd_include_config"
+     ]
+@@ -244,5 +245,8 @@ template("node_gn_build") {
+     if (is_win) {
+       libs = [ "psapi.lib" ]
++      if (node_use_openssl) {
++        libs += [ "crypt32.lib" ]
++      }
+     }
+     if (is_mac) {
+       frameworks = [

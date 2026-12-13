@@ -231,6 +231,36 @@ template("electron_extra_paks") {
       "//content/browser/resources",
       "//ui/resources:ui_lottie_resources_grd",
     ]
+    if (!enable_electron_devtools && !is_min_electron_build) {
+      sources -= [
+        "$root_gen_dir/components/autofill_and_password_manager_internals_resources.pak",
+        "$root_gen_dir/components/chrome_urls_resources.pak",
+        "$root_gen_dir/components/crashes_resources.pak",
+        "$root_gen_dir/components/flags_ui_resources.pak",
+        "$root_gen_dir/components/gcm_internals_resources.pak",
+        "$root_gen_dir/components/internal_debug_pages_disabled_resources.pak",
+        "$root_gen_dir/components/net_export_resources.pak",
+        "$root_gen_dir/components/ntp_tiles_internals_resources.pak",
+        "$root_gen_dir/components/signin_internals_resources.pak",
+        "$root_gen_dir/components/translate_internals_resources.pak",
+        "$root_gen_dir/components/ukm_resources.pak",
+        "$root_gen_dir/components/user_actions_ui_resources.pak",
+        "$root_gen_dir/components/version_ui_resources.pak",
+        "$root_gen_dir/content/browser/devtools/devtools_resources.pak",
+        "$root_gen_dir/content/histograms_resources.pak",
+        "$root_gen_dir/content/indexed_db_resources.pak",
+        "$root_gen_dir/content/quota_internals_resources.pak",
+        "$root_gen_dir/content/service_worker_resources.pak",
+        "$root_gen_dir/content/traces_internals_resources.pak",
+        "$root_gen_dir/third_party/blink/public/resources/inspector_overlay_resources.pak",
+      ]
+      deps -= [
+        "//components/ntp_tiles/webui/resources",
+        "//components/ukm/debug:resources",
+        "//content/browser/devtools:devtools_resources",
+        "//third_party/blink/public:devtools_inspector_resources",
+      ]
+    }
     if (enable_pdf_viewer) {
       sources += [ "$root_gen_dir/chrome/pdf_resources.pak" ]
       deps += [ "//chrome/browser/resources/pdf:resources" ]
@@ -349,6 +379,11 @@ template("electron_paks") {
       "//ui/strings:ax_strings",
       "//ui/strings:ui_strings",
     ]
+    if (!enable_electron_extensions) {
+      source_patterns -=
+          [ "${root_gen_dir}/extensions/strings/extensions_strings_" ]
+      deps -= [ "//extensions/strings" ]
+    }
     if (defined(invoker.deps)) {
       deps += invoker.deps
     }

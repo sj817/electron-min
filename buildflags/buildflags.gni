@@ -6,6 +6,9 @@ declare_args() {
   # Selects the strict first-pass min-electron dependency allowlist.
   is_min_electron_build = false
 
+  # Ship the DevTools frontend and expose local and remote debugging.
+  enable_electron_devtools = true
+
   enable_pdf_viewer = true
 
   # Enable Chrome extensions support.

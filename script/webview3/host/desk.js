@@ -25,8 +25,8 @@ document.addEventListener('resume', () => {
   state.textContent = '已从冻结状态恢复';
   refresh();
 });
-refresh().then(({ id, chrome }) => {
-  el('version').textContent = 'Chromium ' + chrome;
+refresh().then(({ id, chrome, engine }) => {
+  el('version').textContent = engine + ' · Chromium ' + chrome;
   for (const button of document.querySelectorAll('button')) {
     if (button.dataset.id === id) {
       button.setAttribute('aria-current', 'page');

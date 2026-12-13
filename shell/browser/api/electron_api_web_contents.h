@@ -294,11 +294,13 @@ class WebContents final : public gin::Wrappable<WebContents>,
   // 'web-contents-created'.
   void InitializeJS(v8::Isolate* isolate);
 
+#if BUILDFLAG(ENABLE_PRINTING)
   void Print(gin::Arguments* args);
   // Print current page as PDF. Static (with the WebContents as holder) so
   // that a destroyed WebContents gets a rejection rather than a throw.
   static v8::Local<v8::Promise> PrintToPDF(gin::Arguments* args);
   static v8::Local<v8::Promise> GetPrintersAsync(v8::Isolate* isolate);
+#endif
 
   void SetNextChildWebPreferences(const gin_helper::Dictionary);
 
@@ -946,7 +948,7 @@ class WebContents final : public gin::Wrappable<WebContents>,
   bool console_message_observed_ = false;
 
   // Whether to enable devtools.
-  bool enable_devtools_ = true;
+  bool enable_devtools_ = BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS);
 
   // Observers of this WebContents.
   base::ObserverList<ExtendedWebContentsObserver,

@@ -142,10 +142,17 @@ async function lifecycle() {
   wc.backgroundThrottling = false;
   assert.equal(await host.park('one'), false);
   wc.backgroundThrottling = true;
-  wc.debugger.attach();
-  assert.equal(await host.park('one'), false);
-  assert.ok(wc.debugger.isAttached());
-  wc.debugger.detach();
+  if (process.env.WV3_REQUIRE_NO_DEBUG === '1') {
+    assert.throws(() => wc.debugger.attach(), /Debugging is disabled in this build/);
+    assert.equal(wc.debugger.isAttached(), false);
+    wc.openDevTools({ activate: false });
+    assert.equal(wc.isDevToolsOpened(), false);
+  } else {
+    wc.debugger.attach();
+    assert.equal(await host.park('one'), false);
+    assert.ok(wc.debugger.isAttached());
+    wc.debugger.detach();
+  }
   await wait(2300);
   const before = await inspect(a, 'one');
   assert.ok(before.ticks > first.ticks, 'Hidden timer did not run before freeze');

@@ -1,5 +1,7 @@
 # WebView3 共享运行时实验
 
+最新的 [Windows x64 Release 构建说明](release.md)记录了从源码编译的无调试版本及其功能边界。下文的 Electron 45 和 Nightly 数字仅适用于早期共享启动器实验。
+
 第二阶段的[共享进程与页面冻结](host.md)使用 Electron 47 Nightly 验证多个受信前端共用浏览器和 GPU 进程，同时保留独立的渲染器与存储分区。下面是第一阶段的文件共享实验。
 
 WebView3 是这里的项目代号。Windows x64 启动器使用完整的 Electron 发行包，在同一用户的 NTFS 卷上共享引擎文件。应用各自拥有主进程、渲染进程和 app.asar。请为不同应用设置不同的 package.json name 和 productName，避免 Electron 的默认用户数据目录重名。
@@ -32,7 +34,7 @@ WebView3 是这里的项目代号。Windows x64 启动器使用完整的 Electro
 - 自建 GitHub Releases 时用 `-Runtime ./my-runtime.json` 指定与 runtime.json 相同结构的锁定文件。标签为 `v<version>`，资产名为 `electron-v<version>-win32-x64.zip`，解压布局须兼容 Electron。核对可信来源的字节数与 SHA-256 后重新编译。启动器内嵌两个摘要，不跟随 latest。
 - 缓存位于 `%LOCALAPPDATA%\WebView3\win-x64\<运行时摘要>`。准备过程对同一运行时加文件锁，校验下载包和应用，临时目录准备完成后重命名。runtime 子目录保存公共文件，每个应用摘要目录通过硬链接复用这些文件，并用 WebView3App.exe 启动打包模式。已安装的应用可以直接运行这个文件，跳过启动器检查。
 - 热启动只比对清单、文件长度和修改时间，可检测常规损坏。缓存目录属于当前用户的信任范围。它不能防止有同一用户写权限的进程恶意替换缓存。共享文件禁止原地改写，包括图标、签名、fuses 和引擎自更新。不同版本并存，旧版本没有自动回收。启动器创建子进程后退出，不代理其退出码。
-- 交付包是未签名实验版本。正式分发还需签名、发布方身份验证、更新与卸载策略。此分支的 min-electron 属于旧实验，WebView3 未启用它。当前实测使用官方预编译二进制，未从合并后的 main 编译 Chromium。
+- 交付包尚未签名。发布前还需明确签名、更新与卸载策略。此分支的 min-electron 属于旧实验，WebView3 未启用它。下文第一阶段的数据来自官方预编译二进制。自编译的 WebView3 47 可通过 `-ReleaseManifest` 从本地 ZIP 安装，参见[正式版与离线分发](release.md)。
 
 ## 复测
 

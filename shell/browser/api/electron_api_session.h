@@ -156,7 +156,9 @@ class Session final : public gin::Wrappable<Session>,
   v8::Local<v8::Promise> ClearSharedDictionaryCacheForIsolationKey(
       const gin_helper::Dictionary& options);
   api::Cookies* Cookies(v8::Isolate* isolate);
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   api::Extensions* Extensions(v8::Isolate* isolate);
+#endif
   api::Protocol* Protocol();
   api::ServiceWorkerContext* ServiceWorkerContext();
   WebRequest* WebRequest(v8::Isolate* isolate);
@@ -208,7 +210,9 @@ class Session final : public gin::Wrappable<Session>,
                                      gin::Arguments* args);
 
   cppgc::Member<api::Cookies> cookies_;
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   cppgc::Member<api::Extensions> extensions_;
+#endif
   cppgc::Member<api::Protocol> protocol_;
   cppgc::Member<api::NetLog> net_log_;
   cppgc::Member<api::ServiceWorkerContext> service_worker_context_;

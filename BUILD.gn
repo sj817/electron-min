@@ -440,10 +440,14 @@ grit("resources") {
     grit_flags += [ "--translate-genders" ]
   }
 
-  deps = [
-    ":copy_shell_devtools_discovery_page",
-    ":electron_resource_ids",
-  ]
+  deps = [ ":electron_resource_ids" ]
+  if (enable_electron_devtools) {
+    grit_flags += [
+      "-D",
+      "enable_electron_devtools",
+    ]
+    deps += [ ":copy_shell_devtools_discovery_page" ]
+  }
 
   output_dir = "$target_gen_dir"
 }
@@ -516,6 +520,9 @@ action("electron_fuses") {
   ]
 
   args = rebase_path(outputs)
+  if (!node_enable_inspector) {
+    args += [ "--no-node-inspector" ]
+  }
 }
 
 action("electron_generate_node_defines") {
@@ -1009,6 +1016,8 @@ source_set("electron_lib") {
 
   if (enable_printing) {
     sources += [
+      "shell/browser/api/electron_api_printing.cc",
+      "shell/browser/api/electron_api_printing.h",
       "shell/browser/printing/print_to_pdf.cc",
       "shell/browser/printing/print_to_pdf.h",
       "shell/browser/printing/print_view_manager_electron.cc",

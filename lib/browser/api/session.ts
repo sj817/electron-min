@@ -58,34 +58,36 @@ Session.prototype.setPreloads = function (preloads) {
     });
 };
 
-Session.prototype.getAllExtensions = deprecate.moveAPI(
-  function (this: Electron.Session) {
-    return this.extensions.getAllExtensions();
-  },
-  'session.getAllExtensions',
-  'session.extensions.getAllExtensions'
-);
-Session.prototype.getExtension = deprecate.moveAPI(
-  function (this: Electron.Session, extensionId) {
-    return this.extensions.getExtension(extensionId);
-  },
-  'session.getExtension',
-  'session.extensions.getExtension'
-);
-Session.prototype.loadExtension = deprecate.moveAPI(
-  function (this: Electron.Session, path, options) {
-    return this.extensions.loadExtension(path, options);
-  },
-  'session.loadExtension',
-  'session.extensions.loadExtension'
-);
-Session.prototype.removeExtension = deprecate.moveAPI(
-  function (this: Electron.Session, extensionId) {
-    return this.extensions.removeExtension(extensionId);
-  },
-  'session.removeExtension',
-  'session.extensions.removeExtension'
-);
+if (process._linkedBinding('electron_common_features').isExtensionsEnabled()) {
+  Session.prototype.getAllExtensions = deprecate.moveAPI(
+    function (this: Electron.Session) {
+      return this.extensions.getAllExtensions();
+    },
+    'session.getAllExtensions',
+    'session.extensions.getAllExtensions'
+  );
+  Session.prototype.getExtension = deprecate.moveAPI(
+    function (this: Electron.Session, extensionId) {
+      return this.extensions.getExtension(extensionId);
+    },
+    'session.getExtension',
+    'session.extensions.getExtension'
+  );
+  Session.prototype.loadExtension = deprecate.moveAPI(
+    function (this: Electron.Session, path, options) {
+      return this.extensions.loadExtension(path, options);
+    },
+    'session.loadExtension',
+    'session.extensions.loadExtension'
+  );
+  Session.prototype.removeExtension = deprecate.moveAPI(
+    function (this: Electron.Session, extensionId) {
+      return this.extensions.removeExtension(extensionId);
+    },
+    'session.removeExtension',
+    'session.extensions.removeExtension'
+  );
+}
 
 Session.prototype.registerLocalAIHandler = function (handler: UtilityProcess | null) {
   // We need to unwrap the userland `ForkUtilityProcess` object and get the underlying

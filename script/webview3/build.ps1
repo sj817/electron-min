@@ -1,18 +1,34 @@
 # Build a Windows x64 launcher for a self-contained Electron application.
+[CmdletBinding(DefaultParameterSetName='GitHub')]
 param(
   [Parameter(Mandatory)][string]$App,
   [Parameter(Mandatory)][string]$Out,
+  [Parameter(ParameterSetName='GitHub')]
   [string]$Runtime = "$PSScriptRoot/runtime.json",
+  [Parameter(Mandatory,ParameterSetName='Local')][string]$ReleaseManifest,
   [string]$Asar = "$PSScriptRoot/../../node_modules/@electron/asar/bin/asar.mjs",
   [switch]$TestBuild,
   [switch]$CompactRuntime
 )
 $ErrorActionPreference = 'Stop'
-$pin = Get-Content -LiteralPath $Runtime -Raw | ConvertFrom-Json
-if ($pin.repository -cnotmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$' -or
-    $pin.version -cnotmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$' -or
+if ($PSCmdlet.ParameterSetName -eq 'Local') {
+  # An unpublished engine can only come from runtime.zip or the local cache.
+  $manifest = Get-Content -LiteralPath $ReleaseManifest -Raw | ConvertFrom-Json
+  $pin = @{
+    version = $manifest.version
+    size = $manifest.runtime.zipBytes
+    sha256 = $manifest.runtime.sha256
+  }
+  $url = ''
+} else {
+  $pin = Get-Content -LiteralPath $Runtime -Raw | ConvertFrom-Json
+  if ($pin.repository -cnotmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$') { throw 'Invalid GitHub repository' }
+  $asset = "electron-v$($pin.version)-win32-x64.zip"
+  $url = "https://github.com/$($pin.repository)/releases/download/v$($pin.version)/$asset"
+}
+if ($pin.version -cnotmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$' -or
     $pin.sha256 -cnotmatch '^[0-9a-f]{64}$' -or [long]$pin.size -le 0) {
-  throw 'Invalid pinned GitHub release'
+  throw 'Invalid runtime pin'
 }
 $App = (Resolve-Path -LiteralPath $App).Path
 $Out = [IO.Path]::GetFullPath($Out)
@@ -25,8 +41,6 @@ $asarFile = "$Out/app.asar"
 node $Asar pack $App $asarFile
 if ($LASTEXITCODE) { throw 'ASAR packaging failed' }
 $hash = (Get-FileHash -LiteralPath $asarFile -Algorithm SHA256).Hash.ToLowerInvariant()
-$asset = "electron-v$($pin.version)-win32-x64.zip"
-$url = "https://github.com/$($pin.repository)/releases/download/v$($pin.version)/$asset"
 $build = Join-Path $Out 'obj'
 $null = New-Item -ItemType Directory -Force -Path $build
 @"

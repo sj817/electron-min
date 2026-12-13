@@ -1,0 +1,35 @@
+# Windows x64 WebView3 runtime.
+import("//electron/build/args/release.gn")
+
+target_cpu = "x64"
+override_electron_version = "47.0.0-webview3.2"
+is_min_electron_build = false
+is_debug = false
+dcheck_always_on = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+v8_enable_debugging_features = false
+enable_electron_devtools = false
+node_enable_inspector = false
+chrome_pgo_phase = 2
+use_thin_lto = true
+use_remoteexec = false
+generate_chromium_licenses = true
+
+# WebRequest uses Chromium's URL patterns, resource types and frame IDs.
+# Omit the extension system, PDFium, preview and printing.
+enable_electron_extensions = false
+enable_pdf_viewer = false
+enable_pdf = false
+enable_pdf_ink2 = false
+enable_printing = false
+enable_print_preview = false
+
+# Browser profile and account integration do not belong in the embedder.
+use_official_google_api_keys = false
+enable_bound_session_credentials = false
+enable_webui_ntp = false
+enable_webui_bookmarks = false
+enable_webui_downloads = false
+enable_webui_history = false

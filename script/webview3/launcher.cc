@@ -216,6 +216,8 @@ void Install(const Path& runtime, const Path& stage, const Path& source) {
   if (fs::exists(offline)) {
     zip = offline;
   } else {
+    Check(kUrl[0] != L'\0',
+          "Place runtime.zip next to WebView3.exe for the first installation");
     Run(Path(system) / L"curl.exe",
         L"-q -fsSL --proto =https --proto-redir =https --retry 2 "
         L"--connect-timeout 20 --max-time 600 --max-filesize " +

@@ -25,6 +25,7 @@
 #include "content/public/browser/devtools_socket_factory.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_switches.h"
+#include "electron/buildflags/buildflags.h"
 #include "electron/grit/electron_resources.h"
 #include "net/base/net_errors.h"
 #include "net/socket/stream_socket.h"
@@ -436,16 +437,20 @@ DevToolsManagerDelegate::CreateNewTarget(const GURL& url,
 }
 
 std::string DevToolsManagerDelegate::GetDiscoveryPageHTML() {
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   return ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
       IDR_CONTENT_SHELL_DEVTOOLS_DISCOVERY_PAGE);
+#else
+  return {};
+#endif
 }
 
 bool DevToolsManagerDelegate::HasBundledFrontendResources() {
-  return true;
+  return BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS);
 }
 
 bool DevToolsManagerDelegate::ShouldUseBundledFrontendResources() {
-  return true;
+  return BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS);
 }
 
 content::BrowserContext* DevToolsManagerDelegate::GetDefaultBrowserContext() {

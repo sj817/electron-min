@@ -1,13 +1,21 @@
-# Verify an isolated install against every member of the pinned Nightly ZIP.
+# Verify an isolated install against every member of the pinned runtime ZIP.
 param(
   [Parameter(Mandatory)][string]$Zip,
-  [string]$Asar = "$PSScriptRoot/../../node_modules/@electron/asar/bin/asar.mjs"
+  [string]$Asar = "$PSScriptRoot/../../node_modules/@electron/asar/bin/asar.mjs",
+  [string]$ReleaseManifest
 )
 $ErrorActionPreference = 'Stop'
-$pin = Get-Content -LiteralPath "$PSScriptRoot/nightly.json" -Raw | ConvertFrom-Json
+if ($ReleaseManifest) {
+  $source = @{ ReleaseManifest = $ReleaseManifest }
+  $manifest = Get-Content -LiteralPath $ReleaseManifest -Raw | ConvertFrom-Json
+  $pin = @{ version = $manifest.version; sha256 = $manifest.runtime.sha256 }
+} else {
+  $source = @{ Runtime = "$PSScriptRoot/nightly.json" }
+  $pin = Get-Content -LiteralPath $source.Runtime -Raw | ConvertFrom-Json
+}
 if ((Get-FileHash -LiteralPath $Zip).Hash -ne $pin.sha256) { throw 'Unexpected runtime ZIP' }
 $dir = [IO.Path]::GetFullPath("$PSScriptRoot/../../dist/webview3/compact-$([guid]::NewGuid().ToString('N'))")
-$null = & "$PSScriptRoot/build.ps1" -App "$PSScriptRoot/host" -Out $dir -Runtime "$PSScriptRoot/nightly.json" -Asar $Asar -TestBuild -CompactRuntime
+$null = & "$PSScriptRoot/build.ps1" -App "$PSScriptRoot/host" -Out $dir @source -Asar $Asar -TestBuild -CompactRuntime
 Copy-Item -LiteralPath $Zip -Destination "$dir/runtime.zip"
 if (-not ('WebView3.FileSize' -as [type])) {
   Add-Type -TypeDefinition @'

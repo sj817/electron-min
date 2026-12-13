@@ -1788,8 +1788,9 @@ WebContents::WebContents(v8::Isolate* isolate,
   options.Get("embedder", &embedder);
   embedder_ = embedder;
 
-  // Whether to enable DevTools.
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   options.Get("devTools", &enable_devtools_);
+#endif
 
   const bool initially_shown = options.ValueOrDefault(options::kShow, true);
 
@@ -5239,24 +5240,6 @@ v8::Local<v8::Promise> WebContents::PrintToPDF(gin::Arguments* args) {
 v8::Local<v8::Promise> WebContents::GetPrintersAsync(v8::Isolate* isolate) {
   return GetPrinterListAsync(isolate);
 }
-#else
-void WebContents::Print(gin::Arguments* args) {
-  LOG(ERROR) << "Error: Printing feature is disabled.";
-}
-
-// static
-v8::Local<v8::Promise> WebContents::PrintToPDF(gin::Arguments* args) {
-  gin_helper::Promise<v8::Local<v8::Value>> promise(args->isolate());
-  v8::Local<v8::Promise> handle = promise.GetHandle();
-  promise.RejectWithErrorMessage("Printing feature is disabled");
-  return handle;
-}
-
-// static
-v8::Local<v8::Promise> WebContents::GetPrintersAsync(v8::Isolate* isolate) {
-  LOG(ERROR) << "Error: Printing feature is disabled.";
-  return gin_helper::Promise<std::vector<int>>::ResolvedPromise(isolate, {});
-}
 #endif
 
 void WebContents::AddWorkSpace(v8::Isolate* const isolate,
@@ -6829,9 +6812,11 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
       .SetMethod<&WebContents::InspectSharedWorkerById>(
           "inspectSharedWorkerById")
       .SetMethod<&WebContents::GetAllSharedWorkers>("getAllSharedWorkers")
+#if BUILDFLAG(ENABLE_PRINTING)
       .SetMethod<&WebContents::Print>("print")
       .SetMethod<&WebContents::PrintToPDF>("printToPDF")
       .SetMethod<&WebContents::GetPrintersAsync>("getPrintersAsync")
+#endif
       .SetMethod<&WebContents::SetNextChildWebPreferences>(
           "_setNextChildWebPreferences")
       .SetMethod<&WebContents::AddWorkSpace>("addWorkSpace")

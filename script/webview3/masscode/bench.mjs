@@ -13,8 +13,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json')));
 const work = fs.mkdtempSync(path.join(root, 'test-'));
 console.log(work);
 const sha = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const keys = ['native', 'stock'];
-const samples = { native: [], stock: [] };
+const keys = manifest.images.testing ? ['native', 'stock', 'testing'] : ['native', 'stock'];
+const samples = Object.fromEntries(keys.map((key) => [key, []]));
 for (const key of keys) {
   const image = path.join(work, key);
   const source = path.join(root, manifest.images[key].path);
@@ -107,7 +107,10 @@ async function run(key) {
 const save = (summary) =>
   fs.writeFileSync(path.join(work, 'report.json'), JSON.stringify({ manifest, samples, summary }, null, 2));
 for (let i = 0; i < count; i++) {
-  for (const key of i % 2 ? [...keys].reverse() : keys) {
+  // Alternate both orders for pairs or cover all six permutations of a triple.
+  const start = keys.length === 3 ? Math.floor(i / 2) % 3 : 0;
+  const order = keys.slice(start).concat(keys.slice(0, start));
+  for (const key of i % 2 ? order.reverse() : order) {
     await run(key);
     save();
   }

@@ -40,7 +40,7 @@ app.whenReady().then(async () => {
   const result = await win.webContents.executeJavaScript('window.probe()');
   const rendered = result.paint - start;
   const metrics = app.getAppMetrics();
-  const pdf = await win.webContents.printToPDF({});
+  const pdf = typeof win.webContents.printToPDF === 'function' ? await win.webContents.printToPDF({}) : null;
   const screenshot = await win.webContents.capturePage();
   const table = await win.webContents.executeJavaScript('window.benchmarkTable()');
   finish({
@@ -51,7 +51,7 @@ app.whenReady().then(async () => {
     chrome: process.versions.chrome,
     exe: process.execPath,
     userData: app.getPath('userData'),
-    pdf: pdf.subarray(0, 5).toString() === '%PDF-',
+    pdf: pdf && pdf.subarray(0, 5).toString() === '%PDF-',
     captured: !screenshot.isEmpty(),
     processes: metrics.length,
     privateKiB: metrics.reduce((total, p) => total + p.memory.privateBytes, 0)

@@ -56,6 +56,9 @@ del fuse_defaults['_version']
 del fuse_defaults['_schema']
 del fuse_defaults['_comment']
 
+if '--no-node-inspector' in sys.argv[3:]:
+  fuse_defaults['node_cli_inspect'] = '0'
+
 if fuse_version >= pow(2, 8):
   raise Exception("Fuse version can not exceed one byte in size")
 

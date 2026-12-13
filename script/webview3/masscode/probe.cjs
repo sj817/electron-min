@@ -42,7 +42,7 @@ async function test(wc) {
   assert.equal(app.isPackaged, true);
   assert.equal(BrowserWindow.fromWebContents(wc).isVisible(), false);
   const native = typeof wc.setPageFrozen === 'function';
-  assert.equal(native, process.env.WV3_ENGINE === 'native');
+  assert.equal(native, ['native', 'testing'].includes(process.env.WV3_ENGINE));
   // Keep the hidden test window's rendering and debounced saves scheduled
   // like a foreground editor. Apply the same policy to both engines.
   wc.backgroundThrottling = false;

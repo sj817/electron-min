@@ -1412,13 +1412,13 @@ api::Cookies* Session::Cookies(v8::Isolate* isolate) {
   return cookies_;
 }
 
-api::Extensions* Session::Extensions(v8::Isolate* isolate) {
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
+api::Extensions* Session::Extensions(v8::Isolate* isolate) {
   if (!extensions_)
     extensions_ = Extensions::Create(isolate, browser_context());
-#endif
   return extensions_.Get();
 }
+#endif
 
 api::Protocol* Session::Protocol() {
   return protocol_.Get();
@@ -1942,7 +1942,9 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
       .SetMethod<&Session::ClearData>("clearData")
       .SetMethod<&Session::RegisterLocalAIHandler>("_registerLocalAIHandler")
       .SetProperty<&Session::Cookies>("cookies")
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
       .SetProperty<&Session::Extensions>("extensions")
+#endif
       .SetProperty<&Session::NetLog>("netLog")
       .SetProperty<&Session::Protocol>("protocol")
       .SetProperty<&Session::ServiceWorkerContext>("serviceWorkers")
@@ -1954,7 +1956,9 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
 void Session::Trace(cppgc::Visitor* visitor) const {
   gin::Wrappable<Session>::Trace(visitor);
   visitor->Trace(cookies_);
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   visitor->Trace(extensions_);
+#endif
   visitor->Trace(protocol_);
   visitor->Trace(net_log_);
   visitor->Trace(service_worker_context_);

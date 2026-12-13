@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$Image)
 $ErrorActionPreference = 'Stop'
 $parent = [IO.Path]::GetFullPath("$PSScriptRoot/../../../dist/webview3")
 $root = (Resolve-Path -LiteralPath $Image).Path
-if ([IO.Path]::GetRelativePath($parent,$root) -notmatch '^masscode-[a-zA-Z0-9_-]+\\test-[a-zA-Z0-9_-]+\\(native|stock)$') {
+if ([IO.Path]::GetRelativePath($parent,$root) -notmatch '^masscode-[a-zA-Z0-9_-]+\\test-[a-zA-Z0-9_-]+\\(native|stock|testing)$') {
   throw 'Expected an isolated benchmark directory'
 }
 Add-Type -TypeDefinition @'
