@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: use the system font cache in renderers without a sandbox
+
+Fonts handed over by the browser process are opened with a custom DirectWrite
+loader, for which DirectWrite builds its cache in private memory: 0.7 MiB for a
+Chinese system font. Without a sandbox, a renderer can open system fonts itself
+and then maps the cache of the Windows Font Cache service.
+
+diff --git a/content/renderer/renderer_blink_platform_impl.cc b/content/renderer/renderer_blink_platform_impl.cc
+index 7df7f85e671286a0eb4355603906952faae9aa62..ae8f94e0be67dc874b4905544a5df17f2dff944f 100644
+--- a/content/renderer/renderer_blink_platform_impl.cc
++++ b/content/renderer/renderer_blink_platform_impl.cc
+@@ -59,6 +59,7 @@
+ #include "content/renderer/memory_coordinator/last_resort_gc_policy.h"
+ #include "content/renderer/render_frame_impl.h"
+ #include "content/renderer/render_thread_impl.h"
++#include "sandbox/policy/switches.h"
+ #include "content/renderer/renderer_navigation_metrics_manager.h"
+ #include "content/renderer/service_worker/controller_service_worker_connector.h"
+ #include "content/renderer/service_worker/service_worker_subresource_loader.h"
+@@ -222,7 +223,20 @@ RendererBlinkPlatformImpl::RendererBlinkPlatformImpl(
+     // Create a FontDataManager if it's enabled, and if we're not in a
+     // single-process environment. In single process, the SkFontMgr is already
+     // installed by browser process code at this point.
+-    if (features::IsFontDataServiceEnabled() && sandboxEnabled()) {
++    bool use_font_data_service =
++        features::IsFontDataServiceEnabled() && sandboxEnabled();
++#if BUILDFLAG(IS_WIN)
++    // WebView3: the font files that the browser hands over are opened with a
++    // custom DirectWrite loader, for which DirectWrite builds its cache in
++    // private memory (0.7 MiB for a Chinese system font). A renderer without a
++    // sandbox can open the fonts by itself, as the browser process does, and
++    // then maps the cache of the Windows Font Cache service.
++    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++            sandbox::policy::switches::kNoSandbox)) {
++      use_font_data_service = false;
++    }
++#endif
++    if (use_font_data_service) {
+       font_data_service::FontDataManager::CreateAndInitialize();
+     }
+ #endif

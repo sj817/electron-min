@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: limit paint timing records that wait for presentation
+
+Usually only a few frames wait for being presented. A window that is not on the
+screen may never present one, and then everything that it has painted is kept,
+including nodes that were removed. Keep the last eight.
+
+The cost: the performance entries of frames that are dropped are never reported.
+With kPaintTimingWaitForPresentationFrameIndex, nothing is dropped.
+
+diff --git a/third_party/blink/renderer/core/paint/timing/paint_timing.cc b/third_party/blink/renderer/core/paint/timing/paint_timing.cc
+index ca9cc777f0cff4ed5b93abc580d48a01f4fcc262..965db9486e9f9824de0b3d9fd339d15fd30a6394 100644
+--- a/third_party/blink/renderer/core/paint/timing/paint_timing.cc
++++ b/third_party/blink/renderer/core/paint/timing/paint_timing.cc
+@@ -368,6 +368,16 @@ void PaintTiming::MarkPaintTimingInternal() {
+         std::move(text_records), std::move(image_records),
+         std::move(client_callbacks), std::move(pending_timestamps));
+     pending_presentation_data_.push_back(data);
++
++    // Usually only a few frames wait for being presented. A window that is not
++    // on the screen may never present one, though. Do not keep everything that
++    // it has ever painted, and with that also nodes that were removed.
++    constexpr wtf_size_t kMaxPendingPresentationData = 8;
++    if (pending_presentation_data_.size() > kMaxPendingPresentationData &&
++        !base::FeatureList::IsEnabled(
++            kPaintTimingWaitForPresentationFrameIndex)) {
++      pending_presentation_data_.pop_front();
++    }
+   }
+ 
+   // Capture the navigation ID now so that entries created due to this paint are

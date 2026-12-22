@@ -23,10 +23,12 @@
 #include "base/i18n/language_tag.h"
 #include "base/i18n/tag_converters.h"
 #include "base/memory/self_deleting.h"
+#include "base/native_library.h"
 #include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/process/process_metrics.h"
+#include "base/scoped_native_library.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/browser_process.h"
@@ -711,8 +713,9 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
   }
 
   // WebView3 thread cap applies to every child (renderer, GPU, utility).
-  static constexpr std::array<const char*, 1U> kWebView3Switches = {
-      "webview3-lean-threads"};
+  static constexpr std::array<const char*, 3U> kWebView3Switches = {
+      "webview3-lean-threads", "webview3-pack-cold-memory",
+      "webview3-trace-cold-memory"};
   command_line->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
                                  kWebView3Switches);
 
@@ -742,7 +745,12 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
 #if BUILDFLAG(IS_WIN)
     // Append --app-user-model-id.
     PWSTR current_app_id;
-    if (SUCCEEDED(GetCurrentProcessExplicitAppUserModelID(&current_app_id))) {
+    // Often the only function of shell32.dll that the process needs.
+    base::ScopedNativeLibrary shell32(base::LoadSystemLibrary(L"shell32.dll"));
+    const auto get_app_id = reinterpret_cast<
+        decltype(&::GetCurrentProcessExplicitAppUserModelID)>(
+        shell32.GetFunctionPointer("GetCurrentProcessExplicitAppUserModelID"));
+    if (get_app_id && SUCCEEDED(get_app_id(&current_app_id))) {
       command_line->AppendSwitchNative(switches::kAppUserModelId,
                                        current_app_id);
       CoTaskMemFree(current_app_id);

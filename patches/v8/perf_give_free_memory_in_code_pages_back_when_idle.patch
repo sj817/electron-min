@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: give free memory in code pages back when idle
+
+Free memory in executable pages has to read as zero, so the idle heap reduction
+zeroed it and kept it resident: nearly a whole 256 KiB page per isolate, once
+most code is gone. Decommit and recommit it instead.
+
+diff --git a/src/heap/sweeper.cc b/src/heap/sweeper.cc
+index 4963c99575b0d9dcf8a1108cbff62168fbe18c26..7eded402b1eb0dc2f3f03df009784df6b9a5450e 100644
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -440,6 +440,26 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
+   const bool kDiscardEmptyPages = is_idle_reduction_ && !page->is_executable();
+ #endif  // !defined(V8_OS_WIN)
+ 
++#if defined(V8_OS_WIN)
++  if (is_idle_reduction_ && page->is_executable() && discard_area) {
++    // Free memory in code pages has to read as zero. Zeroing it would make it
++    // resident, up to a whole page per isolate, so replace it with new memory.
++    v8::PageAllocator* page_allocator =
++        heap_->memory_allocator()->page_allocator(page->owner_identity());
++    void* const start = reinterpret_cast<void*>(discard_area->begin());
++    if (page_allocator->DecommitPages(start, discard_area->size())) {
++      CHECK(page_allocator->RecommitPages(
++          start, discard_area->size(),
++          v8::PageAllocator::Permission::kReadWriteExecute));
++      memset(reinterpret_cast<void*>(unused_start), 0,
++             discard_area->begin() - unused_start);
++      memset(reinterpret_cast<void*>(discard_area->end()), 0,
++             unused_end - discard_area->end());
++      return;
++    }
++  }
++#endif  // defined(V8_OS_WIN)
++
+   if (kDiscardEmptyPages && discard_area) {
+     v8::PageAllocator* page_allocator =
+         heap_->memory_allocator()->page_allocator(page->owner_identity());

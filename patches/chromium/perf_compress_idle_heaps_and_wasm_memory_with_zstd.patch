@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: compress idle heaps and Wasm memory with zstd
+
+The codecs for V8's --idle-heap-packing and --wasm-idle-packing, see
+v8/include/v8-heap-packing.h and v8/include/v8-wasm-lazy-commit.h.
+
+On V8 heaps, zstd saves a third more than snappy or LZ4. After a while of being
+idle, V8 compresses once more at level 13, which takes 1 ms instead of 35 us for
+a chunk of 16 KB and saves another eighth. On the Wasm memory of a regular
+expression engine the result is half of what snappy makes of it, in the same
+time. Uncompressing Wasm memory runs in an exception handler and must not use the
+heap, so its context gets pages of its own for as long as it takes. The Wasm
+codec is now only set on Windows.
+
+diff --git a/gin/BUILD.gn b/gin/BUILD.gn
+index e16820e7fc4cb29809a645513b4facc54f774483..c2e273b31f194aea6de99a2117293aa45ee5aeeb 100644
+--- a/gin/BUILD.gn
++++ b/gin/BUILD.gn
+@@ -109,6 +109,8 @@ component("gin") {
+   deps = [
+     "//third_party/abseil-cpp:absl",
+     "//third_party/snappy",
++    "//third_party/zstd:compress",
++    "//third_party/zstd:decompress",
+     "//tools/v8_context_snapshot:buildflags",
+   ]
+ 
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 906891020eba1c7a7d900d605dc75725714b4a0a..d4cef72a763d47d11eee180d9072dbb9f7e01cbf 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -44,12 +44,18 @@
+ #include "gin/gin_features.h"
+ #include "partition_alloc/page_allocator.h"
+ #include "partition_alloc/partition_address_space.h"
+-#include "third_party/snappy/src/snappy.h"
++#define ZSTD_STATIC_LINKING_ONLY  // For contexts without memory allocation.
++#include "third_party/zstd/src/lib/zstd.h"
+ #include "tools/v8_context_snapshot/buildflags.h"
++#include "v8/include/v8-heap-packing.h"
+ #include "v8/include/v8-initialization.h"
+ #include "v8/include/v8-snapshot.h"
+ #include "v8/include/v8-wasm-lazy-commit.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#endif
++
+ #if BUILDFLAG(IS_FUCHSIA)
+ #include <lib/zx/vmar.h>
+ #endif
+@@ -604,27 +610,70 @@ void V8Initializer::Initialize(IsolateHolder::ScriptMode mode,
+   // of the virtual memory cage, already use V8's random number generator.
+   v8::V8::SetEntropySource(&GenerateEntropy);
+ 
+-  // For --wasm-idle-packing. Uncompressing with snappy does not allocate.
++  // For --idle-heap-packing. On V8 heaps, zstd saves a third more than snappy
++  // or LZ4. With a static context it does not allocate.
++  v8::HeapPackingCodec codec;
++  codec.compress_workspace_size = ZSTD_estimateCCtxSize(1);
++  codec.decompress_workspace_size = ZSTD_estimateDCtxSize();
++  codec.compress = [](void* workspace, const void* source, size_t source_size,
++                      void* target, size_t target_capacity) -> size_t {
++    ZSTD_CCtx* const context =
++        ZSTD_initStaticCCtx(workspace, ZSTD_estimateCCtxSize(1));
++    const size_t size = ZSTD_compressCCtx(context, target, target_capacity,
++                                          source, source_size, 1);
++    return ZSTD_isError(size) ? 0 : size;
++  };
++  codec.decompress = [](void* workspace, const void* source,
++                        size_t source_size, void* target, size_t target_size) {
++    ZSTD_DCtx* const context =
++        ZSTD_initStaticDCtx(workspace, ZSTD_estimateDCtxSize());
++    return ZSTD_decompressDCtx(context, target, target_size, source,
++                               source_size) == target_size;
++  };
++  // Takes 1 ms instead of 35 us for a chunk of 16 KB, and saves another eighth.
++  // Higher levels, larger chunks and dictionaries make little difference.
++  codec.recompress_workspace_size = ZSTD_estimateCCtxSize_usingCParams(
++      ZSTD_getCParams(13, 16 * 1024, 0));
++  codec.recompress = [](void* workspace, const void* source, size_t source_size,
++                        void* target, size_t target_capacity) -> size_t {
++    ZSTD_CCtx* const context = ZSTD_initStaticCCtx(
++        workspace, ZSTD_estimateCCtxSize_usingCParams(
++                       ZSTD_getCParams(13, 16 * 1024, 0)));
++    const size_t size = ZSTD_compressCCtx(context, target, target_capacity,
++                                          source, source_size, 13);
++    return ZSTD_isError(size) ? 0 : size;
++  };
++  v8::SetHeapPackingCodec(codec);
++
++#if BUILDFLAG(IS_WIN)
++  // For --wasm-idle-packing. On the memory of a regular expression engine, the
++  // result is less than half of what it is with snappy, and takes as long.
++  // Uncompressing runs in an exception handler and must not use the heap, so its
++  // context gets pages of its own, for as long as it takes.
+   v8::SetWasmMemoryCodec(
+       [](const void* source, size_t source_size, void* target,
+          size_t target_capacity) -> size_t {
+-        if (snappy::MaxCompressedLength(source_size) > target_capacity) {
+-          return 0;
+-        }
+-        size_t size = 0;
+-        snappy::RawCompress(static_cast<const char*>(source), source_size,
+-                            static_cast<char*>(target), &size);
+-        return size;
++        const size_t size =
++            ZSTD_compress(target, target_capacity, source, source_size, 1);
++        return ZSTD_isError(size) ? 0 : size;
+       },
+       [](const void* source, size_t source_size, void* target,
+          size_t target_size) {
+-        const char* const data = static_cast<const char*>(source);
+-        size_t size = 0;
+-        return snappy::GetUncompressedLength(data, source_size, &size) &&
+-               size == target_size &&
+-               snappy::RawUncompress(data, source_size,
+-                                     static_cast<char*>(target));
++        const size_t workspace_size = ZSTD_estimateDCtxSize();
++        void* const workspace = ::VirtualAlloc(
++            nullptr, workspace_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        if (!workspace) {
++          return false;
++        }
++        ZSTD_DCtx* const context =
++            ZSTD_initStaticDCtx(workspace, workspace_size);
++        const bool success =
++            ZSTD_decompressDCtx(context, target, target_size, source,
++                                source_size) == target_size;
++        ::VirtualFree(workspace, 0, MEM_RELEASE);
++        return success;
+       });
++#endif  // BUILDFLAG(IS_WIN)
+ 
+   v8::V8::SetCrashKeyCallbacks(&AllocateCrashKey, &SetCrashKey);
+ 

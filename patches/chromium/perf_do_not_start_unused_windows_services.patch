@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do not start unused Windows services
+
+Whether a connection is metered takes the Network List Manager and stays unknown
+in builds with the system resolver. Without device audio, do not load the audio
+device API to find out whether it is there.
+
+diff --git a/media/audio/win/core_audio_util_win.cc b/media/audio/win/core_audio_util_win.cc
+index edefdfaf743a4255e46a01ff260ebdeefed80b8e..f132e7c8dc98297993e946b135acf2946805cefa 100644
+--- a/media/audio/win/core_audio_util_win.cc
++++ b/media/audio/win/core_audio_util_win.cc
+@@ -42,6 +42,7 @@
+ #include "media/base/channel_layout.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/win/mf_helpers.h"
++#include "media/media_buildflags.h"
+ 
+ using Microsoft::WRL::ComPtr;
+ using base::win::ScopedCoMem;
+@@ -694,8 +695,14 @@ size_t CoreAudioUtil::WaveFormatWrapper::size() const {
+ }
+ 
+ bool CoreAudioUtil::IsSupported() {
+-  static bool g_is_supported = IsSupportedInternal();
+-  return g_is_supported;
++  if constexpr (BUILDFLAG(ENABLE_DEVICE_AUDIO)) {
++    static bool g_is_supported = IsSupportedInternal();
++    return g_is_supported;
++  } else {
++    // WebView3: without device audio, do not load mmdevapi, devobj and cfgmgr32
++    // to find out.
++    return false;
++  }
+ }
+ 
+ std::string CoreAudioUtil::ErrorToString(HRESULT hresult) {
+diff --git a/net/base/network_change_notifier_win.cc b/net/base/network_change_notifier_win.cc
+index 42c90c1594b8c594cfa44251b49a49d142bd5b39..f3e8f49afaa3198b41b88e072fad9ea7db226fd2 100644
+--- a/net/base/network_change_notifier_win.cc
++++ b/net/base/network_change_notifier_win.cc
+@@ -26,6 +26,7 @@
+ #include "base/win/windows_version.h"
+ #include "net/base/features.h"
+ #include "net/base/network_cost_change_notifier_win.h"
++#include "net/net_buildflags.h"
+ #include "net/base/winsock_init.h"
+ #include "net/base/winsock_util.h"
+ 
+@@ -88,9 +89,13 @@ NetworkChangeNotifierWin::NetworkChangeNotifierWin(
+ 
+   addr_overlapped_.hEvent = WSACreateEvent();
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
++  // WebView3: whether a connection is metered stays unknown. Asking for it takes
++  // the Network List Manager (netprofm, npmproxy and a COM proxy).
+   cost_change_notifier_ = NetworkCostChangeNotifierWin::CreateInstance(
+       base::BindRepeating(&NetworkChangeNotifierWin::OnCostChanged,
+                           weak_factory_.GetWeakPtr()));
++#endif  // !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+ }
+ 
+ NetworkChangeNotifierWin::~NetworkChangeNotifierWin() {

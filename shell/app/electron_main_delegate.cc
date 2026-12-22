@@ -21,6 +21,8 @@
 #include "base/files/memory_mapped_file.h"
 #include "base/logging.h"
 #include "base/metrics/field_trial.h"
+#include "base/metrics/record_histogram_checker.h"
+#include "base/metrics/statistics_recorder.h"
 #include "base/path_service.h"
 #include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
@@ -46,6 +48,7 @@
 #include "shell/app/electron_content_client.h"
 #include "shell/app/webview3_heap_profile.h"
 #include "shell/app/webview3_memory_preset.h"
+#include "shell/app/webview3_read_only_heap.h"
 #include "shell/browser/electron_browser_client.h"
 #include "shell/browser/electron_gpu_client.h"
 #include "shell/browser/feature_list.h"
@@ -71,6 +74,7 @@
 
 #include "base/win/win_util.h"
 #include "chrome/child/v8_crashpad_support_win.h"
+#include "shell/common/webview3_cold_memory.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -98,6 +102,15 @@ namespace electron {
 namespace {
 
 constexpr std::string_view kRelauncherProcess = "relauncher";
+
+#if BUILDFLAG(WEBVIEW3_CORE)
+// Histograms are only good for being uploaded, which Electron does not do.
+// Those that are not recorded all share one dummy.
+class RecordNoHistograms final : public base::RecordHistogramChecker {
+ public:
+  bool ShouldRecord(uint32_t histogram_hash) const override { return false; }
+};
+#endif
 
 constexpr base::cstring_view kElectronDisableSandbox{
     "ELECTRON_DISABLE_SANDBOX"};
@@ -241,9 +254,16 @@ std::optional<int> ElectronMainDelegate::BasicStartupComplete() {
   tracing_sampler_profiler_ =
       tracing::TracingSamplerProfiler::CreateOnMainThread();
 #else
+  // Before the first of some hundred histograms every process would create.
+  base::StatisticsRecorder::SetRecordChecker(
+      std::make_unique<RecordNoHistograms>());
   // Before V8, the feature list and any child process are set up.
   if (IsBrowserProcess())
     ApplyWebView3MemoryPreset(command_line);
+#endif
+
+#if BUILDFLAG(IS_WIN)
+  MaybeInitializeColdMemoryPacking(*command_line);
 #endif
 
   chrome::RegisterPathProvider();
@@ -301,6 +321,13 @@ void ElectronMainDelegate::PreSandboxStartup() {
     base::PathService::OverrideAndCreateIfNeeded(chrome::DIR_USER_DATA,
                                                  user_data_dir, false, true);
   }
+
+#if BUILDFLAG(WEBVIEW3_CORE)
+  if (process_type.empty() || process_type == ::switches::kRendererProcess ||
+      process_type == ::switches::kUtilityProcess) {
+    SetUpWebView3ReadOnlyHeap();
+  }
+#endif
 
 #if !BUILDFLAG(IS_WIN)
   // For windows we call InitLogging later, after the sandbox is initialized.

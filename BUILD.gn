@@ -829,6 +829,12 @@ source_set("electron_lib") {
             get_target_outputs(":electron_generate_preload_realm_bindings")
   if (is_win) {
     sources += filenames.lib_sources_win
+
+    # For shell/common/cold_memory_win.cc.
+    deps += [
+      "//third_party/zstd:compress",
+      "//third_party/zstd:decompress",
+    ]
   }
   if (is_mac) {
     sources += filenames.lib_sources_mac
@@ -1956,6 +1962,9 @@ if (is_mac) {
 
     if (is_win) {
       sources = [ "shell/app/electron_main_win.cc" ]
+      if (webview3_core) {
+        sources += [ "shell/app/webview3_system_imports_win.cc" ]
+      }
     } else if (is_linux) {
       sources = [
         "shell/app/electron_main_linux.cc",
@@ -2006,7 +2015,21 @@ if (is_mac) {
       # crashpad can register it; see :electron_wer.
       data_deps += [ ":electron_wer" ]
 
-      ldflags = [ "/DELAYLOAD:ffmpeg.dll" ]
+      ldflags = [
+        # Not needed in renderers.
+        "/DELAYLOAD:crypt32.dll",
+        "/DELAYLOAD:ffmpeg.dll",
+      ]
+
+      if (webview3_core) {
+        # Names of static data for script/webview3/pagemap/dataorder.py, in the
+        # form in which /order takes them.
+        ldflags += [
+          "/demangle:no",
+          "/lldmap:" +
+              rebase_path("$root_out_dir/electron.lldmap", root_build_dir),
+        ]
+      }
 
       if (webview3_core && webview3_data_order_file != "") {
         # Pack globals written at startup into few .data pages. Symbols that
@@ -2014,6 +2037,12 @@ if (is_mac) {
         ldflags += [
           "/order:@" + rebase_path(webview3_data_order_file, root_build_dir),
           "/ignore:4037",
+
+          # ThinLTO makes a static variable that is used by code inlined into
+          # another module external, and adds ".llvm." and a hash of the module
+          # to its name. The hash changes with every edit. Add the name of the
+          # source file instead, so that the order file stays valid.
+          "/mllvm:-use-source-filename-for-promoted-locals",
         ]
       }
 

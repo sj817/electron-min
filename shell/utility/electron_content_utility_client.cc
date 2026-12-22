@@ -24,6 +24,7 @@
 #include "chrome/services/util_win/public/mojom/util_win.mojom.h"
 #include "chrome/services/util_win/util_read_icon.h"
 #include "chrome/services/util_win/util_win_impl.h"
+#include "shell/common/webview3_cold_memory.h"
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(ENABLE_PRINTING)
@@ -134,6 +135,7 @@ void ElectronContentUtilityClient::ExposeInterfacesToBrowser(
 void ElectronContentUtilityClient::RegisterMainThreadServices(
     mojo::ServiceFactory& services) {
 #if BUILDFLAG(IS_WIN)
+  MaybeStartColdMemoryPacking();
   services.Add(RunWindowsIconReader);
   services.Add(RunWindowsUtility);
 #endif

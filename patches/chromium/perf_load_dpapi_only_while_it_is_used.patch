@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: load dpapi only while it is used
+
+crypt32.dll, dpapi.dll and cryptbase.dll are needed for reading one key at
+startup. Load them for the call.
+
+The cost: they are loaded again for every later call. There is no switch.
+
+diff --git a/components/os_crypt/async/browser/dpapi_key_provider.cc b/components/os_crypt/async/browser/dpapi_key_provider.cc
+index 66dbfffe9d83a5dc58dfa4f7fa70eefab2e0f8be..4715c23714977b411fd992a4379ec7902a60fb74 100644
+--- a/components/os_crypt/async/browser/dpapi_key_provider.cc
++++ b/components/os_crypt/async/browser/dpapi_key_provider.cc
+@@ -12,7 +12,9 @@
+ #include "base/compiler_specific.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/native_library.h"
+ #include "base/notreached.h"
++#include "base/scoped_native_library.h"
+ #include "base/types/expected.h"
+ #include "base/win/scoped_localalloc.h"
+ #include "components/os_crypt/async/common/algorithm.mojom.h"
+@@ -43,8 +45,15 @@ std::optional<std::vector<uint8_t>> DecryptKeyWithDPAPI(
+ 
+   BOOL result = FALSE;
+   DATA_BLOB output;
+-  result = ::CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, 0,
+-                                &output);
++  // Only needed once. An import would keep it and two more libraries for good.
++  base::ScopedNativeLibrary crypt32(base::LoadSystemLibrary(L"crypt32.dll"));
++  const auto unprotect = reinterpret_cast<decltype(&::CryptUnprotectData)>(
++      crypt32.GetFunctionPointer("CryptUnprotectData"));
++  if (!unprotect) {
++    return std::nullopt;
++  }
++  result =
++      unprotect(&input, nullptr, nullptr, nullptr, nullptr, 0, &output);
+ 
+   if (!result) {
+     return std::nullopt;
+diff --git a/components/os_crypt/async/browser/os_crypt_win.cc b/components/os_crypt/async/browser/os_crypt_win.cc
+index 59482db22dc112914fc293dd85f2ed6cb670106c..6be42d7c12ea0fed6890f7fe991774996e212488 100644
+--- a/components/os_crypt/async/browser/os_crypt_win.cc
++++ b/components/os_crypt/async/browser/os_crypt_win.cc
+@@ -14,6 +14,8 @@
+ #include "base/base64.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/native_library.h"
++#include "base/scoped_native_library.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
+@@ -37,6 +39,25 @@ constexpr char kOsCryptAuditEnabledPrefName[] = "os_crypt.audit_enabled";
+ // Key prefix for a key encrypted with DPAPI.
+ constexpr char kDPAPIKeyPrefix[] = "DPAPI";
+ 
++// The functions of crypt32.dll that are needed once at startup. An import would
++// keep it, dpapi.dll and cryptbase.dll for good.
++class Dpapi {
++ public:
++  Dpapi() : library_(base::LoadSystemLibrary(L"crypt32.dll")) {}
++
++  decltype(&::CryptProtectData) protect() const {
++    return reinterpret_cast<decltype(&::CryptProtectData)>(
++        library_.GetFunctionPointer("CryptProtectData"));
++  }
++  decltype(&::CryptUnprotectData) unprotect() const {
++    return reinterpret_cast<decltype(&::CryptUnprotectData)>(
++        library_.GetFunctionPointer("CryptUnprotectData"));
++  }
++
++ private:
++  base::ScopedNativeLibrary library_;
++};
++
+ bool EncryptStringWithDPAPI(const std::string& plaintext,
+                             std::string* ciphertext) {
+   DATA_BLOB input;
+@@ -46,7 +67,12 @@ bool EncryptStringWithDPAPI(const std::string& plaintext,
+ 
+   BOOL result = FALSE;
+   DATA_BLOB output;
+-  result = ::CryptProtectData(
++  const Dpapi dpapi;
++  const auto protect = dpapi.protect();
++  if (!protect) {
++    return false;
++  }
++  result = protect(
+       /*pDataIn=*/&input,
+       /*szDataDescr=*/
+       base::SysUTF8ToWide(
+@@ -80,8 +106,13 @@ bool DecryptStringWithDPAPI(const std::string& ciphertext,
+ 
+   BOOL result = FALSE;
+   DATA_BLOB output;
+-  result = ::CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, 0,
+-                                &output);
++  const Dpapi dpapi;
++  const auto unprotect = dpapi.unprotect();
++  if (!unprotect) {
++    return false;
++  }
++  result =
++      unprotect(&input, nullptr, nullptr, nullptr, nullptr, 0, &output);
+ 
+   if (!result) {
+     return false;
+diff --git a/components/os_crypt/async/common/encryptor.cc b/components/os_crypt/async/common/encryptor.cc
+index c958013e878b16b0d1410cbaac829f51e4d55e32..7d3a5e8068058a28147f154517c714c1ecb8d844 100644
+--- a/components/os_crypt/async/common/encryptor.cc
++++ b/components/os_crypt/async/common/encryptor.cc
+@@ -28,6 +28,9 @@
+ #include <windows.h>
+ 
+ #include <dpapi.h>
++
++#include "base/native_library.h"
++#include "base/scoped_native_library.h"
+ #endif
+ 
+ namespace os_crypt_async {
+@@ -41,6 +44,18 @@ constexpr std::array<uint8_t, crypto::aes_cbc::kBlockSize> kFixedIvForAes128Cbc{
+     ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+ };
+ 
++#if BUILDFLAG(IS_WIN)
++// Protects a key when it is created. Many apps never use the key: they do not
++// have to keep the library.
++bool ProtectNewKey(base::span<uint8_t> key) {
++  base::ScopedNativeLibrary dpapi(base::LoadSystemLibrary(L"dpapi.dll"));
++  const auto protect = reinterpret_cast<decltype(&::CryptProtectMemory)>(
++      dpapi.GetFunctionPointer("CryptProtectMemory"));
++  return protect && protect(key.data(), static_cast<DWORD>(key.size()),
++                            CRYPTPROTECTMEMORY_SAME_PROCESS);
++}
++#endif
++
+ }  // namespace
+ 
+ Encryptor::Key::Key(base::span<const uint8_t> key,
+@@ -55,8 +70,7 @@ Encryptor::Key::Key(base::span<const uint8_t> key,
+ {
+ #if BUILDFLAG(IS_WIN)
+   if (!encrypted_) {
+-    encrypted_ = ::CryptProtectMemory(std::data(key_), std::size(key_),
+-                                      CRYPTPROTECTMEMORY_SAME_PROCESS);
++    encrypted_ = ProtectNewKey(key_);
+   }
+ #endif
+   CHECK(algorithm_.has_value());

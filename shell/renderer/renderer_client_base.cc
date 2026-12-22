@@ -70,6 +70,8 @@
 
 #if BUILDFLAG(IS_WIN)
 #include <shlobj.h>
+
+#include "shell/common/webview3_cold_memory.h"
 #endif
 
 #if BUILDFLAG(ENABLE_WIDEVINE)
@@ -260,6 +262,10 @@ bool RendererClientBase::ShouldLoadPreload(
 
 void RendererClientBase::RenderThreadStarted() {
   auto* command_line = base::CommandLine::ForCurrentProcess();
+
+#if BUILDFLAG(IS_WIN)
+  MaybeStartColdMemoryPacking();
+#endif
 
   // Enable MessagePort close event by default.
   // The feature got reverted from stable to test in

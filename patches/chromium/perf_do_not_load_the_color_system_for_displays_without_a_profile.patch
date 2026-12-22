@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do not load the color system for displays without a profile
+
+mscms.dll and what it loads stay in the main process, up to 0.7 MiB with
+msxml6.dll. Without a profile in the registry the answer is sRGB, which is what
+the caller assumes anyway.
+
+The cost: this relies on where Windows keeps profile associations. If something
+cannot be read, mscms.dll is asked as before.
+
+Feature: SkipDisplaysWithoutColorProfile (on).
+
+diff --git a/ui/display/win/color_profile_reader.cc b/ui/display/win/color_profile_reader.cc
+index 58ee2e341952a30bb7701bec9edbcef5b05591de..75a5aa440ea0e44b897984761d3e14aabd469cc7 100644
+--- a/ui/display/win/color_profile_reader.cc
++++ b/ui/display/win/color_profile_reader.cc
+@@ -8,11 +8,18 @@
+ 
+ #include <stddef.h>
+ 
++#include <array>
++#include <string>
++#include <string_view>
++
+ #include "base/compiler_specific.h"
++#include "base/feature_list.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
++#include "base/strings/strcat_win.h"
+ #include "base/task/thread_pool.h"
+ #include "base/threading/scoped_thread_priority.h"
++#include "base/win/registry.h"
+ #include "skia/ext/color_profile.h"
+ #include "ui/display/win/display_info.h"
+ 
+@@ -20,6 +27,62 @@ namespace display {
+ namespace win {
+ namespace {
+ 
++// GetICMProfile() loads mscms.dll, which in turn may load msxml6.dll to parse
++// its own schemas: up to 0.7 MB in every process with a window, to find out that
++// a display has no profile of its own.
++BASE_FEATURE(kSkipDisplaysWithoutColorProfile, base::FEATURE_ENABLED_BY_DEFAULT);
++
++bool HasEntries(const base::win::RegKey& key, const wchar_t* name) {
++  DWORD size = 0;
++  DWORD type = 0;
++  // An empty REG_SZ or REG_MULTI_SZ consists of terminators only.
++  return key.ReadValue(name, nullptr, &size, &type) == ERROR_SUCCESS &&
++         size > 2 * sizeof(wchar_t);
++}
++
++// Whether a color profile is associated with one of the monitors of the adapter
++// `device_name`, for the current user or for the system. When in doubt, true.
++bool MayHaveColorProfile(const wchar_t* device_name) {
++  constexpr std::wstring_view kClasses =
++      L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\";
++  for (DWORD i = 0;; ++i) {
++    DISPLAY_DEVICEW monitor{};
++    monitor.cb = sizeof(monitor);
++    if (!::EnumDisplayDevicesW(device_name, i, &monitor, 0)) {
++      return i == 0;
++    }
++    // Ends in the class of monitors and a number: {4d36e96e-...}\0001.
++    const std::wstring_view device_key(monitor.DeviceKey);
++    if (device_key.size() <= kClasses.size() ||
++        ::CompareStringOrdinal(device_key.data(),
++                               static_cast<int>(kClasses.size()),
++                               kClasses.data(),
++                               static_cast<int>(kClasses.size()),
++                               TRUE) != CSTR_EQUAL) {
++      return true;
++    }
++    const std::wstring_view driver = device_key.substr(kClasses.size());
++    const std::array<std::wstring, 2> paths = {
++        base::StrCat({L"SYSTEM\\CurrentControlSet\\Control\\Class\\", driver}),
++        base::StrCat({L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\"
++                      L"ProfileAssociations\\Display\\",
++                      driver})};
++    for (size_t j = 0; j < paths.size(); ++j) {
++      base::win::RegKey key;
++      const LONG result =
++          key.Open(j == 0 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER,
++                   paths[j].c_str(), KEY_QUERY_VALUE);
++      if (result == ERROR_FILE_NOT_FOUND) {
++        continue;
++      }
++      if (result != ERROR_SUCCESS || HasEntries(key, L"ICMProfile") ||
++          HasEntries(key, L"ICMProfileAC")) {
++        return true;
++      }
++    }
++  }
++}
++
+ BOOL CALLBACK EnumMonitorForProfilePathCallback(HMONITOR monitor,
+                                                 HDC input_hdc,
+                                                 LPRECT rect,
+@@ -29,7 +92,14 @@ BOOL CALLBACK EnumMonitorForProfilePathCallback(HMONITOR monitor,
+   ::GetMonitorInfo(monitor, &monitor_info);
+ 
+   std::wstring profile_path;
+-  HDC hdc = ::CreateDC(monitor_info.szDevice, NULL, NULL, NULL);
++  // Without a profile, GetDisplayColorSpace() returns sRGB, which is also what
++  // the default profile of Windows describes.
++  const bool may_have_profile =
++      !base::FeatureList::IsEnabled(kSkipDisplaysWithoutColorProfile) ||
++      MayHaveColorProfile(monitor_info.szDevice);
++  HDC hdc = may_have_profile
++                ? ::CreateDC(monitor_info.szDevice, NULL, NULL, NULL)
++                : nullptr;
+   if (hdc) {
+     DWORD path_length = MAX_PATH;
+     WCHAR path[MAX_PATH + 1];

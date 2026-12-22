@@ -85,6 +85,25 @@ void WINAPI FiberBinder(void* params) {
 }
 #endif  // defined(ARCH_CPU_32_BITS)
 
+namespace {
+
+// As base::CommandLine does it: the API set does not load shell32.dll, which has
+// 0.1 MiB of private data together with the libraries that it needs.
+wchar_t** SplitCommandLine(int* argc) {
+  HMODULE downlevel_shell32 =
+      ::LoadLibraryExW(L"api-ms-win-downlevel-shell32-l1-1-0.dll", nullptr,
+                       LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (downlevel_shell32) {
+    auto* split = reinterpret_cast<decltype(&::CommandLineToArgvW)>(
+        ::GetProcAddress(downlevel_shell32, "CommandLineToArgvW"));
+    if (split)
+      return split(::GetCommandLineW(), argc);
+  }
+  return ::CommandLineToArgvW(::GetCommandLineW(), argc);
+}
+
+}  // namespace
+
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, wchar_t* cmd, int) {
 #if defined(ARCH_CPU_32_BITS)
   enum class FiberStatus { kConvertFailed, kCreateFiberFailed, kSuccess };
@@ -128,7 +147,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, wchar_t* cmd, int) {
 
   {
     int argc = 0;
-    wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    wchar_t** argv = SplitCommandLine(&argc);
     if (!argv)
       return -1;
     base::CommandLine::Init(0, nullptr);  // args ignored on Windows
@@ -208,7 +227,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, wchar_t* cmd, int) {
   }
 
   // access ui native theme here to prevent blocking calls later
-  base::win::AllowDarkModeForApp(true);
+  // Only the browser process has windows. This loads uxtheme and combase.
+  if (process_type.empty())
+    base::win::AllowDarkModeForApp(true);
 
 #if defined(ARCH_CPU_32_BITS)
   // Intentionally crash if converting to a fiber failed.

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: feat: provide a codec for idle Wasm memory
+
+For V8's --wasm-idle-packing, see v8/include/v8-wasm-lazy-commit.h. Uncompressing
+runs in an exception handler; snappy neither allocates nor locks there.
+
+diff --git a/gin/BUILD.gn b/gin/BUILD.gn
+index 6f77e78807aba80eeebdcb47ebbd77a2a617a4eb..e16820e7fc4cb29809a645513b4facc54f774483 100644
+--- a/gin/BUILD.gn
++++ b/gin/BUILD.gn
+@@ -108,6 +108,7 @@ component("gin") {
+   ]
+   deps = [
+     "//third_party/abseil-cpp:absl",
++    "//third_party/snappy",
+     "//tools/v8_context_snapshot:buildflags",
+   ]
+ 
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+index 2b11a53bf13c3c42db104cdf336e4f7710cddac4..906891020eba1c7a7d900d605dc75725714b4a0a 100644
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -44,9 +44,11 @@
+ #include "gin/gin_features.h"
+ #include "partition_alloc/page_allocator.h"
+ #include "partition_alloc/partition_address_space.h"
++#include "third_party/snappy/src/snappy.h"
+ #include "tools/v8_context_snapshot/buildflags.h"
+ #include "v8/include/v8-initialization.h"
+ #include "v8/include/v8-snapshot.h"
++#include "v8/include/v8-wasm-lazy-commit.h"
+ 
+ #if BUILDFLAG(IS_FUCHSIA)
+ #include <lib/zx/vmar.h>
+@@ -602,6 +604,28 @@ void V8Initializer::Initialize(IsolateHolder::ScriptMode mode,
+   // of the virtual memory cage, already use V8's random number generator.
+   v8::V8::SetEntropySource(&GenerateEntropy);
+ 
++  // For --wasm-idle-packing. Uncompressing with snappy does not allocate.
++  v8::SetWasmMemoryCodec(
++      [](const void* source, size_t source_size, void* target,
++         size_t target_capacity) -> size_t {
++        if (snappy::MaxCompressedLength(source_size) > target_capacity) {
++          return 0;
++        }
++        size_t size = 0;
++        snappy::RawCompress(static_cast<const char*>(source), source_size,
++                            static_cast<char*>(target), &size);
++        return size;
++      },
++      [](const void* source, size_t source_size, void* target,
++         size_t target_size) {
++        const char* const data = static_cast<const char*>(source);
++        size_t size = 0;
++        return snappy::GetUncompressedLength(data, source_size, &size) &&
++               size == target_size &&
++               snappy::RawUncompress(data, source_size,
++                                     static_cast<char*>(target));
++      });
++
+   v8::V8::SetCrashKeyCallbacks(&AllocateCrashKey, &SetCrashKey);
+ 
+ #if defined(V8_USE_EXTERNAL_STARTUP_DATA)

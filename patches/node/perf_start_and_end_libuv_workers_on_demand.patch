@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: start and end libuv workers on demand
+
+One file access starts four threads that stay, at about 50 KB each. Start a worker
+if there is more work than idle workers, and end it after 10 idle seconds.
+
+The cost: work after a pause waits for a thread to start, and native modules that
+keep thread-local data on pool threads lose it when a thread ends.
+
+Environment: UV_THREADPOOL_IDLE_TIMEOUT in milliseconds, 0 for never.
+
+diff --git a/deps/uv/src/threadpool.c b/deps/uv/src/threadpool.c
+index 2a129a5d4a581bcd67599101b666eee3f9a88218..23279ab5dc31ce152a21d1d24a22de20124948f8 100644
+--- a/deps/uv/src/threadpool.c
++++ b/deps/uv/src/threadpool.c
+@@ -37,6 +37,14 @@ static unsigned int slow_io_work_running;
+ static unsigned int nthreads;
+ static uv_thread_t* threads;
+ static uv_thread_t default_threads[4];
++/* Which of |threads| exist. Workers are started when there is work for them, and
++ * end when there was none for |idle_timeout| nanoseconds (0: never). Each costs
++ * about 50 KB of memory. Protected by |mutex|.
++ */
++static unsigned char* running;
++static unsigned char default_running[4];
++static unsigned int running_threads;
++static uint64_t idle_timeout;
+ static struct uv__queue exit_message;
+ static struct uv__queue wq;
+ static struct uv__queue run_slow_work_message;
+@@ -51,6 +59,8 @@ static void uv__cancelled(struct uv__work* w) {
+ }
+ 
+ 
++static void start_worker(void);
++
+ /* To avoid deadlock with uv_cancel() it's crucial that the worker
+  * never holds the global mutex and the loop-local mutex at the same time.
+  */
+@@ -58,10 +68,12 @@ static void worker(void* arg) {
+   struct uv__work* w;
+   struct uv__queue* q;
+   int is_slow_work;
++  int timed_out;
++  size_t slot;
+ 
+   uv_thread_setname("libuv-worker");
+-  uv_sem_post((uv_sem_t*) arg);
+-  arg = NULL;
++  slot = (size_t) arg;
++  timed_out = 0;
+ 
+   uv_mutex_lock(&mutex);
+   for (;;) {
+@@ -73,10 +85,24 @@ static void worker(void* arg) {
+            (uv__queue_head(&wq) == &run_slow_work_message &&
+             uv__queue_next(&run_slow_work_message) == &wq &&
+             slow_io_work_running >= slow_work_thread_threshold())) {
++      if (timed_out) {
++        /* Still nothing to do, as seen under the lock: whoever adds work from
++           now on counts one worker less. */
++        if (uv_thread_detach(threads + slot))
++          abort();
++        running[slot] = 0;
++        running_threads -= 1;
++        uv_mutex_unlock(&mutex);
++        return;
++      }
+       idle_threads += 1;
+-      uv_cond_wait(&cond, &mutex);
++      if (idle_timeout == 0)
++        uv_cond_wait(&cond, &mutex);
++      else
++        timed_out = uv_cond_timedwait(&cond, &mutex, idle_timeout) != 0;
+       idle_threads -= 1;
+     }
++    timed_out = 0;
+ 
+     q = uv__queue_head(&wq);
+     if (q == &exit_message) {
+@@ -114,6 +140,7 @@ static void worker(void* arg) {
+         uv__queue_insert_tail(&wq, &run_slow_work_message);
+         if (idle_threads > 0)
+           uv_cond_signal(&cond);
++        start_worker();
+       }
+     }
+ 
+@@ -140,6 +167,39 @@ static void worker(void* arg) {
+ }
+ 
+ 
++/* Starts another worker if there is more work than workers that wait for some.
++ * |mutex| must be locked.
++ */
++static void start_worker(void) {
++  uv_thread_options_t config;
++  struct uv__queue* q;
++  unsigned int waiting;
++  size_t slot;
++
++  if (running_threads == nthreads)
++    return;
++
++  /* A worker that was signalled counts as idle until it runs. */
++  waiting = 0;
++  uv__queue_foreach(q, &wq)
++    if (++waiting > idle_threads)
++      break;
++  if (waiting <= idle_threads)
++    return;
++
++  for (slot = 0; running[slot]; slot++);
++  config.flags = UV_THREAD_HAS_STACK_SIZE;
++  config.stack_size = 8u << 20;  /* 8 MB */
++  if (uv_thread_create_ex(threads + slot, &config, worker, (void*) slot)) {
++    if (running_threads == 0)
++      abort();
++    return;
++  }
++  running[slot] = 1;
++  running_threads += 1;
++}
++
++
+ static void post(struct uv__queue* q, enum uv__work_kind kind) {
+   uv_mutex_lock(&mutex);
+   if (kind == UV__WORK_SLOW_IO) {
+@@ -157,6 +217,8 @@ static void post(struct uv__queue* q, enum uv__work_kind kind) {
+   uv__queue_insert_tail(&wq, q);
+   if (idle_threads > 0)
+     uv_cond_signal(&cond);
++  if (q != &exit_message)
++    start_worker();
+   uv_mutex_unlock(&mutex);
+ }
+ 
+@@ -167,6 +229,7 @@ __attribute__((destructor))
+ #endif
+ void uv__threadpool_cleanup(void) {
+   unsigned int i;
++  int is_running;
+ 
+   if (nthreads == 0)
+     return;
+@@ -176,31 +239,36 @@ void uv__threadpool_cleanup(void) {
+   post(&exit_message, UV__WORK_CPU);
+ #endif
+ 
+-  for (i = 0; i < nthreads; i++)
+-    if (uv_thread_join(threads + i))
++  for (i = 0; i < nthreads; i++) {
++    /* With the exit message in the queue, no worker ends for another reason. */
++    uv_mutex_lock(&mutex);
++    is_running = running[i];
++    uv_mutex_unlock(&mutex);
++    if (is_running && uv_thread_join(threads + i))
+       abort();
++  }
+ 
+   if (threads != default_threads)
+     uv__free(threads);
++  if (running != default_running)
++    uv__free(running);
+ 
+   uv_mutex_destroy(&mutex);
+   uv_cond_destroy(&cond);
+ 
+   threads = NULL;
++  running = NULL;
++  running_threads = 0;
+   nthreads = 0;
+ }
+ 
+ 
+ static void init_threads(void) {
+-  uv_thread_options_t config;
+-  unsigned int i;
+   size_t buflen;
+   char buf[16];
+   const char* val;
+   int err;
+ 
+-  uv_sem_t sem;
+-
+   nthreads = ARRAY_SIZE(default_threads);
+ 
+   buflen = ARRAY_SIZE(buf);
+@@ -225,6 +293,24 @@ static void init_threads(void) {
+     }
+   }
+ 
++  memset(default_running, 0, sizeof(default_running));
++  running = default_running;
++  if (threads != default_threads) {
++    running = uv__calloc(nthreads, sizeof(running[0]));
++    if (running == NULL)
++      abort();
++  }
++  running_threads = 0;
++  idle_threads = 0;
++  slow_io_work_running = 0;
++
++  /* In milliseconds. */
++  idle_timeout = 10000;
++  buflen = ARRAY_SIZE(buf);
++  if (uv_os_getenv("UV_THREADPOOL_IDLE_TIMEOUT", buf, &buflen) == 0)
++    idle_timeout = atoi(buf) > 0 ? atoi(buf) : 0;
++  idle_timeout *= 1000000;
++
+   if (uv_cond_init(&cond))
+     abort();
+ 
+@@ -234,21 +320,6 @@ static void init_threads(void) {
+   uv__queue_init(&wq);
+   uv__queue_init(&slow_io_pending_wq);
+   uv__queue_init(&run_slow_work_message);
+-
+-  if (uv_sem_init(&sem, 0))
+-    abort();
+-
+-  config.flags = UV_THREAD_HAS_STACK_SIZE;
+-  config.stack_size = 8u << 20;  /* 8 MB */
+-
+-  for (i = 0; i < nthreads; i++)
+-    if (uv_thread_create_ex(threads + i, &config, worker, &sem))
+-      abort();
+-
+-  for (i = 0; i < nthreads; i++)
+-    uv_sem_wait(&sem);
+-
+-  uv_sem_destroy(&sem);
+ }
+ 
+ 

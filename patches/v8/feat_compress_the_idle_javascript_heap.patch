@@ -1,0 +1,2584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: feat: compress the idle JavaScript heap
+
+An application that is idle hardly touches its heap. With --idle-heap-packing
+(needs --idle-heap-reduction, Windows x64 only), 16 KB chunks of the old
+generation are replaced by compressed copies and decommitted. An exception
+handler restores a chunk when it is accessed. The embedder provides the codec,
+so V8 gets no new dependency.
+
+The same applies to the segments of the pointer tables, to read-only pages that
+could not be mapped from a file, and, with --idle-cppheap-packing (off by
+default), to the CppHeap. After a longer idle time the copies are compressed
+once more at a higher level.
+
+Only the thread of the isolate may access a packed heap: memory that is being
+restored reads as zero to other threads. Everything is restored before a full GC,
+CPU profiling or a background LocalHeap, a scavenge runs on the main thread, and
+a thread that faults anyway suspends all others. A sandboxed process cannot
+enumerate its threads, so a TLS callback keeps a registry of them. It does so in
+every process, also without the flag. An embedder that suspends threads in an
+exception handler itself shares a lock through v8::SetHeapPackingLock().
+
+Idle heap reductions visit all of the heap, which would restore it. Skip them
+while little is new since the last one, and keep the memory reducer from
+starting a GC that a pending reduction makes unnecessary.
+
+Cost: the first input after a while is slower, in trials with the codec injected
+17-29 ms instead of 12 ms for a key press, and a full GC has to restore the heap
+first (about 15 ms). Repacking uses about a second of CPU time once per long
+idle. Heaps over 64 MB are left alone. Code that hands a pointer into a packed
+chunk to a system call fails, and every new way in which V8 commits heap memory
+or lets another thread read it has to restore first.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 0422764baa98b2c4117478602b2c94c648a85cad..cd67b24ff217777c49aee6670d2c3cc6b2adfc4b 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4095,6 +4095,7 @@ v8_header_set("v8_headers") {
+     "include/v8-function-callback.h",
+     "include/v8-function.h",
+     "include/v8-handle-base.h",
++    "include/v8-heap-packing.h",
+     "include/v8-initialization.h",
+     "include/v8-internal.h",
+     "include/v8-isolate.h",
+@@ -4760,7 +4761,9 @@ v8_header_set("v8_internal_headers") {
+     "src/heap/marking-worklist-inl.h",
+     "src/heap/marking-worklist.h",
+     "src/heap/marking.h",
++    "src/heap/idle-heap-packer.h",
+     "src/heap/idle-heap-reducer.h",
++    "src/heap/packed-memory.h",
+     "src/heap/memory-allocator.h",
+     "src/heap/memory-chunk-constants.h",
+     "src/heap/memory-chunk-inl.h",
+@@ -6679,7 +6682,9 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/heap/marking-barrier.cc",
+     "src/heap/marking-worklist.cc",
+     "src/heap/marking.cc",
++    "src/heap/idle-heap-packer.cc",
+     "src/heap/idle-heap-reducer.cc",
++    "src/heap/packed-memory.cc",
+     "src/heap/memory-allocator.cc",
+     "src/heap/memory-chunk.cc",
+     "src/heap/memory-measurement.cc",
+diff --git a/include/v8-heap-packing.h b/include/v8-heap-packing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a415069d30ccf12f42c5641b44f6ae7a43e6144
+--- /dev/null
++++ b/include/v8-heap-packing.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_PACKING_H_
++#define V8_HEAP_PACKING_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <atomic>
++
++#include "v8config.h"  // NOLINT(build/include_directory)
++
++namespace v8 {
++
++/**
++ * Compresses the parts of the JavaScript heap that an idle isolate does not use
++ * (--idle-heap-packing, Windows x64 only). The embedder provides the codec, so
++ * that V8 does not depend on one.
++ *
++ * `decompress` runs in an exception handler while all other threads may be
++ * suspended. It must not allocate memory, take locks or use thread-local
++ * variables. Both functions get a workspace of the given size, aligned to 64
++ * bytes, with undefined contents. Calls of `decompress` never overlap.
++ */
++struct HeapPackingCodec {
++  size_t compress_workspace_size = 0;
++  size_t decompress_workspace_size = 0;
++  // Returns the number of bytes written, or 0 if they do not fit.
++  size_t (*compress)(void* workspace, const void* source, size_t source_size,
++                     void* target, size_t target_capacity) = nullptr;
++  // Like `compress`, but for memory that stayed compressed for a while: takes
++  // much longer and gets smaller results, which `decompress` handles as well.
++  // Optional.
++  size_t recompress_workspace_size = 0;
++  size_t (*recompress)(void* workspace, const void* source, size_t source_size,
++                       void* target, size_t target_capacity) = nullptr;
++  // Returns whether exactly `target_size` bytes were written.
++  bool (*decompress)(void* workspace, const void* source, size_t source_size,
++                     void* target, size_t target_size) = nullptr;
++};
++
++/** Has to be called before the first isolate is created. */
++V8_EXPORT void SetHeapPackingCodec(const HeapPackingCodec& codec);
++
++/**
++ * For embedders that suspend the threads of the process in an exception handler,
++ * too. `lock` is 0 or the id of the thread that may do so. V8 holds it while it
++ * packs or restores memory, so that two threads never try to suspend each other.
++ * Memory that V8 uses while it holds the lock, for example what it allocated with
++ * malloc, may in turn come back through the handler of the embedder.
++ *
++ * Has to be called before the first isolate is created. `lock` must stay valid.
++ */
++V8_EXPORT void SetHeapPackingLock(std::atomic<uint32_t>* lock);
++
++}  // namespace v8
++
++#endif  // V8_HEAP_PACKING_H_
+diff --git a/src/api/api.cc b/src/api/api.cc
+index d57ff86963aaece89266bb81b674e3969cab603d..bb81b1ffbba2ed2c9fe6ca730249ab6e16f176b6 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -33,6 +33,7 @@
+ #include "include/v8-template.h"
+ #include "include/v8-unwinder-state.h"
+ #include "include/v8-util.h"
++#include "include/v8-heap-packing.h"
+ #include "include/v8-wasm-lazy-commit.h"
+ #include "include/v8-wasm.h"
+ #include "src/api/api-arguments.h"
+@@ -78,6 +79,7 @@
+ #include "src/handles/shared-object-conveyor-handles.h"
+ #include "src/handles/traced-handles-inl.h"
+ #include "src/heap/heap-inl.h"
++#include "src/heap/packed-memory.h"
+ #include "src/heap/heap-layout-inl.h"
+ #include "src/heap/heap-write-barrier.h"
+ #include "src/heap/safepoint.h"
+@@ -4421,6 +4423,18 @@ void CommitWasmMemoryRange(const void* start, size_t length) {
+ #endif
+ }
+ 
++void SetHeapPackingCodec(const HeapPackingCodec& codec) {
++#if V8_HEAP_PACKING_SUPPORTED
++  i::PackedMemory::SetCodec(codec);
++#endif
++}
++
++void SetHeapPackingLock(std::atomic<uint32_t>* lock) {
++#if V8_HEAP_PACKING_SUPPORTED
++  i::PackedMemory::SetLock(lock);
++#endif
++}
++
+ void SetWasmMemoryCodec(
+     size_t (*compress)(const void* source, size_t source_size, void* target,
+                        size_t target_capacity),
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 6f33d7bddc5e64e561b3d826f4b02821db1dc1c3..d869f359d785d438939042c1ab623cabc6a2970b 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2763,6 +2763,23 @@ DEFINE_UINT(idle_heap_reduction_delay_ms, 10'000u,
+ DEFINE_MIN_VALUE_IMPLICATION(idle_heap_reduction_delay_ms, 1000u)
+ DEFINE_UINT(idle_heap_reduction_min_kb, 64u,
+             "Code that has to be found for a second reduction to go ahead")
++DEFINE_BOOL(idle_heap_packing, false,
++            "Compress the parts of the heap that an idle isolate does not use "
++            "(needs --idle-heap-reduction, only has an effect on Windows x64)")
++DEFINE_BOOL(idle_cppheap_packing, false,
++            "Let --idle-heap-packing compress the attached CppHeap, too")
++DEFINE_BOOL(idle_pointer_table_packing, true,
++            "Let --idle-heap-packing compress the pointer tables, too")
++DEFINE_BOOL(idle_read_only_heap_packing, true,
++            "Let --idle-heap-packing compress read-only pages that are private "
++            "memory, too")
++DEFINE_BOOL(idle_heap_repacking, true,
++            "Compress what --idle-heap-packing compressed once more, and better, "
++            "after it was not used for a while")
++DEFINE_UINT(idle_heap_repacking_delay_ms, 30'000u,
++            "How long --idle-heap-repacking waits")
++DEFINE_UINT(idle_heap_packing_max_mb, 64u,
++            "Size of the heap in MB up to which --idle-heap-packing applies")
+ DEFINE_DEVELOPER_FLAG(trace_idle_heap_reduction, "print idle heap reductions")
+ DEFINE_STRING(trace_idle_heap_reduction_file, nullptr,
+               "append --trace-idle-heap-reduction output to this file")
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index e11eb529d951f5e0453e0c49e6bc2f5eb1ac04da..dd4139f1fa9827970ae02810c8d14e0942577e58 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -759,6 +759,9 @@ uint32_t ComputeFlagListHash() {
+     if (flag.PointsTo(&v8_flags.idle_heap_reduction) ||
+         flag.PointsTo(&v8_flags.idle_heap_reduction_delay_ms) ||
+         flag.PointsTo(&v8_flags.idle_heap_reduction_min_kb) ||
++        flag.PointsTo(&v8_flags.idle_heap_packing) ||
++        flag.PointsTo(&v8_flags.idle_cppheap_packing) ||
++        flag.PointsTo(&v8_flags.idle_heap_packing_max_mb) ||
+         flag.PointsTo(&v8_flags.shrink_string_table) ||
+         flag.PointsTo(&v8_flags.cppgc_decommit_free_memory)) {
+       continue;
+diff --git a/src/heap/array-buffer-sweeper.cc b/src/heap/array-buffer-sweeper.cc
+index 1438cef9e42d624d0ee67db06c502b7ac3e75913..23f85967479ca74bcfd447379a150581949a6fea 100644
+--- a/src/heap/array-buffer-sweeper.cc
++++ b/src/heap/array-buffer-sweeper.cc
+@@ -288,7 +288,10 @@ void ArrayBufferSweeper::RequestSweep(
+       static_cast<size_t>(total_sweep_bytes - marked_bytes);
+   DecrementExternalMemoryCounters(dead_bytes);
+   Prepare(type, treat_all_young_as_promoted, trace_id);
++  // It writes to the table of external pointers, which only the main thread may
++  // access while it is packed.
+   if (!heap_->IsTearingDown() && !heap_->ShouldReduceMemory() &&
++      !heap_->HasPackedMemory() &&
+       v8_flags.concurrent_array_buffer_sweeping &&
+       heap_->ShouldUseBackgroundThreads()) {
+     state_->StartBackgroundSweeping();
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index 7bb54d4b92fab806676c0407f897c56cd57b8639..13f5906b674f10f8c6b5f4e378d27d1c0b8da3dd 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -1455,6 +1455,16 @@ void Heap::CollectGarbage(
+       SelectGarbageCollector(space, gc_reason, &collector_reason);
+   current_or_last_garbage_collector_ = collector;
+ 
++  // A scavenge needs little of the old generation. It runs on this thread alone
++  // while the heap is packed, so what it accesses is restored one by one.
++  if (collector != GarbageCollector::SCAVENGER ||
++      ConservativeStackScanningModeForMinorGC() != StackScanMode::kNone ||
++      ShouldUsePrecisePinningForMinorGC()) {
++    RestorePackedMemory();
++  } else if (HasPackedMemory()) {
++    idle_heap_reducer_->PrepareForScavenge();
++  }
++
+   const GCType gc_type = GetGCTypeFromGarbageCollector(collector);
+ 
+   // Prologue callbacks. These callbacks may trigger GC themselves and thus
+@@ -1769,6 +1779,7 @@ void Heap::StartIncrementalMarking(GCFlags gc_flags,
+                                    const char* reason) {
+   DCHECK(incremental_marking()->IsStopped());
+   DCHECK_EQ(isolate(), Isolate::TryGetCurrent());
++  RestorePackedMemory();
+ 
+   if (gc_callbacks_depth_ > 0) {
+     // Do not start incremental marking while invoking GC callbacks.
+@@ -5846,7 +5857,17 @@ bool Heap::ShouldCheckForTLSOnStack() const {
+   return true;
+ }
+ 
++void Heap::RestorePackedMemory() {
++  if (idle_heap_reducer_) idle_heap_reducer_->RestorePackedMemory();
++}
++
++bool Heap::HasPackedMemory() const {
++  return idle_heap_reducer_ && idle_heap_reducer_->HasPackedMemory();
++}
++
+ void Heap::StartTearDown() {
++  RestorePackedMemory();
++
+   std::optional<EmbedderStackStateScope> stack_scope;
+   if (V8_UNLIKELY(!CanCollectCppHeapWithStack())) {
+     // Teardown is allowed to run stackless GCs without conservative stack
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index 89596c1b6321d4c92b4ee40bdaad108fe1f6e92e..be425c78d55fb909227f8b0f40a00158c0f59bec 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -1126,6 +1126,12 @@ class Heap final {
+     return idle_heap_reducer_.get();
+   }
+ 
++  // Has to be called before another thread than the isolate's accesses the
++  // heap (--idle-heap-packing). May be called on that thread.
++  void RestorePackedMemory();
++  // Main thread only. Whether other threads may not access the heap now.
++  bool HasPackedMemory() const;
++
+   HeapLimits* limits() const { return limits_.get(); }
+ 
+   IncrementalMarking* incremental_marking() const {
+diff --git a/src/heap/idle-heap-packer.cc b/src/heap/idle-heap-packer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778f295d195
+--- /dev/null
++++ b/src/heap/idle-heap-packer.cc
+@@ -0,0 +1,474 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/heap/idle-heap-packer.h"
++
++#if V8_HEAP_PACKING_SUPPORTED
++
++#include "include/cppgc/internal/persistent-node.h"
++#include "src/base/platform/platform.h"
++#include "src/execution/isolate-inl.h"
++#include "src/flags/flags.h"
++#include "src/heap/array-buffer-sweeper.h"
++#include "src/heap/cppgc-internal/heap-page.h"
++#include "src/heap/cppgc-internal/heap-space.h"
++#include "src/heap/cppgc-internal/raw-heap.h"
++#include "src/heap/cppgc-js/cpp-heap.h"
++#include "src/heap/heap-inl.h"
++#include "src/heap/incremental-marking.h"
++#include "src/heap/large-page-inl.h"
++#include "src/heap/large-spaces.h"
++#include "src/heap/local-heap-inl.h"
++#include "src/heap/normal-page-inl.h"
++#include "src/heap/paged-spaces-inl.h"
++#include "src/heap/safepoint.h"
++#include "src/heap/sweeper.h"
++#include "src/sandbox/cppheap-pointer-table-inl.h"
++#include "src/sandbox/external-pointer-table-inl.h"
++#include "src/sandbox/js-dispatch-table-inl.h"
++#include "src/sandbox/trusted-pointer-table-inl.h"
++#include "src/tasks/cancelable-task.h"
++
++namespace v8::internal {
++
++namespace {
++
++// Compresses about 1 MB.
++constexpr base::TimeDelta kStep = base::TimeDelta::FromMilliseconds(3);
++constexpr base::TimeDelta kPause = base::TimeDelta::FromMilliseconds(10);
++// Chunks that were used once more are only worth a second attempt together.
++constexpr size_t kMinRestoredSize = 256 * KB;
++// After the application was used, a good part of the heap is worth it, too.
++constexpr size_t kMinUsedSize = 1 * MB;
++// Nobody needs this to wake up an idle process forever.
++constexpr int kMaxChecks = 8;
++
++base::TimeDelta WatchInterval() {
++  return base::TimeDelta::FromMilliseconds(
++      2 * int64_t{v8_flags.idle_heap_reduction_delay_ms});
++}
++
++}  // namespace
++
++class IdleHeapPacker::Task final : public CancelableTask {
++ public:
++  Task(IdleHeapPacker* packer, uint32_t id)
++      : CancelableTask(packer->heap_->isolate()), packer_(packer), id_(id) {}
++
++ private:
++  void RunInternal() override {
++    Isolate* isolate = packer_->heap_->isolate();
++    SetCurrentIsolateScope isolate_scope(isolate);
++    SetCurrentLocalHeapScope thread_local_scope(isolate);
++    packer_->Run(id_);
++  }
++
++  IdleHeapPacker* const packer_;
++  const uint32_t id_;
++};
++
++IdleHeapPacker::IdleHeapPacker(Heap* heap)
++    : heap_(heap),
++      task_runner_(heap->GetForegroundTaskRunner(TaskPriority::kUserVisible)) {}
++
++// static
++bool IdleHeapPacker::IsEnabled() {
++  return v8_flags.idle_heap_packing && PackedMemory::HasCodec();
++}
++
++template <typename Function>
++void IdleHeapPacker::WithReadOnlyMemory(Function function) {
++  if (!v8_flags.idle_read_only_heap_packing) return;
++  ReadOnlyArtifacts* artifacts =
++      heap_->isolate()->isolate_group()->read_only_artifacts();
++  if (artifacts == nullptr || artifacts->read_only_heap() == nullptr) return;
++  // There is no hurry if another isolate does the same just now.
++  if (!artifacts->packing_mutex()->TryLock()) return;
++  function(artifacts->GetOrCreatePackedMemory());
++  artifacts->packing_mutex()->Unlock();
++}
++
++void IdleHeapPacker::Start() {
++  if (phase_ != Phase::kInactive && phase_ != Phase::kRepacking &&
++      !memory_.is_stopped()) {
++    return;
++  }
++  if (phase_ == Phase::kRepacking) {
++    // Its task may be far away. This comes after activity, so wait again.
++    task_pending_ = false;
++    ++task_id_;
++  }
++  phase_ = Phase::kInactive;
++  if (heap_->sweeping_in_progress() && heap_->gc_state() == Heap::NOT_IN_GC) {
++    // Nothing else would do that while the isolate is idle.
++    heap_->EnsureSweepingCompleted(
++        Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
++        CompleteSweepingReason::kMajorGC);
++  }
++  // It removes entries from the table of external pointers on another thread.
++  heap_->array_buffer_sweeper()->EnsureFinished();
++  if (!CanPack()) return;
++  if (memory_.is_packed()) {
++    // The heap is still partly packed, so there was no GC. This is only called
++    // after something happened: pack what that used, once it is quiet again.
++    constexpr size_t kMinChunks = kMinUsedSize / PackedMemory::kChunkSize;
++    bool pack_again = false;
++    if (memory_.ReconsiderRestoredChunks(kMinChunks, true)) {
++      memory_.Compact();
++      pack_again = true;
++    }
++    if (cpp_memory_.is_stopped()) {
++      // Another thread needed it.
++      if (CanPackCppHeap()) {
++        cpp_memory_.SetRanges(CollectCppHeapRanges());
++        pack_again = true;
++      }
++    } else if (cpp_memory_.ReconsiderRestoredChunks(kMinChunks, true)) {
++      cpp_memory_.Compact();
++      pack_again = true;
++    }
++    if (!pack_again) {
++      ScheduleRepacking();
++      return;
++    }
++    WithReadOnlyMemory([](PackedMemory* memory) {
++      if (memory->ReconsiderRestoredChunks(1, true)) memory->Compact();
++    });
++    phase_ = Phase::kPacking;
++    packing_time_ = base::TimeDelta();
++    checks_ = 0;
++    was_used_ = false;
++    restore_count_ = restore_count();
++    Schedule(kPause);
++    return;
++  }
++  std::vector<PackedMemory::Range> ranges = CollectRanges();
++  size_t size = 0;
++  for (const PackedMemory::Range& range : ranges) size += range.second;
++  std::vector<PackedMemory::Range> cpp_ranges;
++  if (CanPackCppHeap()) cpp_ranges = CollectCppHeapRanges();
++  for (const PackedMemory::Range& range : cpp_ranges) size += range.second;
++  // A GC restores everything at once, which should not take long.
++  if (size > v8_flags.idle_heap_packing_max_mb * size_t{MB}) return;
++  memory_.SetRanges(std::move(ranges));
++  cpp_memory_.SetRanges(std::move(cpp_ranges));
++  WithReadOnlyMemory([](PackedMemory* memory) {
++    if (memory->ReconsiderRestoredChunks(1, true)) memory->Compact();
++  });
++  phase_ = Phase::kPacking;
++  packing_time_ = base::TimeDelta();
++  checks_ = 0;
++  was_used_ = false;
++  restore_count_ = restore_count();
++  Schedule(kPause);
++}
++
++bool IdleHeapPacker::CanPack() const {
++  Isolate* isolate = heap_->isolate();
++  return heap_->deserialization_complete() && !heap_->IsTearingDown() &&
++         heap_->gc_state() == Heap::NOT_IN_GC &&
++         heap_->incremental_marking()->IsStopped() &&
++         !heap_->sweeping_in_progress() &&
++         !heap_->array_buffer_sweeper()->sweeping_in_progress() &&
++         !isolate->has_shared_space() &&
++         !isolate->is_profiling();
++}
++
++std::vector<PackedMemory::Range> IdleHeapPacker::CollectRanges() const {
++  std::vector<PackedMemory::Range> ranges;
++  PagedSpaceIterator spaces(heap_);
++  for (PagedSpace* space = spaces.Next(); space != nullptr;
++       space = spaces.Next()) {
++    if (space->identity() == CODE_SPACE) continue;
++    for (NormalPage* page : *space) {
++      ranges.emplace_back(page->ChunkAddress(), page->size());
++    }
++  }
++  const auto add_large_pages = [&ranges](LargeObjectSpace* space) {
++    if (space == nullptr) return;
++    for (LargePage* page : *space) {
++      ranges.emplace_back(page->ChunkAddress(), page->size());
++    }
++  };
++  add_large_pages(heap_->lo_space());
++  add_large_pages(heap_->trusted_lo_space());
++
++  if (v8_flags.idle_pointer_table_packing) {
++    const auto add_segments = [&ranges](auto& table, auto* space) {
++      table.IterateSegmentMemory(space, [&ranges](Address start, size_t size) {
++        DCHECK(IsAligned(start | size, PackedMemory::kChunkSize));
++        ranges.emplace_back(start, size);
++      });
++    };
++    Isolate* isolate = heap_->isolate();
++    add_segments(isolate->js_dispatch_table(), heap_->js_dispatch_table_space());
++#ifdef V8_COMPRESS_POINTERS
++    add_segments(isolate->external_pointer_table(),
++                 heap_->young_external_pointer_space());
++    add_segments(isolate->external_pointer_table(),
++                 heap_->old_external_pointer_space());
++    add_segments(isolate->cpp_heap_pointer_table(),
++                 heap_->cpp_heap_pointer_space());
++#endif  // V8_COMPRESS_POINTERS
++#ifdef V8_ENABLE_SANDBOX
++    add_segments(isolate->trusted_pointer_table(),
++                 heap_->trusted_pointer_space());
++#endif  // V8_ENABLE_SANDBOX
++  }
++  return ranges;
++}
++
++bool IdleHeapPacker::RestoreAll() {
++  const bool is_owner = memory_.IsOwnedByCurrentThread();
++  if (!is_owner) memory_.WaitForOwner();
++  const bool restored = memory_.RestoreAll();
++  // Background threads with a LocalHeap do not access the CppHeap.
++  if (cpp_memory_.IsOwnedByCurrentThread()) {
++    {
++      cppgc::internal::PersistentRegionLock guard;
++      RestoreCppHeap();
++    }
++    if (heap_->cpp_heap() != nullptr) {
++      heap_->cpp_heap()->SetRecommitCallback(nullptr, nullptr);
++    }
++  }
++  return restored && !is_owner;
++}
++
++void IdleHeapPacker::PrepareForScavenge() {
++#ifdef V8_COMPRESS_POINTERS
++  if (!v8_flags.idle_pointer_table_packing) return;
++  heap_->isolate()->external_pointer_table().IterateSegmentMemory(
++      heap_->young_external_pointer_space(), [this](Address start, size_t size) {
++        memory_.RestoreRange(start, size);
++      });
++#endif  // V8_COMPRESS_POINTERS
++}
++
++void IdleHeapPacker::RestoreCppHeap() {
++  cppgc::internal::PersistentRegionLock::AssertLocked();
++  cpp_memory_.RestoreAll();
++  if (!has_cpp_callback_) return;
++  has_cpp_callback_ = false;
++  heap_->cpp_heap()->GetStrongCrossThreadPersistentRegion()
++      .SetAllocationCallback(nullptr, nullptr);
++}
++
++bool IdleHeapPacker::CanPackCppHeap() const {
++  return v8_flags.idle_cppheap_packing && heap_->cpp_heap() != nullptr &&
++         !heap_->cpp_heap()->sweeper().IsSweepingInProgress() &&
++         heap_->cpp_heap()
++                 ->GetStrongCrossThreadPersistentRegion()
++                 .NodesInUse() == 0;
++}
++
++std::vector<PackedMemory::Range> IdleHeapPacker::CollectCppHeapRanges() const {
++  using cppgc::internal::LargePage;
++  std::vector<PackedMemory::Range> ranges;
++  for (auto& space : heap_->cpp_heap()->raw_heap()) {
++    for (cppgc::internal::BasePage* page : *space) {
++      const Address start = reinterpret_cast<Address>(page);
++      const size_t size =
++          page->is_large()
++              ? LargePage::AllocationSize(LargePage::From(page)->PayloadSize())
++              : cppgc::internal::kPageSize;
++      // Other threads read the header.
++      static_assert(cppgc::internal::NormalPage::PageHeaderSize() <=
++                    PackedMemory::kSystemPageSize);
++      static_assert(cppgc::internal::kPageSize % PackedMemory::kChunkSize == 0);
++      if (size <= PackedMemory::kChunkSize) continue;
++      ranges.emplace_back(start + PackedMemory::kSystemPageSize,
++                          size - PackedMemory::kSystemPageSize);
++    }
++  }
++  return ranges;
++}
++
++bool IdleHeapPacker::PackCppHeap(base::TimeTicks deadline) {
++  // Other threads can neither create nor release cross-thread handles meanwhile.
++  cppgc::internal::PersistentRegionLock guard;
++  if (cpp_memory_.is_stopped()) return true;
++  if (!CanPackCppHeap()) {
++    RestoreCppHeap();
++    return true;
++  }
++  if (!has_cpp_callback_) {
++    has_cpp_callback_ = true;
++    heap_->cpp_heap()->GetStrongCrossThreadPersistentRegion()
++        .SetAllocationCallback(
++            [](void* packer) {
++              static_cast<IdleHeapPacker*>(packer)->RestoreCppHeap();
++            },
++            this);
++  }
++  heap_->cpp_heap()->SetRecommitCallback(
++      [](void* packer, uintptr_t begin, size_t size) {
++        static_cast<IdleHeapPacker*>(packer)->cpp_memory_.RestoreRange(begin,
++                                                                       size);
++      },
++      this);
++  return cpp_memory_.Pack(deadline);
++}
++
++void IdleHeapPacker::Schedule(base::TimeDelta delay) {
++  if (task_pending_) return;
++  task_pending_ = true;
++  task_runner_->PostDelayedTask(std::make_unique<Task>(this, task_id_),
++                                delay.InSecondsF());
++}
++
++void IdleHeapPacker::Run(uint32_t task_id) {
++  if (task_id != task_id_) return;
++  task_pending_ = false;
++  // The next idle reduction starts over.
++  if (memory_.is_stopped() || !CanPack()) phase_ = Phase::kInactive;
++  switch (phase_) {
++    case Phase::kInactive:
++      break;
++    case Phase::kPacking:
++      Pack();
++      break;
++    case Phase::kWatching:
++      Watch();
++      break;
++    case Phase::kRepacking:
++      Repack();
++      break;
++  }
++}
++
++void IdleHeapPacker::Pack() {
++  const base::TimeTicks start = base::TimeTicks::Now();
++  bool done = false;
++  if (!heap_->safepoint()->CallIfMainThreadIsOnlyThread(
++          [&]() {
++            done = memory_.Pack(start + kStep) && PackCppHeap(start + kStep);
++          })) {
++    // A background thread compiles something.
++    if (++checks_ > kMaxChecks) {
++      phase_ = Phase::kInactive;
++    } else {
++      Schedule(WatchInterval());
++    }
++    return;
++  }
++  if (done) {
++    WithReadOnlyMemory([start, &done](PackedMemory* memory) {
++      done = memory->Pack(start + kStep);
++    });
++  }
++  packing_time_ += base::TimeTicks::Now() - start;
++  if (!done) {
++    Schedule(kPause);
++    return;
++  }
++  Trace("packed", memory_);
++  if (v8_flags.idle_cppheap_packing) Trace("packed CppHeap", cpp_memory_);
++  WithReadOnlyMemory([this](PackedMemory* memory) {
++    Trace("packed read-only heap", *memory);
++  });
++  checks_ = 0;
++  phase_ = Phase::kWatching;
++  Schedule(WatchInterval());
++}
++
++void IdleHeapPacker::Watch() {
++  if (++checks_ > kMaxChecks) {
++    phase_ = Phase::kInactive;
++    ScheduleRepacking();
++    return;
++  }
++  const uint32_t count = restore_count();
++  if (count != restore_count_) {
++    // Wait until it is quiet again.
++    restore_count_ = count;
++    was_used_ = true;
++    Schedule(WatchInterval());
++    return;
++  }
++  phase_ = Phase::kInactive;
++  if (!was_used_) {
++    ScheduleRepacking();
++    return;
++  }
++  // What is used while the isolate is idle, for example by a timer, comes back
++  // right away and stays from then on.
++  was_used_ = false;
++  constexpr size_t kMinChunks = kMinRestoredSize / PackedMemory::kChunkSize;
++  bool again = memory_.ReconsiderRestoredChunks(kMinChunks);
++  WithReadOnlyMemory([&again](PackedMemory* memory) {
++    constexpr size_t kMinReadOnlyChunks = 4;
++    if (memory->ReconsiderRestoredChunks(kMinReadOnlyChunks)) again = true;
++    memory->Compact();
++  });
++  if (cpp_memory_.ReconsiderRestoredChunks(kMinChunks) || again) {
++    phase_ = Phase::kPacking;
++    packing_time_ = base::TimeDelta();
++    Schedule(kPause);
++  }
++  memory_.Compact();
++  cpp_memory_.Compact();
++  Trace("in use", memory_);
++  if (v8_flags.idle_cppheap_packing) Trace("in use, CppHeap", cpp_memory_);
++  if (phase_ == Phase::kInactive) ScheduleRepacking();
++}
++
++void IdleHeapPacker::ScheduleRepacking() {
++  DCHECK_EQ(phase_, Phase::kInactive);
++  if (!v8_flags.idle_heap_repacking || !memory_.is_packed()) return;
++  phase_ = Phase::kRepacking;
++  packing_time_ = base::TimeDelta();
++  Schedule(base::TimeDelta::FromMilliseconds(
++      int64_t{v8_flags.idle_heap_repacking_delay_ms}));
++}
++
++void IdleHeapPacker::Repack() {
++  // Only reads and writes the compressed copies: other threads do not matter.
++  const base::TimeTicks start = base::TimeTicks::Now();
++  bool done = memory_.Recompress(start + kStep) &&
++              cpp_memory_.Recompress(start + kStep);
++  if (done) {
++    WithReadOnlyMemory([start, &done](PackedMemory* memory) {
++      done = memory->Recompress(start + kStep);
++    });
++  }
++  packing_time_ += base::TimeTicks::Now() - start;
++  if (!done) {
++    Schedule(kPause);
++    return;
++  }
++  memory_.Compact();
++  cpp_memory_.Compact();
++  WithReadOnlyMemory([](PackedMemory* memory) { memory->Compact(); });
++  phase_ = Phase::kInactive;
++  Trace("repacked", memory_);
++  if (v8_flags.idle_cppheap_packing) Trace("repacked CppHeap", cpp_memory_);
++}
++
++void IdleHeapPacker::Trace(const char* what, const PackedMemory& memory) {
++  if (!v8_flags.trace_idle_heap_reduction) return;
++  FILE* file =
++      v8_flags.trace_idle_heap_reduction_file
++          ? base::OS::FOpen(v8_flags.trace_idle_heap_reduction_file, "a")
++          : stdout;
++  if (file == nullptr) return;
++  const PackedMemory::Statistics statistics = memory.GetStatistics();
++  base::OS::FPrint(
++      file,
++      "[%d:%p] idle heap packing, %s: %zu chunks packed (%zu -> %zu KB), %zu "
++      "restored, %.1f ms\n",
++      base::OS::GetCurrentProcessId(), reinterpret_cast<void*>(heap_->isolate()),
++      what, statistics.packed_chunks, statistics.resident_bytes / KB,
++      statistics.compressed_bytes / KB, statistics.restored_chunks,
++      packing_time_.InMillisecondsF());
++  if (file == stdout) {
++    fflush(file);
++  } else {
++    base::Fclose(file);
++  }
++}
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_PACKING_SUPPORTED
+diff --git a/src/heap/idle-heap-packer.h b/src/heap/idle-heap-packer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f18509a1f919b
+--- /dev/null
++++ b/src/heap/idle-heap-packer.h
+@@ -0,0 +1,121 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_IDLE_HEAP_PACKER_H_
++#define V8_HEAP_IDLE_HEAP_PACKER_H_
++
++#include <memory>
++#include <vector>
++
++#include "include/v8-platform.h"
++#include "src/heap/packed-memory.h"
++
++namespace v8::internal {
++
++#if V8_HEAP_PACKING_SUPPORTED
++
++class Heap;
++
++// Compresses the heap of an isolate that has gone quiet, except for the parts
++// that it keeps using (--idle-heap-packing). See PackedMemory for how packed
++// memory comes back, and for the condition that this class has to ensure: that
++// the thread of the isolate is the only one that accesses the heap.
++//
++//  - Background threads that access the heap have a LocalHeap. None may exist
++//    while something is packed, and creating one restores everything.
++//  - The threads of the garbage collector only run between the start of a full
++//    GC, which restores everything, and the end of sweeping. A scavenge does
++//    without other threads if the heap is packed when it starts.
++//  - The sampling thread of the CPU profiler reads the heap while the thread of
++//    the isolate is suspended. Nothing is packed while it exists.
++//
++// With --idle-cppheap-packing, the same is done to the attached CppHeap. Other
++// threads can access its objects only through a strong cross-thread persistent
++// handle. Nothing is packed while there is one, and creating one, also from a
++// weak one, restores everything. Finding out to which heap an object belongs
++// takes the start of its page, which is never packed. The heap commits pages by
++// itself when it reuses memory, and has to restore what is packed there before.
++//
++// The same goes for the tables that belong to the isolate and hold the pointers
++// of its objects to code and to everything outside of the heap. Their segments
++// are only added by the thread of the isolate, and only freed by a GC. For what a
++// scavenge frees, see PrepareForScavenge().
++//
++// Not packed: the young generation, which is empty after a full GC and used
++// first when JavaScript runs; code, of which little is left; and shared heaps.
++// Of read-only space, which all isolates share, only the pages that could not be
++// mapped from a file are packed.
++class IdleHeapPacker final {
++ public:
++  explicit IdleHeapPacker(Heap* heap);
++  IdleHeapPacker(const IdleHeapPacker&) = delete;
++  IdleHeapPacker& operator=(const IdleHeapPacker&) = delete;
++
++  static bool IsEnabled();
++
++  // Isolate's thread only, when there is little reason to expect that the heap
++  // is used again soon. Packs in small steps from tasks. Does nothing if the
++  // heap is packed already.
++  void Start();
++
++  // Any thread, before it may access the heap. Returns true if this happened on
++  // another thread than that of the isolate and undid some packing, so that it
++  // is worth starting again later.
++  bool RestoreAll();
++
++  // Isolate's thread only, before a scavenge of a heap that is packed. It may free
++  // segments of the table of external pointers, so none of them may be packed.
++  void PrepareForScavenge();
++
++  // Isolate's thread only.
++  bool HasPackedMemory() const {
++    return memory_.is_packed() || cpp_memory_.is_packed();
++  }
++
++ private:
++  class Task;
++  enum class Phase { kInactive, kPacking, kWatching, kRepacking };
++
++  bool CanPack() const;
++  std::vector<PackedMemory::Range> CollectRanges() const;
++  void Schedule(base::TimeDelta delay);
++  void Run(uint32_t task_id);
++  void Pack();
++  bool PackCppHeap(base::TimeTicks deadline);
++  void RestoreCppHeap();
++  bool CanPackCppHeap() const;
++  std::vector<PackedMemory::Range> CollectCppHeapRanges() const;
++  void Watch();
++  // What was not used for a while is worth more time (--idle-heap-repacking).
++  void ScheduleRepacking();
++  void Repack();
++  // Calls `function(PackedMemory*)` for the read-only heap, if that is packed.
++  template <typename Function>
++  void WithReadOnlyMemory(Function function);
++  void Trace(const char* what, const PackedMemory& memory);
++  uint32_t restore_count() const {
++    return memory_.restore_count() + cpp_memory_.restore_count();
++  }
++
++  Heap* const heap_;
++  const std::shared_ptr<v8::TaskRunner> task_runner_;
++  PackedMemory memory_;
++  PackedMemory cpp_memory_;
++  // Whether another thread that needs `cpp_memory_` calls RestoreCppHeap().
++  // Protected by the cppgc::internal::PersistentRegionLock.
++  bool has_cpp_callback_ = false;
++  Phase phase_ = Phase::kInactive;
++  bool task_pending_ = false;
++  uint32_t task_id_ = 0;  // An older task does nothing.
++  bool was_used_ = false;
++  int checks_ = 0;
++  uint32_t restore_count_ = 0;
++  base::TimeDelta packing_time_;
++};
++
++#endif  // V8_HEAP_PACKING_SUPPORTED
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_IDLE_HEAP_PACKER_H_
+diff --git a/src/heap/idle-heap-reducer.cc b/src/heap/idle-heap-reducer.cc
+index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64a13099ab 100644
+--- a/src/heap/idle-heap-reducer.cc
++++ b/src/heap/idle-heap-reducer.cc
+@@ -23,6 +23,7 @@
+ #include "src/heap/local-heap-inl.h"
+ #include "src/heap/memory-allocator.h"
+ #include "src/heap/memory-pool.h"
++#include "src/heap/memory-reducer.h"
+ #include "src/heap/new-spaces-inl.h"
+ #include "src/heap/sweeper.h"
+ #include "src/init/isolate-group.h"
+@@ -50,6 +51,11 @@ namespace {
+ constexpr int kMaxBackoff = 8;
+ // Spare array slots worth a filler object.
+ constexpr uint32_t kMinTrimmedSlots = 4;
++#if V8_HEAP_PACKING_SUPPORTED
++// What has to be new since the last reduction to unpack the heap for another.
++constexpr size_t kMinCompiledFunctions = 64;
++constexpr size_t kMinGrowth = 1 * MB;
++#endif  // V8_HEAP_PACKING_SUPPORTED
+ 
+ base::TimeDelta Delay() {
+   return base::TimeDelta::FromMilliseconds(
+@@ -140,25 +146,75 @@ class IdleHeapReducer::PackingTask final : public CancelableTask {
+   IdleHeapReducer* const reducer_;
+ };
+ 
++// Another thread restored the heap, without anything else to notice it by.
++class IdleHeapReducer::RestoredTask final : public CancelableTask {
++ public:
++  explicit RestoredTask(IdleHeapReducer* reducer)
++      : CancelableTask(reducer->heap_->isolate()), reducer_(reducer) {}
++
++ private:
++  void RunInternal() override { reducer_->NotifyActivity(); }
++
++  IdleHeapReducer* const reducer_;
++};
++
+ IdleHeapReducer::IdleHeapReducer(Heap* heap)
+     : heap_(heap),
+       task_runner_(heap->GetForegroundTaskRunner(TaskPriority::kUserVisible)),
+-      last_full_gc_(base::TimeTicks::Now()) {}
++      last_full_gc_(base::TimeTicks::Now()) {
++#if V8_HEAP_PACKING_SUPPORTED
++  if (IdleHeapPacker::IsEnabled()) {
++    packer_ = std::make_unique<IdleHeapPacker>(heap);
++  }
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
++
++IdleHeapReducer::~IdleHeapReducer() = default;
++
++void IdleHeapReducer::RestorePackedMemory() {
++#if V8_HEAP_PACKING_SUPPORTED
++  if (packer_ && packer_->RestoreAll() && !heap_->IsTearingDown()) {
++    task_runner_->PostTask(std::make_unique<RestoredTask>(this));
++  }
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
++
++bool IdleHeapReducer::HasPackedMemory() const {
++#if V8_HEAP_PACKING_SUPPORTED
++  return packer_ && packer_->HasPackedMemory();
++#else
++  return false;
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
++
++void IdleHeapReducer::PrepareForScavenge() {
++#if V8_HEAP_PACKING_SUPPORTED
++  if (packer_) packer_->PrepareForScavenge();
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
+ 
+ void IdleHeapReducer::NotifyCompiled() {
+   compiled_since_reduction_ = true;
++  compiled_functions_++;
+   NotifyActivity();
+ }
+ 
+ void IdleHeapReducer::NotifyGarbageCollection(bool is_full_gc) {
+   if (is_full_gc) last_full_gc_ = base::TimeTicks::Now();
+-  if (!reducing_) NotifyActivity();
++  if (reducing_) return;
++  collected_since_reduction_ = true;
++  NotifyActivity();
+ }
+ 
+ void IdleHeapReducer::NotifyActivity() {
+   last_activity_ = base::TimeTicks::Now();
+   follow_up_ = false;
+-  if (!timer_pending_) Schedule(Delay() * backoff_);
++  if (timer_pending_) return;
++#if V8_HEAP_PACKING_SUPPORTED
++  // Packing does not wait as long as a reduction that was of little use before.
++  if (packer_) return Schedule(Delay());
++#endif  // V8_HEAP_PACKING_SUPPORTED
++  Schedule(Delay() * backoff_);
+ }
+ 
+ void IdleHeapReducer::Schedule(base::TimeDelta delay) {
+@@ -186,6 +242,12 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
+   const base::TimeDelta remaining =
+       last_activity_ + Delay() * backoff_ - now;
+   if (remaining > base::TimeDelta()) {
++#if V8_HEAP_PACKING_SUPPORTED
++    if (packer_) {
++      if (now - last_activity_ >= Delay()) packer_->Start();
++      return Schedule(std::min(remaining, Delay()));
++    }
++#endif  // V8_HEAP_PACKING_SUPPORTED
+     Schedule(remaining);
+     return;
+   }
+@@ -200,6 +262,23 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
+     Schedule(Delay());
+     return;
+   }
++#if V8_HEAP_PACKING_SUPPORTED
++  // An idle application still runs something now and then, for example a timer
++  // or what a GC calls. A few functions are not worth visiting all of the heap.
++  if (packer_ && !follow_up_ && !last_reduction_.IsNull() &&
++      compiled_functions_ + kept_functions_ < kMinCompiledFunctions &&
++      heap_->OldGenerationSizeOfObjects() < size_after_reduction_ + kMinGrowth) {
++    if (collected_since_reduction_) {
++      collected_since_reduction_ = false;
++      heap_->EnsureSweepingCompleted(
++          Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
++          CompleteSweepingReason::kMajorGC);
++      ReleaseGarbageCollectorMemory();
++    }
++    packer_->Start();
++    return;
++  }
++#endif  // V8_HEAP_PACKING_SUPPORTED
+   Reduce(stack_state);
+ }
+ 
+@@ -218,6 +297,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+   const size_t used_before = heap_->SizeOfObjects();
+   const size_t committed_before = heap_->CommittedMemory();
+ 
++  // All of the heap is about to be visited.
++  RestorePackedMemory();
++
+   HandleScope handle_scope(isolate);
+   reducing_ = true;
+   Statistics statistics;
+@@ -248,10 +330,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+           Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
+           CompleteSweepingReason::kMajorGC);
+     }
+-    ReleaseFreeNewSpaceMemory();
+-    ReleaseMarkingBitmaps();
+-    if (MemoryPool* pool = IsolateGroup::current()->memory_pool()) {
+-      pool->ReleaseImmediately(isolate);
++    ReleaseGarbageCollectorMemory();
++    if (MemoryReducerBase* memory_reducer = heap_->memory_reducer()) {
++      memory_reducer->NotifyIdleReduction();
+     }
+     PackWasmMemories();
+   }
+@@ -266,14 +347,27 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+     }
+   }
+   last_reduction_ = end;
++  compiled_functions_ = 0;
++  kept_functions_ = follow_up_ ? 0 : statistics.recent_functions;
++  collected_since_reduction_ = false;
++  size_after_reduction_ = heap_->OldGenerationSizeOfObjects();
+   compiled_since_reduction_ = false;
+   Trace(statistics, used_before, committed_before, end - start);
+ 
+   // What ran shortly before this reduction can go once it stays quiet.
+-  if (!follow_up_ && statistics.recent_functions > 0) {
++  size_t min_functions = 1;
++#if V8_HEAP_PACKING_SUPPORTED
++  if (packer_) min_functions = kMinCompiledFunctions;
++#endif  // V8_HEAP_PACKING_SUPPORTED
++  if (!follow_up_ && statistics.recent_functions >= min_functions) {
+     follow_up_ = true;
+     if (!timer_pending_) Schedule(Delay() * backoff_);
++    // That visits all of the heap again. If it is soon, wait for it.
++    if (backoff_ == 1) return;
+   }
++#if V8_HEAP_PACKING_SUPPORTED
++  if (packer_) packer_->Start();
++#endif  // V8_HEAP_PACKING_SUPPORTED
+ }
+ 
+ bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
+@@ -408,6 +502,14 @@ bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
+   return true;
+ }
+ 
++void IdleHeapReducer::ReleaseGarbageCollectorMemory() {
++  ReleaseFreeNewSpaceMemory();
++  ReleaseMarkingBitmaps();
++  if (MemoryPool* pool = IsolateGroup::current()->memory_pool()) {
++    pool->ReleaseImmediately(heap_->isolate());
++  }
++}
++
+ void IdleHeapReducer::ReleaseFreeNewSpaceMemory() {
+   NewSpace* new_space = heap_->new_space();
+   if (new_space == nullptr) return;
+diff --git a/src/heap/idle-heap-reducer.h b/src/heap/idle-heap-reducer.h
+index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa58186dd029f 100644
+--- a/src/heap/idle-heap-reducer.h
++++ b/src/heap/idle-heap-reducer.h
+@@ -12,6 +12,7 @@
+ #include "include/v8-platform.h"
+ #include "src/base/macros.h"
+ #include "src/base/platform/time.h"
++#include "src/heap/idle-heap-packer.h"
+ 
+ namespace v8::internal {
+ 
+@@ -30,6 +31,7 @@ class Heap;
+ class IdleHeapReducer final {
+  public:
+   explicit IdleHeapReducer(Heap* heap);
++  ~IdleHeapReducer();
+   IdleHeapReducer(const IdleHeapReducer&) = delete;
+   IdleHeapReducer& operator=(const IdleHeapReducer&) = delete;
+ 
+@@ -38,11 +40,22 @@ class IdleHeapReducer final {
+   void NotifyCompiled();
+   void NotifyGarbageCollection(bool is_full_gc);
+ 
++  // Any thread. See Heap::RestorePackedMemory().
++  void RestorePackedMemory();
++  bool HasPackedMemory() const;
++  // Main thread only. See IdleHeapPacker::PrepareForScavenge().
++  void PrepareForScavenge();
++
++  // Whether the heap is going to be reduced, or was found to be not worth it,
++  // once the isolate is quiet.
++  bool IsReductionPending() const { return timer_pending_; }
++
+  private:
+   using StackState = cppgc::EmbedderStackState;
+ 
+   class TimerTask;
+   class PackingTask;
++  class RestoredTask;
+ 
+   struct Statistics {
+     size_t functions = 0;           // Compiled functions seen.
+@@ -62,6 +75,8 @@ class IdleHeapReducer final {
+   // Unless there is less than `min_bytes` to discard. Returns whether to go on.
+   // If so, a GC has to follow before JavaScript runs.
+   bool DiscardCode(size_t min_bytes, Statistics* statistics);
++  // What a GC leaves behind outside of the old generation.
++  void ReleaseGarbageCollectorMemory();
+   void ReleaseFreeNewSpaceMemory();
+   void ReleaseMarkingBitmaps();
+   // --wasm-idle-packing. Memories that are used again are packed again after
+@@ -83,11 +98,21 @@ class IdleHeapReducer final {
+   bool timer_pending_ = false;
+   bool reducing_ = false;
+   bool compiled_since_reduction_ = false;
++  size_t compiled_functions_ = 0;    // Since the last reduction.
++  size_t size_after_reduction_ = 0;  // Of the old generation.
++  // Functions that the last reduction kept only because they had run recently,
++  // unless it was the follow-up that is meant for them.
++  size_t kept_functions_ = 0;
++  bool collected_since_reduction_ = false;
+   // The last reduction kept functions only because they had run recently.
+   bool follow_up_ = false;
+   bool packing_timer_pending_ = false;
+   bool has_restored_memory_ = false;
+   uint32_t restore_count_ = 0;
++#if V8_HEAP_PACKING_SUPPORTED
++  // Null without --idle-heap-packing.
++  std::unique_ptr<IdleHeapPacker> packer_;
++#endif  // V8_HEAP_PACKING_SUPPORTED
+ };
+ 
+ }  // namespace v8::internal
+diff --git a/src/heap/local-heap.cc b/src/heap/local-heap.cc
+index 2af826d284ad66fa676c98a0dd7cbc67a7b45661..7a1c2d5cbf37aa6f0071db3b96f6b75c308796a1 100644
+--- a/src/heap/local-heap.cc
++++ b/src/heap/local-heap.cc
+@@ -71,8 +71,12 @@ LocalHeap::LocalHeap(Heap* heap, ThreadKind kind,
+         V8::GetCurrentPlatform()->CreateBoostablePriorityScope();
+   }
+ 
++  // This can take a while, and must not keep the main thread from reaching a
++  // safepoint. What was packed since then is restored below.
++  if (!is_main_thread()) heap_->RestorePackedMemory();
+   heap_->safepoint()->AddLocalHeap(this, [this] {
+     if (!is_main_thread()) {
++      heap_->RestorePackedMemory();
+       if (heap_->incremental_marking()->IsMarking()) {
+         marking_barrier_->Activate(
+             heap_->incremental_marking()->IsCompacting());
+diff --git a/src/heap/memory-reducer.cc b/src/heap/memory-reducer.cc
+index bf443ba888919156a3bd2a4bf6e07af8ed5ccae1..af3e8a89acebe532db6e90b5c54679ef93e217d4 100644
+--- a/src/heap/memory-reducer.cc
++++ b/src/heap/memory-reducer.cc
+@@ -8,6 +8,7 @@
+ #include "src/heap/gc-tracer.h"
+ #include "src/heap/heap-controller.h"
+ #include "src/heap/heap-inl.h"
++#include "src/heap/idle-heap-reducer.h"
+ #include "src/heap/incremental-marking.h"
+ #include "src/heap/local-heap-inl.h"
+ #include "src/init/v8.h"
+@@ -83,7 +84,10 @@ void MemoryReducer::TimerTask::RunInternal() {
+       GetCommitedSize(heap),
+       false,
+       low_allocation_rate || optimize_for_memory,
+-      heap->incremental_marking()->CanAndShouldBeStarted(),
++      // An idle reduction collects more than this would.
++      heap->incremental_marking()->CanAndShouldBeStarted() &&
++          !(heap->idle_heap_reducer() &&
++            heap->idle_heap_reducer()->IsReductionPending()),
+   };
+   memory_reducer_->NotifyTimer(event);
+ }
+@@ -157,6 +161,12 @@ void MemoryReducer::NotifyPossibleGarbage() {
+   }
+ }
+ 
++void MemoryReducer::NotifyIdleReduction() {
++  // A timer that is pending does nothing in this state.
++  state_ = State::CreateDone(heap()->MonotonicallyIncreasingTimeInMs(),
++                             GetCommitedSize(heap()));
++}
++
+ bool MemoryReducer::WatchdogGC(const State& state, const Event& event) {
+   return state.last_gc_time_ms() != 0 &&
+          event.time_ms > state.last_gc_time_ms() + kWatchdogDelayMs;
+diff --git a/src/heap/memory-reducer.h b/src/heap/memory-reducer.h
+index cad98d6f84cd9a0750bf672e0aa947e72b9a9185..0d105345729034eb5cd64f8a0283c36291e06b18 100644
+--- a/src/heap/memory-reducer.h
++++ b/src/heap/memory-reducer.h
+@@ -24,6 +24,8 @@ class V8_EXPORT_PRIVATE MemoryReducerBase {
+   static std::unique_ptr<MemoryReducerBase> Create(Heap* heap);
+   virtual void NotifyMarkCompact(size_t committed_memory_before) = 0;
+   virtual void NotifyPossibleGarbage() = 0;
++  // Everything was collected just now (--idle-heap-reduction).
++  virtual void NotifyIdleReduction() {}
+   virtual bool ShouldGrowHeapSlowly() = 0;
+ 
+  protected:
+@@ -176,6 +178,7 @@ class V8_EXPORT_PRIVATE MemoryReducer final : public MemoryReducerBase {
+   // Callbacks.
+   void NotifyMarkCompact(size_t committed_memory_before) override;
+   void NotifyPossibleGarbage() override;
++  void NotifyIdleReduction() override;
+   // The step function that computes the next state from the current state and
+   // the incoming event.
+   static State Step(const State& state, const Event& event);
+diff --git a/src/heap/packed-memory.cc b/src/heap/packed-memory.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed827a09c58
+--- /dev/null
++++ b/src/heap/packed-memory.cc
+@@ -0,0 +1,897 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/heap/packed-memory.h"
++
++#if V8_HEAP_PACKING_SUPPORTED
++
++#include <string.h>
++
++#include <algorithm>
++
++#include "src/base/bits.h"
++#include "src/base/immediate-crash.h"
++#include "src/base/logging.h"
++#include "src/base/macros.h"
++#include "src/base/win32-headers.h"
++#include "src/init/v8.h"
++
++#include <windows.h>
++
++// This has to come after windows.h.
++#include <psapi.h>
++
++namespace v8::internal {
++
++namespace {
++
++constexpr size_t kPageSize = 4 * KB;
++constexpr size_t kPagesPerChunk = PackedMemory::kChunkSize / kPageSize;
++// What is looked at, and committed, at once.
++constexpr size_t kWindowSize = 256 * KB;
++constexpr size_t kPagesPerWindow = kWindowSize / kPageSize;
++constexpr size_t kArenaStep = 64 * KB;
++// Hitting the commit limit makes Windows extend the page file, if it may, which
++// takes a moment.
++constexpr int kMaxAttempts = 10;
++constexpr DWORD kRetryDelayMs = 50;
++
++using RtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
++
++HeapPackingCodec g_codec;
++RtlDllShutdownInProgress g_shutdown_in_progress = nullptr;
++void* g_decompress_workspace = nullptr;
++bool g_handler_installed = false;
++PackedMemory* g_first_memory = nullptr;
++// 0, or the id of the thread that holds the lock for all of the above and for
++// the state of all packed memories.
++std::atomic<uint32_t> g_own_lock{0};
++std::atomic<uint32_t>* g_lock_holder = &g_own_lock;
++std::atomic<int> g_lock_waiters{0};
++
++bool IsZero(const uint64_t* words, size_t count) {
++  for (const uint64_t* end = words + count; words < end; words += 8) {
++    if ((words[0] | words[1] | words[2] | words[3] | words[4] | words[5] |
++         words[6] | words[7]) != 0) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// One bit per page of [start, start + size), which is at most a window. Pages
++// with another protection than the usual one are returned in {others}.
++uint64_t CommittedPages(Address start, size_t size, DWORD protection,
++                        uint64_t* others = nullptr) {
++  uint64_t result = 0;
++  const Address end = start + size;
++  for (Address address = start; address < end;) {
++    MEMORY_BASIC_INFORMATION info;
++    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
++      break;
++    }
++    const Address region_end = std::min(
++        end, reinterpret_cast<Address>(info.BaseAddress) + info.RegionSize);
++    if (info.State == MEM_COMMIT) {
++      uint64_t* const target =
++          info.Protect == protection ? &result : others;
++      for (Address page = address; target && page < region_end;
++           page += kPageSize) {
++        *target |= uint64_t{1} << ((page - start) / kPageSize);
++      }
++    }
++    address = region_end;
++  }
++  return result;
++}
++
++// Pages of [start, start + size) that occupy memory of this process.
++uint64_t ResidentPages(Address start, size_t size) {
++  PSAPI_WORKING_SET_EX_INFORMATION info[kPagesPerWindow];
++  const size_t count = size / kPageSize;
++  for (size_t i = 0; i < count; ++i) {
++    info[i].VirtualAddress = reinterpret_cast<void*>(start + i * kPageSize);
++  }
++  if (!K32QueryWorkingSetEx(GetCurrentProcess(), info,
++                            static_cast<DWORD>(count * sizeof(info[0])))) {
++    return 0;
++  }
++  uint64_t result = 0;
++  for (size_t i = 0; i < count; ++i) {
++    if (info[i].VirtualAttributes.Valid) result |= uint64_t{1} << i;
++  }
++  return result;
++}
++
++[[noreturn]] void OutOfMemory() {
++  V8::FatalProcessOutOfMemory(nullptr, "Restoring the packed heap");
++}
++
++}  // namespace
++
++// Works in the exception handler of any thread, so it uses neither thread-local
++// variables nor anything that could wait for a suspended thread.
++class PackedMemory::Lock final {
++ public:
++  Lock() {
++    const uint32_t self = GetCurrentThreadId();
++    uint32_t expected = 0;
++    if (g_lock_holder->compare_exchange_strong(expected, self,
++                                               std::memory_order_acquire)) {
++      return;
++    }
++    g_lock_waiters.fetch_add(1, std::memory_order_relaxed);
++    do {
++      CHECK_NE(expected, self);
++      // ExitProcess() ends all other threads, whatever they were doing. A chunk
++      // counts as packed until it is restored, so this one can start over.
++      if (g_shutdown_in_progress != nullptr && g_shutdown_in_progress() &&
++          g_lock_holder->compare_exchange_strong(expected, self)) {
++        break;
++      }
++      expected = 0;
++      SwitchToThread();
++    } while (!g_lock_holder->compare_exchange_weak(expected, self,
++                                                   std::memory_order_acquire));
++    g_lock_waiters.fetch_sub(1, std::memory_order_relaxed);
++  }
++  ~Lock() { g_lock_holder->store(0, std::memory_order_release); }
++
++  static bool IsHeldByCurrentThread() {
++    return g_lock_holder->load(std::memory_order_relaxed) ==
++           GetCurrentThreadId();
++  }
++};
++
++// All threads of the process, each with a handle that it has added when it
++// started. A thread that is not in here yet has not run any code of V8, and has
++// to wait for the lock before it does. Opening the threads from outside, as
++// NtGetNextThread() does, is not possible in a sandboxed process: it finds none,
++// without an error.
++class PackedMemory::Threads final {
++ public:
++  // As a TLS callback, so it runs before the C runtime is initialized.
++  static void NTAPI OnThreadEvent(void* module, DWORD reason, void* reserved) {
++    if (reason == DLL_PROCESS_ATTACH || reason == DLL_THREAD_ATTACH) {
++      Add();
++    } else if (reason == DLL_THREAD_DETACH) {
++      Remove();
++    }
++  }
++
++  // Requires the lock.
++  static bool AreAllKnown() {
++    return !is_incomplete_ && Find(GetCurrentThreadId()) != nullptr;
++  }
++
++ private:
++  friend class PackedMemory::OtherThreads;
++
++  struct Thread {
++    HANDLE handle;
++    DWORD id;
++    bool is_suspended;
++  };
++
++  static Thread* Find(DWORD id) {
++    for (size_t i = 0; i < count_; ++i) {
++      if (threads_[i].id == id) return &threads_[i];
++    }
++    return nullptr;
++  }
++
++  static void Add() {
++    HANDLE handle = nullptr;
++    const bool success = DuplicateHandle(
++        GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
++        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
++    const DWORD id = GetCurrentThreadId();
++    Lock lock;
++    // One that was terminated did not remove itself.
++    Thread* thread = Find(id);
++    if (thread != nullptr) {
++      CloseHandle(thread->handle);
++    } else if (count_ < arraysize(threads_)) {
++      thread = &threads_[count_++];
++    }
++    if (thread == nullptr || !success) {
++      // From now on nothing is packed.
++      is_incomplete_ = true;
++      if (success) CloseHandle(handle);
++      if (thread != nullptr) *thread = threads_[--count_];
++      return;
++    }
++    *thread = {handle, id, false};
++  }
++
++  static void Remove() {
++    Lock lock;
++    Thread* const thread = Find(GetCurrentThreadId());
++    if (thread == nullptr) return;
++    CloseHandle(thread->handle);
++    *thread = threads_[--count_];
++  }
++
++  static Thread threads_[4096];
++  static size_t count_;
++  static bool is_incomplete_;
++};
++
++PackedMemory::Threads::Thread PackedMemory::Threads::threads_[4096];
++size_t PackedMemory::Threads::count_ = 0;
++bool PackedMemory::Threads::is_incomplete_ = false;
++
++struct PackedMemoryThreadCallback {
++  static void NTAPI Run(void* module, DWORD reason, void* reserved) {
++    PackedMemory::Threads::OnThreadEvent(module, reason, reserved);
++  }
++};
++
++// Suspends all other threads of the process. Requires the lock, so that two
++// threads never try to suspend each other. Suspended threads can hold any other
++// lock: only system calls and code without locks may run in this scope.
++class PackedMemory::OtherThreads final {
++ public:
++  OtherThreads() {
++    const DWORD self = GetCurrentThreadId();
++    for (size_t i = 0; i < Threads::count_; ++i) {
++      Threads::Thread& thread = Threads::threads_[i];
++      // Fails for a thread that was terminated.
++      thread.is_suspended =
++          thread.id != self &&
++          SuspendThread(thread.handle) != static_cast<DWORD>(-1);
++    }
++    // SuspendThread() does not wait until the thread has stopped, this does.
++    for (size_t i = 0; i < Threads::count_; ++i) {
++      if (!Threads::threads_[i].is_suspended) continue;
++      ::CONTEXT context;
++      context.ContextFlags = CONTEXT_CONTROL;
++      GetThreadContext(Threads::threads_[i].handle, &context);
++    }
++  }
++
++  ~OtherThreads() {
++    for (size_t i = 0; i < Threads::count_; ++i) {
++      Threads::Thread& thread = Threads::threads_[i];
++      if (thread.is_suspended) ResumeThread(thread.handle);
++      thread.is_suspended = false;
++    }
++  }
++};
++
++struct PackedMemoryExceptionHandler {
++  static LONG CALLBACK Handle(EXCEPTION_POINTERS* exception) {
++    // This may run before the thread-local variables of a thread exist.
++    const EXCEPTION_RECORD* record = exception->ExceptionRecord;
++    // ExceptionInformation[0] is 0 for reads and 1 for writes.
++    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
++        record->NumberParameters < 2 || record->ExceptionInformation[0] > 1) {
++      return EXCEPTION_CONTINUE_SEARCH;
++    }
++    // A crash in the code below.
++    if (PackedMemory::Lock::IsHeldByCurrentThread()) {
++      return EXCEPTION_CONTINUE_SEARCH;
++    }
++    // The code that is interrupted may be about to call GetLastError().
++    const DWORD last_error = GetLastError();
++    const bool restored = PackedMemory::TryRestore(
++        static_cast<Address>(record->ExceptionInformation[1]),
++        record->ExceptionInformation[0] == 1);
++    SetLastError(last_error);
++    return restored ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
++  }
++};
++
++// static
++void PackedMemory::SetCodec(const HeapPackingCodec& codec) {
++  CHECK_NOT_NULL(codec.compress);
++  CHECK_NOT_NULL(codec.decompress);
++  Lock lock;
++  CHECK_NULL(g_first_memory);
++  g_codec = codec;
++}
++
++// static
++void PackedMemory::SetLock(std::atomic<uint32_t>* lock) {
++  CHECK_NULL(g_first_memory);
++  g_lock_holder = lock;
++}
++
++// static
++bool PackedMemory::HasCodec() { return g_codec.compress != nullptr; }
++
++uint32_t PackedMemory::protection() const {
++  return is_read_only() ? PAGE_READONLY : PAGE_READWRITE;
++}
++
++PackedMemory::PackedMemory() : PackedMemory(Kind::kOwned) {}
++
++PackedMemory::PackedMemory(Kind kind) : kind_(kind) {
++  // This takes the loader lock, so it cannot wait until it is needed.
++  const auto shutdown_in_progress = reinterpret_cast<RtlDllShutdownInProgress>(
++      GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
++                     "RtlDllShutdownInProgress"));
++  Lock lock;
++  g_shutdown_in_progress = shutdown_in_progress;
++  if (!g_handler_installed) {
++    // Pages of it are only used once something is restored.
++    g_decompress_workspace = VirtualAlloc(
++        nullptr, std::max<size_t>(g_codec.decompress_workspace_size, 1),
++        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK_NOT_NULL(g_decompress_workspace);
++    CHECK_NOT_NULL(
++        AddVectoredExceptionHandler(1, PackedMemoryExceptionHandler::Handle));
++    g_handler_installed = true;
++  }
++  next_ = g_first_memory;
++  g_first_memory = this;
++}
++
++PackedMemory::~PackedMemory() {
++  RestoreAll();
++  Lock lock;
++  PackedMemory** link = &g_first_memory;
++  while (*link != this) link = &(*link)->next_;
++  *link = next_;
++  if (arena_ != nullptr) CHECK(VirtualFree(arena_, 0, MEM_RELEASE));
++}
++
++void PackedMemory::SetRanges(std::vector<Range> ranges) {
++  RestoreAll();
++  std::sort(ranges.begin(), ranges.end());
++  std::vector<Chunk> chunks;
++  size_t count = 0;
++  for (const Range& range : ranges) count += range.second / kChunkSize + 1;
++  chunks.reserve(count);
++  static_assert(kSystemPageSize == kPageSize);
++  for (const Range& range : ranges) {
++    DCHECK(IsAligned(range.first, kPageSize));
++    const Address begin = range.first & ~(kChunkSize - 1);
++    const Address end = range.first + range.second;
++    uint8_t skipped = static_cast<uint8_t>((range.first - begin) / kPageSize);
++    DCHECK(chunks.empty() || chunks.back().address + kChunkSize <= begin);
++    // The end of a large object may be left over.
++    for (Address address = begin; address + kChunkSize <= end;
++         address += kChunkSize) {
++      chunks.push_back(
++          {address, 0, 0, 0, State::kUnpacked, skipped, 0, 0, 0, 0});
++      skipped = 0;
++    }
++  }
++  const size_t arena_size = RoundUp(count * kChunkSize, kArenaStep);
++  CHECK_LE(arena_size, kMaxUInt32);
++
++  // Another thread may have accessed one of the chunks just now, and wait for
++  // the lock in the exception handler.
++  Lock lock;
++  chunks_.swap(chunks);
++  cursor_ = 0;
++  is_stopped_ = false;
++  owner_ = GetCurrentThreadId();
++  ReleaseArena();
++  if (arena_reserved_ < arena_size) {
++    if (arena_ != nullptr) CHECK(VirtualFree(arena_, 0, MEM_RELEASE));
++    arena_ = static_cast<uint8_t*>(
++        VirtualAlloc(nullptr, arena_size, MEM_RESERVE, PAGE_READWRITE));
++    arena_reserved_ = arena_ == nullptr ? 0 : arena_size;
++  }
++}
++
++bool PackedMemory::Pack(base::TimeTicks deadline) {
++  DCHECK(is_read_only() || owner_ == GetCurrentThreadId());
++  if (is_stopped_ || cursor_ == chunks_.size() || arena_ == nullptr) return true;
++  {
++    // Otherwise it could not be restored without another thread seeing that.
++    Lock lock;
++    if (!Threads::AreAllKnown()) return true;
++  }
++  const size_t workspace_size = RoundUp(g_codec.compress_workspace_size, 64);
++  void* const workspace =
++      VirtualAlloc(nullptr, workspace_size + kChunkSize + kChunkSize * 5 / 4,
++                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++  if (workspace == nullptr) return true;
++  do {
++    // Consecutive chunks of one window.
++    const size_t begin = cursor_;
++    const Address window = chunks_[begin].address & ~(kWindowSize - 1);
++    size_t end = begin + 1;
++    while (end < chunks_.size() &&
++           chunks_[end].address == chunks_[end - 1].address + kChunkSize &&
++           chunks_[end].address < window + kWindowSize) {
++      ++end;
++    }
++    PackWindow(begin, end, workspace);
++    cursor_ = end;
++  } while (!is_stopped_ && cursor_ < chunks_.size() &&
++           base::TimeTicks::Now() < deadline);
++  CHECK(VirtualFree(workspace, 0, MEM_RELEASE));
++  return is_stopped_ || cursor_ == chunks_.size();
++}
++
++void PackedMemory::PackWindow(size_t begin, size_t end, void* workspace) {
++  uint8_t* const scratch = static_cast<uint8_t*>(workspace) +
++                           RoundUp(g_codec.compress_workspace_size, 64);
++  uint8_t* const output = scratch + kChunkSize;
++  constexpr size_t kOutputSize = kChunkSize * 5 / 4;
++
++  if (std::none_of(chunks_.begin() + begin, chunks_.begin() + end,
++                   [](const Chunk& chunk) {
++                     return chunk.state == State::kUnpacked;
++                   })) {
++    return;
++  }
++  const Address start = chunks_[begin].address;
++  const size_t size = (end - begin) * kChunkSize;
++  uint64_t others = 0;
++  const uint64_t committed = CommittedPages(start, size, protection(), &others);
++  const uint64_t resident = ResidentPages(start, size) & committed;
++
++  for (size_t i = begin; i < end; ++i) {
++    Chunk& chunk = chunks_[i];
++    if (chunk.state != State::kUnpacked) continue;
++    const size_t shift = (i - begin) * kPagesPerChunk;
++    const uint64_t kMask = ((uint64_t{1} << kPagesPerChunk) - 1) &
++                           ~((uint64_t{1} << chunk.skipped) - 1);
++    if (((others >> shift) & kMask) != 0) {
++      // Restoring would not bring the protection back.
++      chunk.state = State::kIncompressible;
++      continue;
++    }
++    const uint32_t committed_pages =
++        static_cast<uint32_t>((committed >> shift) & kMask);
++    const uint32_t resident_pages =
++        static_cast<uint32_t>((resident >> shift) & kMask);
++    if (is_read_only() && committed_pages != kMask) {
++      // There are payloads that must stay inaccessible.
++      chunk.state = State::kIncompressible;
++      continue;
++    }
++    // Nothing to gain. In particular, do not read what was swapped out.
++    if (resident_pages == 0) continue;
++
++    // Packs the pages from the first to the last one that is not zero.
++    const uint8_t* source = reinterpret_cast<const uint8_t*>(chunk.address);
++    size_t first = kPagesPerChunk;
++    size_t last = 0;
++    for (size_t page = 0; page < kPagesPerChunk; ++page) {
++      if (!(committed_pages & (1 << page)) ||
++          IsZero(reinterpret_cast<const uint64_t*>(source + page * kPageSize),
++                 kPageSize / sizeof(uint64_t))) {
++        continue;
++      }
++      first = std::min(first, page);
++      last = page;
++    }
++    size_t compressed_size = 0;
++    size_t count = 0;
++    if (first < kPagesPerChunk) {
++      count = last - first + 1;
++      source += first * kPageSize;
++      const uint32_t needed = ((1 << count) - 1) << first;
++      if ((committed_pages & needed) != needed) {
++        for (size_t page = 0; page < count; ++page) {
++          uint8_t* const target = scratch + page * kPageSize;
++          if (committed_pages & (1 << (first + page))) {
++            memcpy(target, source + page * kPageSize, kPageSize);
++          } else {
++            memset(target, 0, kPageSize);
++          }
++        }
++        source = scratch;
++      }
++      compressed_size = g_codec.compress(workspace, source, count * kPageSize,
++                                         output, kOutputSize);
++      const size_t resident_size =
++          base::bits::CountPopulation(resident_pages) * kPageSize;
++      if (compressed_size == 0 || compressed_size > resident_size / 4 * 3) {
++        chunk.state = State::kIncompressible;
++        continue;
++      }
++    }
++
++    // Another thread that needs the memory after all takes the lock first.
++    Lock lock;
++    if (is_stopped_) return;
++    const size_t used = arena_used_ + RoundUp(compressed_size, 8);
++    if (used > arena_reserved_) return;
++    if (used > arena_committed_) {
++      const size_t step = std::min(RoundUp(used - arena_committed_, kArenaStep),
++                                   arena_reserved_ - arena_committed_);
++      if (!VirtualAlloc(arena_ + arena_committed_, step, MEM_COMMIT,
++                        PAGE_READWRITE)) {
++        return;
++      }
++      arena_committed_ += step;
++    }
++    memcpy(arena_ + arena_used_, output, compressed_size);
++    const size_t skipped_size = chunk.skipped * kPageSize;
++    if (!VirtualFree(reinterpret_cast<void*>(chunk.address + skipped_size),
++                     kChunkSize - skipped_size, MEM_DECOMMIT)) {
++      chunk.state = State::kIncompressible;
++      continue;
++    }
++    chunk.state = State::kPacked;
++    chunk.offset = static_cast<uint32_t>(arena_used_);
++    static_assert(kChunkSize <= 1 << 14);
++    chunk.size = static_cast<uint16_t>(compressed_size);
++    chunk.is_recompressed = false;
++    chunk.first = first % kPagesPerChunk;
++    chunk.count = count;
++    chunk.resident = base::bits::CountPopulation(resident_pages) - 1;
++    arena_used_ = used;
++    packed_chunks_.fetch_add(1, std::memory_order_relaxed);
++  }
++}
++
++bool PackedMemory::ReconsiderRestoredChunks(size_t min_count, bool all) {
++  const auto is_candidate = [all](const Chunk& chunk) {
++    return chunk.state == State::kRestored && (all || !chunk.packed_twice);
++  };
++  Lock lock;
++  const size_t count =
++      std::count_if(chunks_.begin(), chunks_.end(), is_candidate);
++  if (is_stopped_ || count < min_count) return false;
++  for (Chunk& chunk : chunks_) {
++    if (!is_candidate(chunk)) continue;
++    chunk.state = State::kUnpacked;
++    chunk.packed_twice = !all;
++  }
++  cursor_ = 0;
++  return true;
++}
++
++bool PackedMemory::Recompress(base::TimeTicks deadline) {
++  DCHECK(is_read_only() || owner_ == GetCurrentThreadId());
++  if (is_stopped_ || !is_packed() || g_codec.recompress == nullptr) return true;
++  const auto is_candidate = [](const Chunk& chunk) {
++    return chunk.state == State::kPacked && chunk.size > 0 &&
++           !chunk.is_recompressed;
++  };
++  auto it = std::find_if(chunks_.begin(), chunks_.end(), is_candidate);
++  if (it == chunks_.end()) return true;
++  const size_t workspace_size = RoundUp(g_codec.recompress_workspace_size, 64);
++  uint8_t* const workspace = static_cast<uint8_t*>(
++      VirtualAlloc(nullptr, workspace_size + 2 * kChunkSize,
++                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++  if (workspace == nullptr) return true;
++  uint8_t* const contents = workspace + workspace_size;
++  uint8_t* const output = contents + kChunkSize;
++  while (it != chunks_.end() && base::TimeTicks::Now() < deadline) {
++    Chunk& chunk = *it;
++    uint32_t offset;
++    size_t old_size;
++    {
++      Lock lock;
++      // Another thread can stop this at any time, and restore read-only chunks.
++      if (is_stopped_) break;
++      if (!is_candidate(chunk)) {
++        it = std::find_if(it, chunks_.end(), is_candidate);
++        continue;
++      }
++      offset = chunk.offset;
++      old_size = chunk.size;
++      ReadCopy(chunk, contents);
++    }
++    // There is only a point in a result that is smaller.
++    const size_t new_size =
++        g_codec.recompress(workspace, contents, chunk.count * kPageSize, output,
++                           old_size - 1);
++    {
++      Lock lock;
++      if (is_stopped_) break;
++      if (chunk.state == State::kPacked) {
++        // Only the owner moves copies.
++        CHECK_EQ(chunk.offset, offset);
++        CHECK_EQ(chunk.size, old_size);
++        if (new_size > 0) {
++          memcpy(arena_ + offset, output, new_size);
++          chunk.size = static_cast<uint16_t>(new_size);
++        }
++        chunk.is_recompressed = true;
++      }
++    }
++    it = std::find_if(it, chunks_.end(), is_candidate);
++  }
++  CHECK(VirtualFree(workspace, 0, MEM_RELEASE));
++  return is_stopped_ || it == chunks_.end();
++}
++
++void PackedMemory::Compact() {
++  std::vector<Chunk*> packed;
++  packed.reserve(chunks_.size());
++  // Until this is done, no other thread can restore anything.
++  Lock lock;
++  for (Chunk& chunk : chunks_) {
++    if (chunk.state == State::kPacked && chunk.size > 0) {
++      packed.push_back(&chunk);
++    }
++  }
++  std::sort(packed.begin(), packed.end(), [](const Chunk* a, const Chunk* b) {
++    return a->offset < b->offset;
++  });
++  size_t used = 0;
++  for (Chunk* chunk : packed) {
++    if (used != chunk->offset) {
++      memmove(arena_ + used, arena_ + chunk->offset, chunk->size);
++      chunk->offset = static_cast<uint32_t>(used);
++    }
++    used += RoundUp(chunk->size, 8);
++  }
++  arena_used_ = used;
++  const size_t needed = RoundUp(used, kPageSize);
++  if (needed < arena_committed_) {
++    CHECK(VirtualFree(arena_ + needed, arena_committed_ - needed,
++                      MEM_DECOMMIT));
++    arena_committed_ = needed;
++  }
++}
++
++bool PackedMemory::RestoreAll() {
++  // Only the owner packs, so it knows. Other threads synchronize with it before
++  // they call this.
++  const bool result = !is_stopped_.exchange(true);
++  if (!is_packed()) return result;
++  if (!is_read_only() && owner_ != GetCurrentThreadId()) {
++    RestoreAllBesideOwner();
++  }
++  if (!is_packed()) return result;
++  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
++    if (attempt > 0) Sleep(kRetryDelayMs);
++    Lock lock;
++    bool success;
++    if (!is_read_only() && owner_ == GetCurrentThreadId()) {
++      success = RestoreAllLocked();
++    } else {
++      OtherThreads suspended;
++      success = RestoreAllLocked();
++    }
++    if (success) return result;
++  }
++  OutOfMemory();
++}
++
++bool PackedMemory::IsOwnedByCurrentThread() const {
++  return owner_ == GetCurrentThreadId();
++}
++
++void PackedMemory::WaitForOwner() {
++  for (int i = 0; i < kMaxAttempts && is_packed(); ++i) {
++    const uint32_t count = restore_count();
++    Sleep(10);
++    if (restore_count() == count) break;
++  }
++}
++
++void PackedMemory::RestoreRange(Address begin, size_t size) {
++  if (!is_packed()) return;
++  DCHECK(IsOwnedByCurrentThread());
++  // The exception handler restores a chunk when it is accessed.
++  const auto next = std::upper_bound(
++      chunks_.begin(), chunks_.end(), begin,
++      [](Address value, const Chunk& chunk) { return value < chunk.address; });
++  auto it = next == chunks_.begin() ? next : next - 1;
++  for (; it != chunks_.end() && it->address < begin + size; ++it) {
++    if (it->address + kChunkSize <= begin || it->state != State::kPacked) {
++      continue;
++    }
++    // Any page of it will do but the first ones, which may not belong to it.
++    *reinterpret_cast<const volatile uint8_t*>(it->address + kChunkSize - 1);
++  }
++}
++
++void PackedMemory::RestoreAllBesideOwner() {
++  // The owner goes on while the copies are uncompressed, and only stops while
++  // they are put into place. Not more at once than it can wait for.
++  constexpr size_t kBatch = 8;
++  const HANDLE owner =
++      OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, owner_);
++  if (owner == nullptr) return;
++  uint8_t* const buffer = static_cast<uint8_t*>(
++      VirtualAlloc(nullptr, kBatch * kChunkSize, MEM_RESERVE | MEM_COMMIT,
++                   PAGE_READWRITE));
++  // Whatever goes wrong here, the caller tries again in another way.
++  bool success = buffer != nullptr;
++  for (size_t next = 0; success;) {
++    // The owner may be waiting for the lock to restore what it needs now.
++    while (g_lock_waiters.load(std::memory_order_relaxed) > 0) SwitchToThread();
++    Lock lock;
++    Chunk* batch[kBatch];
++    size_t count = 0;
++    for (; next < chunks_.size() && count < kBatch; ++next) {
++      if (chunks_[next].state != State::kPacked) continue;
++      batch[count] = &chunks_[next];
++      ReadCopy(chunks_[next], buffer + count * kChunkSize);
++      ++count;
++    }
++    if (count == 0) {
++      if (!is_packed()) ReleaseArena();
++      break;
++    }
++    if (SuspendThread(owner) == static_cast<DWORD>(-1)) break;
++    ::CONTEXT context;
++    context.ContextFlags = CONTEXT_CONTROL;
++    GetThreadContext(owner, &context);
++    for (size_t i = 0; i < count && success; ++i) {
++      Chunk& chunk = *batch[i];
++      uint8_t* const address = reinterpret_cast<uint8_t*>(chunk.address);
++      success = VirtualAlloc(address, kChunkSize, MEM_COMMIT, PAGE_READWRITE);
++      if (!success) break;
++      if (chunk.size > 0) {
++        memcpy(address + chunk.first * kPageSize, buffer + i * kChunkSize,
++               chunk.count * kPageSize);
++      }
++      chunk.state = State::kUnpacked;
++      packed_chunks_.fetch_sub(1, std::memory_order_relaxed);
++    }
++    ResumeThread(owner);
++  }
++  restore_count_.fetch_add(1, std::memory_order_relaxed);
++  if (buffer != nullptr) CHECK(VirtualFree(buffer, 0, MEM_RELEASE));
++  CloseHandle(owner);
++}
++
++PackedMemory::Statistics PackedMemory::GetStatistics() const {
++  Statistics result;
++  Lock lock;
++  for (const Chunk& chunk : chunks_) {
++    if (chunk.state == State::kPacked) {
++      ++result.packed_chunks;
++      result.resident_bytes += (chunk.resident + size_t{1}) * kPageSize;
++      result.compressed_bytes += chunk.size;
++    } else if (chunk.state == State::kRestored) {
++      ++result.restored_chunks;
++    }
++  }
++  return result;
++}
++
++// static
++PackedMemory* PackedMemory::Find(Address address, Chunk** chunk) {
++  PackedMemory* result = nullptr;
++  for (PackedMemory* memory = g_first_memory; memory != nullptr;
++       memory = memory->next_) {
++    auto it = std::upper_bound(
++        memory->chunks_.begin(), memory->chunks_.end(), address,
++        [](Address value, const Chunk& other) { return value < other.address; });
++    if (it == memory->chunks_.begin()) continue;
++    --it;
++    if (address - it->address >= kChunkSize) continue;
++    result = memory;
++    *chunk = &*it;
++    // Once everything was restored, another isolate may have got the page.
++    if (it->state == State::kPacked) break;
++  }
++  return result;
++}
++
++// static
++bool PackedMemory::TryRestore(Address address, bool is_write) {
++  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
++    if (attempt > 0) Sleep(kRetryDelayMs);
++    Lock lock;
++    Chunk* chunk;
++    PackedMemory* memory = Find(address, &chunk);
++    if (memory == nullptr) {
++      // It may have been packed when this thread ran into it, and SetRanges()
++      // left it out since, while this thread waited for the lock.
++      const Address page = address & ~(kPageSize - 1);
++      return CommittedPages(page, kPageSize, PAGE_READWRITE) != 0 ||
++             (!is_write &&
++              CommittedPages(page, kPageSize, PAGE_READONLY) != 0);
++    }
++    if (chunk->state != State::kPacked) {
++      // Another thread may have restored it since this one ran into it.
++      if (is_write && memory->is_read_only()) return false;
++      return CommittedPages(address & ~(kPageSize - 1), kPageSize,
++                            memory->protection()) != 0;
++    }
++    if (memory->is_read_only()) {
++      OtherThreads suspended;
++      if (memory->Restore(chunk)) return true;
++    } else if (memory->owner_ == GetCurrentThreadId()) {
++      if (memory->Restore(chunk)) return true;
++    } else {
++      // More accesses by this or another thread may follow at any time.
++      OtherThreads suspended;
++      if (memory->RestoreAllLocked()) return true;
++    }
++  }
++  OutOfMemory();
++}
++
++bool PackedMemory::Restore(Chunk* chunk) {
++  if (!VirtualAlloc(reinterpret_cast<void*>(chunk->address), kChunkSize,
++                    MEM_COMMIT, PAGE_READWRITE)) {
++    return false;
++  }
++  ReadCopy(*chunk, reinterpret_cast<uint8_t*>(chunk->address) +
++                       chunk->first * kPageSize);
++  if (is_read_only()) {
++    DWORD old;
++    VirtualProtect(reinterpret_cast<void*>(chunk->address), kChunkSize,
++                   PAGE_READONLY, &old);
++  }
++  chunk->state = State::kRestored;
++  packed_chunks_.fetch_sub(1, std::memory_order_relaxed);
++  restore_count_.fetch_add(1, std::memory_order_relaxed);
++  return true;
++}
++
++bool PackedMemory::RestoreAllLocked() {
++  for (size_t i = 0; i < chunks_.size();) {
++    if (chunks_[i].state != State::kPacked) {
++      ++i;
++      continue;
++    }
++    size_t end = i + 1;
++    while (end < chunks_.size() && end - i < kWindowSize / kChunkSize &&
++           chunks_[end].state == State::kPacked &&
++           chunks_[end].address == chunks_[end - 1].address + kChunkSize) {
++      ++end;
++    }
++    if (!VirtualAlloc(reinterpret_cast<void*>(chunks_[i].address),
++                      (end - i) * kChunkSize, MEM_COMMIT, PAGE_READWRITE)) {
++      // Adjacent chunks can belong to different reservations, as the segments
++      // of pointer tables do, and Windows only commits pages of one at a time.
++      // A chunk never does. What was committed has to be filled in any case,
++      // before other threads go on.
++      end = i + 1;
++      if (!VirtualAlloc(reinterpret_cast<void*>(chunks_[i].address), kChunkSize,
++                        MEM_COMMIT, PAGE_READWRITE)) {
++        return false;
++      }
++    }
++    packed_chunks_.fetch_sub(end - i, std::memory_order_relaxed);
++    const size_t begin = i;
++    for (; i < end; ++i) {
++      ReadCopy(chunks_[i], reinterpret_cast<uint8_t*>(chunks_[i].address) +
++                               chunks_[i].first * kPageSize);
++      chunks_[i].state = State::kUnpacked;
++    }
++    if (is_read_only()) {
++      DWORD old;
++      VirtualProtect(reinterpret_cast<void*>(chunks_[begin].address),
++                     (end - begin) * kChunkSize, PAGE_READONLY, &old);
++    }
++  }
++  restore_count_.fetch_add(1, std::memory_order_relaxed);
++  is_stopped_ = true;
++  ReleaseArena();
++  return true;
++}
++
++void PackedMemory::ReadCopy(const Chunk& chunk, uint8_t* target) {
++  if (chunk.size == 0) return;
++  if (!g_codec.decompress(g_decompress_workspace, arena_ + chunk.offset,
++                          chunk.size, target, chunk.count * kPageSize)) {
++    // CHECK() takes locks, which a suspended thread may hold.
++    IMMEDIATE_CRASH();
++  }
++}
++
++void PackedMemory::ReleaseArena() {
++  if (arena_committed_ > 0) {
++    CHECK(VirtualFree(arena_, arena_committed_, MEM_DECOMMIT));
++  }
++  arena_committed_ = 0;
++  arena_used_ = 0;
++}
++
++}  // namespace v8::internal
++
++// As in base/threading/thread_local_storage_win.cc: the linker collects all TLS
++// callbacks between .CRT$XLA and .CRT$XLZ, and must not discard this one.
++#ifdef _WIN64
++#pragma comment(linker, "/INCLUDE:_tls_used")
++#pragma comment(linker, "/INCLUDE:v8_packed_memory_thread_callback")
++extern "C" {
++#pragma const_seg(".CRT$XLC")
++extern const PIMAGE_TLS_CALLBACK v8_packed_memory_thread_callback;
++const PIMAGE_TLS_CALLBACK v8_packed_memory_thread_callback =
++    v8::internal::PackedMemoryThreadCallback::Run;
++#pragma const_seg()
++}  // extern "C"
++#endif  // _WIN64
++
++#endif  // V8_HEAP_PACKING_SUPPORTED
+diff --git a/src/heap/packed-memory.h b/src/heap/packed-memory.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..317a675fc8cd9d6a0e38968663bfb39c396ee138
+--- /dev/null
++++ b/src/heap/packed-memory.h
+@@ -0,0 +1,188 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_PACKED_MEMORY_H_
++#define V8_HEAP_PACKED_MEMORY_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "include/v8-heap-packing.h"
++#include "src/base/platform/time.h"
++#include "src/common/globals.h"
++
++#if V8_OS_WIN && V8_HOST_ARCH_X64
++#define V8_HEAP_PACKING_SUPPORTED 1
++#else
++#define V8_HEAP_PACKING_SUPPORTED 0
++#endif
++
++namespace v8::internal {
++
++#if V8_HEAP_PACKING_SUPPORTED
++
++// Memory of which the parts that are not in use are replaced by compressed
++// copies. A packed chunk is decommitted. An access to it raises an exception,
++// whose handler commits it again, restores its contents and lets the access
++// continue. System calls do not get this treatment: they fail if they are given
++// a pointer to a packed chunk.
++//
++// Between committing a chunk and restoring its contents, other threads can read
++// zeros from it without an exception. Therefore the memory may only be packed
++// while a single thread, the owner, accesses it, and any other thread has to
++// call RestoreAll() before it may join in; that suspends the owner. If another
++// thread runs into a packed chunk nevertheless, the handler does the same.
++//
++// This does not apply to read-only memory (Kind::kReadOnly), which any thread may
++// access at any time: there, all other threads are suspended whenever a chunk is
++// restored. That takes longer, but there is little of it. It has no owner, so
++// the functions for the owner need another lock of the caller.
++class PackedMemory final {
++ public:
++  // The heap of an application that is idle is used in small spots, and larger
++  // chunks do not compress noticeably better.
++  static constexpr size_t kChunkSize = size_t{16} * KB;
++
++  struct Statistics {
++    size_t packed_chunks = 0;
++    size_t restored_chunks = 0;  // Were packed, and used again since then.
++    size_t resident_bytes = 0;   // What the packed chunks occupied.
++    size_t compressed_bytes = 0;
++  };
++
++  enum class Kind { kOwned, kReadOnly };
++
++  // Ends at a multiple of the size of chunks or else does not include the rest.
++  // May start after the first pages of a chunk; those stay as they are.
++  using Range = std::pair<Address, size_t>;
++  static constexpr size_t kSystemPageSize = size_t{4} * KB;
++
++  static void SetCodec(const HeapPackingCodec& codec);
++  // See v8::SetHeapPackingLock().
++  static void SetLock(std::atomic<uint32_t>* lock);
++  static bool HasCodec();
++
++  PackedMemory();
++  ~PackedMemory();
++  explicit PackedMemory(Kind kind);
++  PackedMemory(const PackedMemory&) = delete;
++  PackedMemory& operator=(const PackedMemory&) = delete;
++
++  // Owner only. Restores everything and starts over with new ranges, which must
++  // not overlap and must stay reserved until the next call.
++  void SetRanges(std::vector<Range> ranges);
++
++  // Owner only, while no other thread accesses the memory. Packs until
++  // `deadline`. Returns true if there is nothing left to do.
++  bool Pack(base::TimeTicks deadline);
++
++  // Owner only. Lets the next Pack() look at the chunks again that were used
++  // since they were packed, except for those to which that happened twice.
++  // Returns false, without doing anything, if there are less than `min_count`.
++  // With `all`, it does not matter how often they were used before.
++  bool ReconsiderRestoredChunks(size_t min_count, bool all = false);
++
++  // Owner only. Replaces the compressed copies with smaller ones until
++  // `deadline`, as far as that was not done before. Returns true if there is
++  // nothing left to do. The memory is released by Compact().
++  bool Recompress(base::TimeTicks deadline);
++
++  // Owner only. Releases the compressed copies of chunks that were restored.
++  void Compact();
++
++  // Any thread. Afterwards all threads may access the memory: Pack() does
++  // nothing until SetRanges() is called again. Another thread than the owner has
++  // to make sure that the owner does neither of the two when it accesses the
++  // memory. Returns false if it was called before since SetRanges().
++  bool RestoreAll();
++
++  // Another thread than the owner, without holding locks, before RestoreAll().
++  // Something woke the owner up, probably user input. That matters more than
++  // what this thread is about to do, so let the owner restore what it needs
++  // first. Returns after 100 ms at the latest.
++  void WaitForOwner();
++
++  bool IsOwnedByCurrentThread() const;
++
++  // Owner only, before it commits pages of this memory by itself. A chunk of
++  // which some pages are committed again without its contents would be broken.
++  void RestoreRange(Address begin, size_t size);
++
++  bool is_stopped() const {
++    return is_stopped_.load(std::memory_order_relaxed);
++  }
++  bool is_packed() const {
++    return packed_chunks_.load(std::memory_order_relaxed) != 0;
++  }
++  // Changes whenever a chunk was restored.
++  uint32_t restore_count() const {
++    return restore_count_.load(std::memory_order_relaxed);
++  }
++  Statistics GetStatistics() const;
++
++ private:
++  enum class State : uint8_t {
++    kUnpacked,
++    kPacked,
++    kRestored,        // Was used after it had been packed.
++    kIncompressible,  // Or packing it failed.
++  };
++
++  struct Chunk {
++    Address address;
++    uint32_t offset;     // Of the compressed copy in the arena.
++    uint16_t size : 15;  // Of the compressed copy; 0 if all of it is zero.
++    uint16_t is_recompressed : 1;
++    State state : 6;
++    uint8_t skipped : 2;  // Number of pages at the start that do not belong to it.
++    uint8_t first : 2;   // The first page that is not zero.
++    uint8_t count : 3;   // Number of pages up to the last one that is not zero.
++    uint8_t packed_twice : 1;
++    uint8_t resident : 2;  // Number of resident pages before packing, minus 1.
++  };
++  static_assert(sizeof(Chunk) == 16);
++
++  class Lock;
++  class Threads;
++  class OtherThreads;
++  friend struct PackedMemoryExceptionHandler;
++  friend struct PackedMemoryThreadCallback;
++
++  // All of these require the lock. Find() returns where the address is packed,
++  // or else a memory that contained it at some time.
++  static PackedMemory* Find(Address address, Chunk** chunk);
++  static bool TryRestore(Address address, bool is_write);
++  bool Restore(Chunk* chunk);
++  bool RestoreAllLocked();
++  void ReadCopy(const Chunk& chunk, uint8_t* target);
++  bool is_read_only() const { return kind_ == Kind::kReadOnly; }
++  // Of the memory while it is not packed.
++  uint32_t protection() const;
++
++  void RestoreAllBesideOwner();
++  void PackWindow(size_t begin, size_t end, void* workspace);
++  void ReleaseArena();
++
++  const Kind kind_;
++  std::vector<Chunk> chunks_;  // Sorted by address.
++  size_t cursor_ = 0;          // Where Pack() continues.
++  uint8_t* arena_ = nullptr;
++  size_t arena_reserved_ = 0;
++  size_t arena_committed_ = 0;
++  size_t arena_used_ = 0;
++  uint32_t owner_ = 0;
++  std::atomic<bool> is_stopped_{true};
++  std::atomic<size_t> packed_chunks_{0};
++  std::atomic<uint32_t> restore_count_{0};
++  PackedMemory* next_ = nullptr;
++};
++
++#endif  // V8_HEAP_PACKING_SUPPORTED
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_PACKED_MEMORY_H_
+diff --git a/src/heap/read-only-spaces.cc b/src/heap/read-only-spaces.cc
+index 101e8d704cabea20089f5711e3e939e250862813..5760ee69ba00670f6beb328593014f0c80884f05 100644
+--- a/src/heap/read-only-spaces.cc
++++ b/src/heap/read-only-spaces.cc
+@@ -34,6 +34,10 @@ namespace v8 {
+ namespace internal {
+ 
+ ReadOnlyArtifacts::~ReadOnlyArtifacts() {
++#if V8_HEAP_PACKING_SUPPORTED
++  packed_memory_.reset();
++#endif  // V8_HEAP_PACKING_SUPPORTED
++
+   // Unregister ReadOnlyHeap guard regions before freeing the backing pages.
+   read_only_heap_.reset();
+ 
+@@ -91,6 +95,25 @@ void ReadOnlyArtifacts::MapPagesFromImage(Isolate* isolate) {
+       isolate->cage_base(), pages, page_allocator_->AllocatePageSize());
+ }
+ 
++#if V8_HEAP_PACKING_SUPPORTED
++PackedMemory* ReadOnlyArtifacts::GetOrCreatePackedMemory() {
++  packing_mutex_.AssertHeld();
++  if (!packed_memory_) {
++    std::vector<PackedMemory::Range> ranges;
++    for (size_t i = 0; i < pages_.size(); i++) {
++      if (!page_is_mapped_from_image_.empty() && page_is_mapped_from_image_[i]) {
++        continue;
++      }
++      ranges.emplace_back(pages_[i]->ChunkAddress(), pages_[i]->size());
++    }
++    packed_memory_ =
++        std::make_unique<PackedMemory>(PackedMemory::Kind::kReadOnly);
++    packed_memory_->SetRanges(std::move(ranges));
++  }
++  return packed_memory_.get();
++}
++#endif  // V8_HEAP_PACKING_SUPPORTED
++
+ void ReadOnlyArtifacts::InitializeChecksum(
+     SnapshotData* read_only_snapshot_data) {
+ #ifdef DEBUG
+diff --git a/src/heap/read-only-spaces.h b/src/heap/read-only-spaces.h
+index 49aab626f44179f4eb6a2cdec154953b1ae7698b..30a533f0f33d47630a7f30afa772e5f0366497da 100644
+--- a/src/heap/read-only-spaces.h
++++ b/src/heap/read-only-spaces.h
+@@ -11,6 +11,7 @@
+ 
+ #include "include/v8-platform.h"
+ #include "src/base/macros.h"
++#include "src/base/platform/mutex.h"
+ #include "src/common/globals.h"
+ #include "src/heap/allocation-result.h"
+ #include "src/heap/allocation-stats.h"
+@@ -19,6 +20,7 @@
+ #include "src/heap/heap-verifier.h"
+ #include "src/heap/heap.h"
+ #include "src/heap/memory-chunk-layout.h"
++#include "src/heap/packed-memory.h"
+ 
+ namespace v8 {
+ namespace internal {
+@@ -112,6 +114,14 @@ class ReadOnlyArtifacts final {
+ 
+   ReadOnlyHeap* read_only_heap() const { return read_only_heap_.get(); }
+ 
++#if V8_HEAP_PACKING_SUPPORTED
++  // The pages that are private memory of this process instead: they contain
++  // addresses of the embedded builtins or hashes, which differ from the file.
++  // See IdleHeapPacker, which creates it. Protected by the mutex.
++  base::Mutex* packing_mutex() { return &packing_mutex_; }
++  PackedMemory* GetOrCreatePackedMemory();
++#endif  // V8_HEAP_PACKING_SUPPORTED
++
+   void set_initial_next_unique_sfi_id(uint32_t id) {
+     initial_next_unique_sfi_id_ = id;
+   }
+@@ -190,6 +200,10 @@ class ReadOnlyArtifacts final {
+   std::optional<uint32_t> read_only_blob_checksum_;
+ #endif  // DEBUG
+   v8::PageAllocator* page_allocator_ = nullptr;
++#if V8_HEAP_PACKING_SUPPORTED
++  base::Mutex packing_mutex_;
++  std::unique_ptr<PackedMemory> packed_memory_;
++#endif  // V8_HEAP_PACKING_SUPPORTED
+ };
+ 
+ // -----------------------------------------------------------------------------
+diff --git a/src/heap/safepoint.h b/src/heap/safepoint.h
+index 0e40a79edd0fbc1be41c77a94ef91d097ad12590..5640b86c6fa0c98d4415585949c0e432fee4e219 100644
+--- a/src/heap/safepoint.h
++++ b/src/heap/safepoint.h
+@@ -49,6 +49,18 @@ class IsolateSafepoint final {
+ 
+   V8_EXPORT_PRIVATE void AssertMainThreadIsOnlyThread();
+ 
++  // Calls {callback} on the main thread if no other thread has a LocalHeap.
++  // None can be created before it returns. Returns whether it was called.
++  template <typename Callback>
++  bool CallIfMainThreadIsOnlyThread(Callback callback) {
++    base::RecursiveMutexGuard guard(&local_heaps_mutex_);
++    if (!local_heaps_head_->is_main_thread() || local_heaps_head_->next_) {
++      return false;
++    }
++    callback();
++    return true;
++  }
++
+   // This method ensures a safepoint for this Isolate but only if it can avoid a
+   // GC. This will always succeed without a shared heap but it might fail when a
+   // shared GC already locked this local_heaps_mutex_.
+diff --git a/src/heap/scavenger.cc b/src/heap/scavenger.cc
+index 219ca0a1b01707b31070143c1e51aee6b44aa227..cb4daa63bfcb5f2c7fee7516ea1eb5936d737a20 100644
+--- a/src/heap/scavenger.cc
++++ b/src/heap/scavenger.cc
+@@ -823,6 +823,15 @@ void ScavengerJobTask::ProcessItems(JobDelegate* delegate,
+   }
+ }
+ 
++// Runs a job on the main thread only.
++class MainThreadJobDelegate final : public JobDelegate {
++ public:
++  bool ShouldYield() override { return false; }
++  void NotifyConcurrencyIncrease() override {}
++  uint8_t GetTaskId() override { return 0; }
++  bool IsJoiningThread() const override { return true; }
++};
++
+ void ScavengerJobTask::ConcurrentScavengePages(Scavenger* scavenger) {
+   while (remaining_memory_chunks_.load(std::memory_order_relaxed) > 0) {
+     std::optional<size_t> index = generator_.GetNext();
+@@ -1594,7 +1603,7 @@ int NumberOfScavengeTasks(Heap* heap) {
+   // number of tasks is determined at runtime.
+   static constexpr int kMaxScavengerTasks = 8;
+ 
+-  if (!v8_flags.parallel_scavenge) {
++  if (!v8_flags.parallel_scavenge || heap->HasPackedMemory()) {
+     return 1;
+   }
+   const int num_scavenge_tasks =
+@@ -1762,8 +1771,15 @@ void ScavengerCollector::CollectGarbage() {
+         promoted_list, estimate_concurrency);
+     TRACE_GC_NOTE_WITH_FLOW("Parallel scavenge started",
+                             perfetto::Flow::ProcessScoped(job->trace_id()));
+-    std::unique_ptr<JobHandle> job_handle = V8::GetCurrentPlatform()->PostJob(
+-        v8::TaskPriority::kUserBlocking, std::move(job));
++    // No other thread may access a packed heap (--idle-heap-packing). Even a job
++    // that is only joined may run on another one, so do without the platform.
++    const bool is_packed = heap_->HasPackedMemory();
++    CHECK_IMPLIES(is_packed, scavengers.size() == 1);
++    std::unique_ptr<JobHandle> job_handle;
++    if (!is_packed) {
++      job_handle = V8::GetCurrentPlatform()->PostJob(
++          v8::TaskPriority::kUserBlocking, std::move(job));
++    }
+ 
+     // Iterate roots on the main thread while background threads scavenge pages.
+     {
+@@ -1794,11 +1810,18 @@ void ScavengerCollector::CollectGarbage() {
+ 
+     // Notify the job system that more work is available now that root scanning
+     // is finished.
+-    job_handle->NotifyConcurrencyIncrease();
++    if (is_packed) {
++      MainThreadJobDelegate delegate;
++      do {
++        job->Run(&delegate);
++      } while (job->GetMaxConcurrency(0) > 0);
++    } else {
++      job_handle->NotifyConcurrencyIncrease();
++    }
+ 
+     // Join the parallel job: participate in remaining work and wait for
+     // completion.
+-    job_handle->Join();
++    if (job_handle) job_handle->Join();
+     DCHECK(copied_list.IsEmpty());
+     DCHECK(promoted_list.IsEmpty());
+ 
+diff --git a/src/profiler/cpu-profiler.cc b/src/profiler/cpu-profiler.cc
+index 42f55de3ae2b650f086df5488fdc0e901ba1068a..9f543760566c9823b6b7024861443c0a73dd53aa 100644
+--- a/src/profiler/cpu-profiler.cc
++++ b/src/profiler/cpu-profiler.cc
+@@ -80,6 +80,8 @@ ProfilingScope::ProfilingScope(Isolate* isolate, ProfilerListener* listener)
+   profiler_count++;
+   isolate_->set_num_cpu_profilers(profiler_count);
+   isolate_->SetIsProfiling(true);
++  // The sampling thread reads the heap while this one is suspended.
++  isolate_->heap()->RestorePackedMemory();
+ #if V8_ENABLE_WEBASSEMBLY
+   wasm::GetWasmEngine()->EnableCodeLogging(isolate_);
+ #endif  // V8_ENABLE_WEBASSEMBLY
+diff --git a/src/sandbox/external-entity-table-inl.h b/src/sandbox/external-entity-table-inl.h
+index 2ffdb9cb3b3f72333e9943f26970ed3f963b6fa2..528003fdecd138958b7f8e267e836274e996dd21 100644
+--- a/src/sandbox/external-entity-table-inl.h
++++ b/src/sandbox/external-entity-table-inl.h
+@@ -449,6 +449,19 @@ void ExternalEntityTable<Entry, size>::IterateEntriesIn(Space* space,
+   }
+ }
+ 
++template <typename Entry, size_t size>
++template <typename Callback>
++void ExternalEntityTable<Entry, size>::IterateSegmentMemory(Space* space,
++                                                            Callback callback) {
++  static_assert(Base::kUseContiguousMemory);
++  DCHECK(space->BelongsTo(this));
++
++  base::MutexGuard guard(&space->mutex_);
++  for (auto segment : space->segments_) {
++    callback(this->base() + segment.offset(), kSegmentSize);
++  }
++}
++
+ #ifdef OBJECT_PRINT
+ 
+ template <typename Entry, size_t size>
+diff --git a/src/sandbox/external-entity-table.h b/src/sandbox/external-entity-table.h
+index 248f17b44c7076fbad740dbb51d757e71fafd43d..6551ad9d0981686bb8f76b8f32708d7086ae0c0d 100644
+--- a/src/sandbox/external-entity-table.h
++++ b/src/sandbox/external-entity-table.h
+@@ -282,6 +282,10 @@ class V8_EXPORT_PRIVATE ExternalEntityTable
+   void DetachSpaceFromReadOnlySegments(Space* space);
+   void ZeroInternalNullEntry();
+ 
++  // Calls `callback(start, size)` for the memory of every segment of the space.
++  template <typename Callback>
++  void IterateSegmentMemory(Space* space, Callback callback);
++
+ #ifdef OBJECT_PRINT
+   template <typename EntryCallback>
+   void Print(Space* space, const char* space_name, uint32_t lower,

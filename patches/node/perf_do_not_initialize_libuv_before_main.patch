@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do not initialize libuv before main
+
+A global variable called uv_hrtime(), which initializes libuv in every process
+that links Node.js, also in sandboxed renderers that never start it. That loads
+powrprof, umpdc, user32, gdi32, gdi32full, win32u, imm32 and mswsock. Read the
+same clock directly.
+
+diff --git a/src/node_perf.cc b/src/node_perf.cc
+index 74f3c1d8f9e289bb307bd023d6ed2eef18ea6ae0..cd1b4e731a54a231f33be9f27fdee3d95d2b1fa5 100644
+--- a/src/node_perf.cc
++++ b/src/node_perf.cc
+@@ -38,7 +38,27 @@ using v8::Value;
+ // Nanoseconds in a millisecond, as a float.
+ #define NANOS_PER_MILLIS 1e6
+ 
+-const uint64_t performance_process_start = PERFORMANCE_NOW();
++namespace {
++// The same clock as uv_hrtime(). This runs before main() in every process that
++// links Node.js, also in sandboxed renderers that never start it, and
++// uv_hrtime() would initialize libuv: that loads powrprof, umpdc, user32, gdi32,
++// gdi32full, win32u, imm32 and mswsock, 0.15 MiB of private data.
++uint64_t ProcessStartTime() {
++#ifdef _WIN32
++  LARGE_INTEGER frequency;
++  LARGE_INTEGER counter;
++  QueryPerformanceFrequency(&frequency);
++  QueryPerformanceCounter(&counter);
++  return static_cast<uint64_t>(
++      static_cast<double>(counter.QuadPart) /
++      (static_cast<double>(frequency.QuadPart) / 1e9));
++#else
++  return PERFORMANCE_NOW();
++#endif  // _WIN32
++}
++}  // namespace
++
++const uint64_t performance_process_start = ProcessStartTime();
+ const double performance_process_start_timestamp =
+     GetCurrentTimeInMicroseconds();
+ uint64_t performance_v8_start;

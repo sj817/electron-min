@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: create accessibility and input helpers on demand
+
+The MSAA object of the legacy window is created when a client asks for it, and
+DirectManipulation only if there is a precision touchpad. Session notifications
+use wtsapi32.dll just for the calls and a normal pool thread, common controls are
+registered when a control is created.
+
+The cost: a touchpad that is plugged in later scrolls like a mouse wheel until the
+page moves to another window.
+
+Features: DirectManipulationWithoutTouchpad, InitCommonControlsAtStartup (off).
+
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index a6895faebc17178fe6802d66a327b56df0dcfcca..d6bfc24d71ec013c747eb5ea3c682cfc3fdfab52 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -284,6 +284,10 @@
+ namespace content {
+ namespace {
+ 
++#if BUILDFLAG(IS_WIN)
++BASE_FEATURE(kInitCommonControlsAtStartup, base::FEATURE_DISABLED_BY_DEFAULT);
++#endif
++
+ #if defined(USE_GLIB)
+ static void GLibLogHandler(const gchar* log_domain,
+                            GLogLevelFlags log_level,
+@@ -1658,11 +1662,16 @@ bool BrowserMainLoop::InitializeToolkit() {
+   // See also GTK setup in EarlyInitialization, above, and associated comments.
+ 
+ #if BUILDFLAG(IS_WIN)
+-  INITCOMMONCONTROLSEX config;
+-  config.dwSize = sizeof(config);
+-  config.dwICC = ICC_WIN95_CLASSES;
+-  if (!InitCommonControlsEx(&config))
+-    PLOG(FATAL);
++  // Nothing here creates such controls. The dialogs that do are part of the
++  // system and load comctl32.dll by themselves.
++  if (base::FeatureList::IsEnabled(kInitCommonControlsAtStartup)) {
++    INITCOMMONCONTROLSEX config;
++    config.dwSize = sizeof(config);
++    config.dwICC = ICC_WIN95_CLASSES;
++    if (!InitCommonControlsEx(&config)) {
++      PLOG(FATAL);
++    }
++  }
+ #endif
+ 
+ #if defined(USE_AURA)
+diff --git a/content/browser/renderer_host/direct_manipulation_helper_win.cc b/content/browser/renderer_host/direct_manipulation_helper_win.cc
+index c47ef8b241a4ef038794b02a793fbd6843ffc6db..c7e8cbb0028242929172e25bf3e0ce2c79c680a0 100644
+--- a/content/browser/renderer_host/direct_manipulation_helper_win.cc
++++ b/content/browser/renderer_host/direct_manipulation_helper_win.cc
+@@ -6,9 +6,12 @@
+ 
+ #include <objbase.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <utility>
++#include <vector>
+ 
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/win/win_util.h"
+@@ -26,6 +29,45 @@ namespace {
+ 
+ constexpr gfx::Size kDefaultSize{1000, 1000};
+ 
++// Direct Manipulation is only used for precision touchpads (see
++// OnPointerHitTest()), but costs a library, a thread and COM in every process
++// with a page. Without it, a touchpad that is plugged in later scrolls with the
++// events of a mouse wheel until the page moves to another window.
++BASE_FEATURE(kDirectManipulationWithoutTouchpad,
++             base::FEATURE_DISABLED_BY_DEFAULT);
++
++// When in doubt, true.
++bool HasPrecisionTouchpad() {
++  UINT count = 0;
++  if (::GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) !=
++      0) {
++    return true;
++  }
++  // Leave some space in case that a device arrives just now.
++  std::vector<RAWINPUTDEVICELIST> devices(count + 8);
++  count = static_cast<UINT>(devices.size());
++  const UINT written = ::GetRawInputDeviceList(devices.data(), &count,
++                                               sizeof(RAWINPUTDEVICELIST));
++  if (written == static_cast<UINT>(-1)) {
++    return true;
++  }
++  devices.resize(written);
++  return std::ranges::any_of(devices, [](const RAWINPUTDEVICELIST& device) {
++    if (device.dwType != RIM_TYPEHID) {
++      return false;
++    }
++    RID_DEVICE_INFO info{};
++    info.cbSize = sizeof(info);
++    UINT size = sizeof(info);
++    constexpr USHORT kUsagePageDigitizer = 0x0D;
++    constexpr USHORT kUsageTouchPad = 0x05;
++    return ::GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICEINFO, &info,
++                                    &size) == sizeof(info) &&
++           info.hid.usUsagePage == kUsagePageDigitizer &&
++           info.hid.usUsage == kUsageTouchPad;
++  });
++}
++
+ }  // namespace
+ 
+ // static
+@@ -35,6 +77,11 @@ DirectManipulationHelper::CreateInstance(HWND window) {
+     return nullptr;
+   }
+ 
++  if (!base::FeatureList::IsEnabled(kDirectManipulationWithoutTouchpad) &&
++      !HasPrecisionTouchpad()) {
++    return nullptr;
++  }
++
+   // IDirectManipulationUpdateManager is the first COM object created by the
+   // application to retrieve other objects in the Direct Manipulation API.
+   // It also serves to activate and deactivate Direct Manipulation functionality
+diff --git a/content/browser/renderer_host/legacy_render_widget_host_win.cc b/content/browser/renderer_host/legacy_render_widget_host_win.cc
+index f33c6a991fe3f4cf21987ab39ec091cdd0a2d720..81150d732dfd06b9f1390c723ce394f2f75daccb 100644
+--- a/content/browser/renderer_host/legacy_render_widget_host_win.cc
++++ b/content/browser/renderer_host/legacy_render_widget_host_win.cc
+@@ -203,6 +203,23 @@ HWND LegacyRenderWidgetHostHWND::GetParent() {
+   return ::GetParent(hwnd());
+ }
+ 
++IAccessible* LegacyRenderWidgetHostHWND::window_accessible() {
++  if (!window_accessible_ && ::IsWindow(hwnd())) {
++    // Ignore failure from this call. Some SKUs of Windows such as Hololens do
++    // not support MSAA. It can dispatch messages, which can destroy `this`.
++    base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
++        msg_handler_weak_factory_.GetWeakPtr());
++    Microsoft::WRL::ComPtr<IAccessible> window_accessible;
++    ::CreateStdAccessibleObject(hwnd(), OBJID_WINDOW,
++                                IID_PPV_ARGS(&window_accessible));
++    if (!ref) {
++      return nullptr;
++    }
++    window_accessible_ = std::move(window_accessible);
++  }
++  return window_accessible_.Get();
++}
++
+ void LegacyRenderWidgetHostHWND::Show() {
+   ::ShowWindow(hwnd(), SW_SHOW);
+ }
+@@ -270,17 +287,6 @@ bool LegacyRenderWidgetHostHWND::InitOrDeleteSelf(HWND parent) {
+   }
+   ax_system_caret_ = std::move(ax_system_caret);
+ 
+-  // Ignore failure from this call. Some SKUs of Windows such as Hololens do not
+-  // support MSAA, and this call failing should not stop us from initializing
+-  // UI Automation support.
+-  Microsoft::WRL::ComPtr<IAccessible> window_accessible;
+-  ::CreateStdAccessibleObject(hwnd(), OBJID_WINDOW,
+-                              IID_PPV_ARGS(&window_accessible));
+-  if (!ref) {
+-    return false;
+-  }
+-  window_accessible_ = std::move(window_accessible);
+-
+   if (::ui::AXPlatform::GetInstance().IsUiaProviderEnabled()) {
+     // The usual way for UI Automation to obtain a fragment root is through
+     // WM_GETOBJECT. However, if there's a relation such as "Controller For"
+diff --git a/content/browser/renderer_host/legacy_render_widget_host_win.h b/content/browser/renderer_host/legacy_render_widget_host_win.h
+index 2d193e6f178e18086a8e92aad32be336945a21f7..b18eb0097fdc54b4ddb9f417abcafbe18b2b52b7 100644
+--- a/content/browser/renderer_host/legacy_render_widget_host_win.h
++++ b/content/browser/renderer_host/legacy_render_widget_host_win.h
+@@ -116,7 +116,9 @@ class CONTENT_EXPORT LegacyRenderWidgetHostHWND
+   void UpdateParent(HWND parent);
+   HWND GetParent();
+ 
+-  IAccessible* window_accessible() { return window_accessible_.Get(); }
++  // Creates the object when it is first asked for, which loads oleacc.dll. May
++  // return null.
++  IAccessible* window_accessible();
+ 
+   // Functions to show and hide the window.
+   void Show();
+diff --git a/content/browser/screenlock_monitor/screenlock_monitor_device_source_win.cc b/content/browser/screenlock_monitor/screenlock_monitor_device_source_win.cc
+index fe5d22be35796e95e9ea4718ad90466fe0b44557..320fb863520af6d26aac1a409dcad14f8fa9487c 100644
+--- a/content/browser/screenlock_monitor/screenlock_monitor_device_source_win.cc
++++ b/content/browser/screenlock_monitor/screenlock_monitor_device_source_win.cc
+@@ -9,24 +9,24 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
+-#include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "ui/base/win/session_change_observer.h"
+ #include "ui/gfx/win/singleton_hwnd.h"
+ 
+ namespace content {
+ namespace {
+ bool RegisterForSessionNotifications(HWND hwnd, DWORD flag) {
+-  base::OnceClosure wts_register = base::BindOnce(
+-      base::IgnoreResult(&::WTSRegisterSessionNotification), hwnd, flag);
+-
+-  base::ThreadPool::CreateCOMSTATaskRunner({})->PostTask(
+-      FROM_HERE, std::move(wts_register));
++  CHECK_EQ(flag, DWORD{NOTIFY_FOR_THIS_SESSION});
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock()},
++      base::BindOnce(base::IgnoreResult(&ui::RegisterSessionNotification),
++                     hwnd));
+ 
+   return true;
+ }
+ 
+ bool UnregisterFromSessionNotifications(HWND hwnd) {
+-  return ::WTSUnRegisterSessionNotification(hwnd);
++  return ui::UnregisterSessionNotification(hwnd);
+ }
+ }  // namespace
+ 
+diff --git a/ui/base/win/lock_state.cc b/ui/base/win/lock_state.cc
+index 563d6b09c1044fc31c2ec11874a9ef37ecd7b192..943bce2896bdc6eb3e65c272fcbe2658416c1900 100644
+--- a/ui/base/win/lock_state.cc
++++ b/ui/base/win/lock_state.cc
+@@ -9,7 +9,9 @@
+ #include <wtsapi32.h>
+ 
+ #include "base/functional/bind.h"
++#include "base/native_library.h"
+ #include "base/no_destructor.h"
++#include "base/scoped_native_library.h"
+ #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
+ #include "ui/base/win/session_change_observer.h"
+ 
+@@ -19,16 +21,25 @@ namespace {
+ 
+ // Checks if the current session is locked.
+ bool IsSessionLocked() {
++  // Only needed for this one call.
++  base::ScopedNativeLibrary library(base::LoadSystemLibrary(L"wtsapi32.dll"));
++  const auto query =
++      reinterpret_cast<decltype(&::WTSQuerySessionInformationW)>(
++          library.GetFunctionPointer("WTSQuerySessionInformationW"));
++  const auto free_memory = reinterpret_cast<decltype(&::WTSFreeMemory)>(
++      library.GetFunctionPointer("WTSFreeMemory"));
+   LPWSTR buffer = nullptr;
+   DWORD buffer_length = 0;
+-  if (!::WTSQuerySessionInformation(WTS_CURRENT_SERVER, WTS_CURRENT_SESSION,
+-                                    WTSSessionInfoEx, &buffer,
+-                                    &buffer_length) ||
+-      buffer_length < sizeof(WTSINFOEXW)) {
++  if (!query || !free_memory ||
++      !query(WTS_CURRENT_SERVER, WTS_CURRENT_SESSION, WTSSessionInfoEx,
++             &buffer, &buffer_length)) {
+     return false;
+   }
+ 
+-  absl::Cleanup wts_deleter = [buffer] { ::WTSFreeMemory(buffer); };
++  absl::Cleanup wts_deleter = [buffer, free_memory] { free_memory(buffer); };
++  if (buffer_length < sizeof(WTSINFOEXW)) {
++    return false;
++  }
+   auto* info = reinterpret_cast<WTSINFOEXW*>(buffer);
+   return info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+ }
+diff --git a/ui/base/win/session_change_observer.cc b/ui/base/win/session_change_observer.cc
+index dcef0d82b6d55e34f3a004cc9c32ac8e17cbe434..34ffa3e3f1fe5bdd8fe8c8101f4d02796c9e2a44 100644
+--- a/ui/base/win/session_change_observer.cc
++++ b/ui/base/win/session_change_observer.cc
+@@ -17,13 +17,30 @@
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/singleton.h"
++#include "base/native_library.h"
+ #include "base/observer_list.h"
+-#include "base/task/single_thread_task_runner.h"
++#include "base/scoped_native_library.h"
+ #include "base/task/thread_pool.h"
+ #include "ui/gfx/win/singleton_hwnd.h"
+ 
+ namespace ui {
+ 
++bool RegisterSessionNotification(HWND hwnd) {
++  base::ScopedNativeLibrary library(base::LoadSystemLibrary(L"wtsapi32.dll"));
++  const auto function =
++      reinterpret_cast<decltype(&::WTSRegisterSessionNotification)>(
++          library.GetFunctionPointer("WTSRegisterSessionNotification"));
++  return function && function(hwnd, NOTIFY_FOR_THIS_SESSION);
++}
++
++bool UnregisterSessionNotification(HWND hwnd) {
++  base::ScopedNativeLibrary library(base::LoadSystemLibrary(L"wtsapi32.dll"));
++  const auto function =
++      reinterpret_cast<decltype(&::WTSUnRegisterSessionNotification)>(
++          library.GetFunctionPointer("WTSUnRegisterSessionNotification"));
++  return function && function(hwnd);
++}
++
+ class SessionChangeObserver::WtsRegistrationNotificationManager {
+  public:
+   static WtsRegistrationNotificationManager* GetInstance() {
+@@ -36,13 +53,11 @@ class SessionChangeObserver::WtsRegistrationNotificationManager {
+         base::BindRepeating(&WtsRegistrationNotificationManager::OnWndProc,
+                             base::Unretained(this)));
+ 
+-    base::OnceClosure wts_register =
+-        base::BindOnce(base::IgnoreResult(&WTSRegisterSessionNotification),
+-                       gfx::SingletonHwnd::GetInstance()->hwnd(),
+-                       DWORD{NOTIFY_FOR_THIS_SESSION});
+-
+-    base::ThreadPool::CreateCOMSTATaskRunner({})->PostTask(
+-        FROM_HERE, std::move(wts_register));
++    // The call does not use COM: it does not need a thread of its own.
++    base::ThreadPool::PostTask(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(base::IgnoreResult(&RegisterSessionNotification),
++                       gfx::SingletonHwnd::GetInstance()->hwnd()));
+   }
+ 
+   WtsRegistrationNotificationManager(
+@@ -104,7 +119,7 @@ class SessionChangeObserver::WtsRegistrationNotificationManager {
+     //   2) WM_DESTROY fired by SingletonHwnd.
+     // Under both cases we are in shutdown, which means no other worker threads
+     // can be running.
+-    WTSUnRegisterSessionNotification(gfx::SingletonHwnd::GetInstance()->hwnd());
++    UnregisterSessionNotification(gfx::SingletonHwnd::GetInstance()->hwnd());
+     observer_list_.Notify(&SessionChangeObserver::ClearCallback);
+   }
+ 
+diff --git a/ui/base/win/session_change_observer.h b/ui/base/win/session_change_observer.h
+index 962a31e3c84bf46f7a22e1fb903459705ba0824a..fa395839001a2983a82cdad9566a1a078a169206 100644
+--- a/ui/base/win/session_change_observer.h
++++ b/ui/base/win/session_change_observer.h
+@@ -12,6 +12,12 @@
+ 
+ namespace ui {
+ 
++// Makes `hwnd` receive WM_WTSSESSION_CHANGE for the current session. The
++// registration outlives the libraries that this needs, so they are only loaded
++// for the time of the call. May block.
++COMPONENT_EXPORT(UI_BASE) bool RegisterSessionNotification(HWND hwnd);
++COMPONENT_EXPORT(UI_BASE) bool UnregisterSessionNotification(HWND hwnd);
++
+ // Calls the provided callback on WM_WTSSESSION_CHANGE messages along with
+ // managing the tricky business of observing a singleton object. Only
+ // WTS_SESSION_LOCK and WTS_SESSION_UNLOCK events trigger the callback

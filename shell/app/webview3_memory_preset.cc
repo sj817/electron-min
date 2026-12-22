@@ -37,6 +37,19 @@ constexpr char kSemiSpaceFlag[] = "--max-semi-space-size=4";
 // Commits the pages of large WebAssembly memories when they are first used
 // (v8/src/trap-handler/trap-handler.h); modules often declare far more.
 constexpr char kWasmLazyCommitFlag[] = "--wasm-lazy-commit";
+// Drops compiled code that has not run recently and compacts the heap once an
+// isolate has been quiet for ten seconds (v8/src/heap/idle-heap-reducer.h).
+constexpr char kIdleHeapReductionFlag[] = "--idle-heap-reduction";
+// Lets those reductions shrink the string table, too.
+constexpr char kShrinkStringTableFlag[] = "--shrink-string-table";
+// Gives the free pages inside of Oilpan (Blink's GC heap) blocks back during
+// those reductions. Off upstream on Windows, where V8 does not discard memory.
+constexpr char kOilpanDecommitFlag[] = "--cppgc-decommit-free-memory";
+// Compresses those memories while their isolate is idle.
+constexpr char kWasmIdlePackingFlag[] = "--wasm-idle-packing";
+// Does the same with the parts of the JavaScript heap that are not used while
+// the isolate is idle (v8/src/heap/idle-heap-packer.h).
+constexpr char kIdleHeapPackingFlag[] = "--idle-heap-packing";
 constexpr char kNetworkInProcessFeature[] = "NetworkServiceInProcess2";
 constexpr char kCompressParkableStringsFeature[] = "CompressParkableStrings";
 constexpr char kLessAggressiveParkableStringFeature[] =
@@ -45,6 +58,9 @@ constexpr char kLessAggressiveParkableStringFeature[] =
 // reclaim, so it stops faulting trimmed pages back into idle processes.
 constexpr char kAdaptiveReclaimFeature[] =
     "PartitionAllocAdaptiveMemoryReclaimInterval";
+// Asks for the frequency of the processors once per second, for as long as the
+// app runs. Only powerMonitor's 'speed-limit-change' event needs it.
+constexpr char kPollSpeedLimitFeature[] = "PollSpeedLimit";
 // Caps every thread pool group and Node's V8 workers, and folds the audio and
 // presentation groups into the foreground group (patched base thread pool).
 constexpr char kLeanThreadsSwitch[] = "webview3-lean-threads";
@@ -142,6 +158,27 @@ void SetFeature(base::CommandLine* command_line,
       list);
 }
 
+// Whether |js_flags| sets the V8 flag |name|, either way.
+bool HasJsFlag(std::string_view js_flags, std::string_view name) {
+  for (std::string_view flag :
+       base::SplitStringPiece(js_flags, " ,", base::TRIM_WHITESPACE,
+                              base::SPLIT_WANT_NONEMPTY)) {
+    std::string normalized;
+    base::ReplaceChars(flag.substr(0, flag.find('=')), "_", "-", &normalized);
+    std::string_view given = base::TrimString(normalized, "-", base::TRIM_LEADING);
+    if (given == name)
+      return true;
+    if (given.starts_with("no")) {
+      given.remove_prefix(2);
+      if (given.starts_with('-'))
+        given.remove_prefix(1);
+      if (given == name)
+        return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
@@ -154,14 +191,20 @@ void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
       command_line->GetSwitchValueASCII(blink::switches::kJavaScriptFlags);
   std::string js_flags = app_js_flags;
   const auto add_js_flag = [&](std::string_view name, std::string_view flag) {
-    if (app_js_flags.find(name) != std::string::npos)
+    if (HasJsFlag(app_js_flags, name))
       return;
     if (!js_flags.empty())
       js_flags += ' ';
     js_flags += flag;
   };
-  add_js_flag("semi-space-size", kSemiSpaceFlag);
+  if (!HasJsFlag(app_js_flags, "min-semi-space-size"))
+    add_js_flag("max-semi-space-size", kSemiSpaceFlag);
   add_js_flag("wasm-lazy-commit", kWasmLazyCommitFlag);
+  add_js_flag("idle-heap-reduction", kIdleHeapReductionFlag);
+  add_js_flag("shrink-string-table", kShrinkStringTableFlag);
+  add_js_flag("cppgc-decommit-free-memory", kOilpanDecommitFlag);
+  add_js_flag("wasm-idle-packing", kWasmIdlePackingFlag);
+  add_js_flag("idle-heap-packing", kIdleHeapPackingFlag);
   if (js_flags != app_js_flags) {
     command_line->AppendSwitchASCII(blink::switches::kJavaScriptFlags,
                                     js_flags);
@@ -189,6 +232,7 @@ void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
     SetFeature(command_line, kNetworkInProcessFeature, true);
 
   if (preset >= Preset::kLean) {
+    SetFeature(command_line, kPollSpeedLimitFeature, false);
     command_line->AppendSwitch(::switches::kDisableGpu);
     command_line->AppendSwitch(::switches::kInProcessGPU);
     if (!command_line->HasSwitch(kWebGLSwitch))

@@ -1,0 +1,626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: feat: compress Wasm memory while idle
+
+With --wasm-idle-packing, the idle heap reduction replaces each 64 KiB chunk of a
+lazily committed Wasm memory by a compressed copy and decommits it. The exception
+handler that commits chunks on first access also restores them. The codec comes
+from the embedder, so V8 gets no new dependency.
+
+Not packed: shared memories, memories below the lazy commit limit, and memories
+of which a pointer was ever given to a system call.
+
+Neither this flag nor --cppgc-decommit-free-memory affects generated code, so
+leave both out of the flag hash that code caches are checked against.
+
+diff --git a/include/v8-wasm-lazy-commit.h b/include/v8-wasm-lazy-commit.h
+index c62a3c5a15e2fe5a02b9f2ec4a5bdb6d408f1df5..3dd9a355afc345c0a48119549f0f7b709f087352 100644
+--- a/include/v8-wasm-lazy-commit.h
++++ b/include/v8-wasm-lazy-commit.h
+@@ -50,6 +50,19 @@ V8_EXPORT std::shared_ptr<BackingStore> GetBackingStoreForUserModeAccess(
+  */
+ V8_EXPORT void CommitWasmMemoryRange(const void* start, size_t length);
+ 
++/**
++ * With --wasm-idle-packing, lazily committed memories are compressed while their
++ * isolate is idle and restored when they are accessed. `compress` returns the
++ * number of bytes written, or 0 if they do not fit. `decompress` runs in an
++ * exception handler: it must not allocate memory or take locks. Set this before
++ * the first isolate is created.
++ */
++V8_EXPORT void SetWasmMemoryCodec(
++    size_t (*compress)(const void* source, size_t source_size, void* target,
++                       size_t target_capacity),
++    bool (*decompress)(const void* source, size_t source_size, void* target,
++                       size_t target_size));
++
+ }  // namespace v8
+ 
+ #endif  // V8_WASM_LAZY_COMMIT_H_
+diff --git a/src/api/api.cc b/src/api/api.cc
+index b24312063db5ac6ff160fa81fc984666ee71f3d7..d57ff86963aaece89266bb81b674e3969cab603d 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -4421,6 +4421,16 @@ void CommitWasmMemoryRange(const void* start, size_t length) {
+ #endif
+ }
+ 
++void SetWasmMemoryCodec(
++    size_t (*compress)(const void* source, size_t source_size, void* target,
++                       size_t target_capacity),
++    bool (*decompress)(const void* source, size_t source_size, void* target,
++                       size_t target_size)) {
++#if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  i::trap_handler::SetLazyMemoryCodec(compress, decompress);
++#endif
++}
++
+ void* GetArrayBufferDataForRange(Local<ArrayBufferBase> buffer, size_t offset,
+                                  size_t length) {
+   auto self = Utils::OpenDirectHandle(*buffer);
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 9f115bf5d928f835fa6df76f7933960e47eb4eb9..6f33d7bddc5e64e561b3d826f4b02821db1dc1c3 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2360,6 +2360,9 @@ DEFINE_BOOL_READONLY(wasm_memory64_trap_handling, false,
+ DEFINE_BOOL(wasm_lazy_commit, false,
+             "Commit the pages of large Wasm memories when they are first "
+             "accessed (only has an effect on Windows x64)")
++DEFINE_BOOL(wasm_idle_packing, false,
++            "Compress the memories of --wasm-lazy-commit while the isolate is "
++            "idle (needs --idle-heap-reduction)")
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE
+ // DrumBrake flags.
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index 659505a155ced21d9f766c48a9a7e1ae14bef474..e11eb529d951f5e0453e0c49e6bc2f5eb1ac04da 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -759,11 +759,13 @@ uint32_t ComputeFlagListHash() {
+     if (flag.PointsTo(&v8_flags.idle_heap_reduction) ||
+         flag.PointsTo(&v8_flags.idle_heap_reduction_delay_ms) ||
+         flag.PointsTo(&v8_flags.idle_heap_reduction_min_kb) ||
+-        flag.PointsTo(&v8_flags.shrink_string_table)) {
++        flag.PointsTo(&v8_flags.shrink_string_table) ||
++        flag.PointsTo(&v8_flags.cppgc_decommit_free_memory)) {
+       continue;
+     }
+ #if V8_ENABLE_WEBASSEMBLY
+     if (flag.PointsTo(&v8_flags.wasm_lazy_commit)) continue;
++    if (flag.PointsTo(&v8_flags.wasm_idle_packing)) continue;
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+     // The following flags are implied by --predictable (some negated).
+diff --git a/src/heap/idle-heap-reducer.cc b/src/heap/idle-heap-reducer.cc
+index 195d08da9b771f69d55264132512523f3e293880..905d8087bf5dd8c84fdb10baa4c209924143c7ef 100644
+--- a/src/heap/idle-heap-reducer.cc
++++ b/src/heap/idle-heap-reducer.cc
+@@ -39,6 +39,7 @@
+ #include "src/utils/allocation.h"
+ 
+ #if V8_ENABLE_WEBASSEMBLY
++#include "src/trap-handler/trap-handler.h"
+ #include "src/wasm/wasm-engine.h"
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+@@ -128,6 +129,17 @@ class IdleHeapReducer::TimerTask final : public CancelableTask {
+   const StackState stack_state_;
+ };
+ 
++class IdleHeapReducer::PackingTask final : public CancelableTask {
++ public:
++  explicit PackingTask(IdleHeapReducer* reducer)
++      : CancelableTask(reducer->heap_->isolate()), reducer_(reducer) {}
++
++ private:
++  void RunInternal() override { reducer_->OnPackingTimer(); }
++
++  IdleHeapReducer* const reducer_;
++};
++
+ IdleHeapReducer::IdleHeapReducer(Heap* heap)
+     : heap_(heap),
+       task_runner_(heap->GetForegroundTaskRunner(TaskPriority::kUserVisible)),
+@@ -241,6 +253,7 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+     if (MemoryPool* pool = IsolateGroup::current()->memory_pool()) {
+       pool->ReleaseImmediately(isolate);
+     }
++    PackWasmMemories();
+   }
+   reducing_ = false;
+ 
+@@ -443,6 +456,39 @@ void IdleHeapReducer::ReleaseMarkingBitmaps() {
+   }
+ }
+ 
++void IdleHeapReducer::PackWasmMemories() {
++#if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  if (!v8_flags.wasm_idle_packing) return;
++  if (trap_handler::PackLazyMemories(heap_->isolate()) == 0) return;
++  restore_count_ = trap_handler::GetLazyMemoryRestoreCount();
++  has_restored_memory_ = false;
++  SchedulePacking();
++#endif  // V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++}
++
++void IdleHeapReducer::SchedulePacking() {
++  if (packing_timer_pending_ || heap_->IsTearingDown()) return;
++  packing_timer_pending_ = true;
++  task_runner_->PostDelayedTask(std::make_unique<PackingTask>(this),
++                                2 * Delay().InSecondsF());
++}
++
++void IdleHeapReducer::OnPackingTimer() {
++  packing_timer_pending_ = false;
++#if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  const uint32_t count = trap_handler::GetLazyMemoryRestoreCount();
++  if (count != restore_count_) {
++    restore_count_ = count;
++    has_restored_memory_ = true;
++    SchedulePacking();
++  } else if (has_restored_memory_) {
++    PackWasmMemories();
++  }
++  // Otherwise everything stays packed. Do not keep waking up an idle process:
++  // using it again compiles functions, which leads to the next reduction.
++#endif  // V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++}
++
+ void IdleHeapReducer::Trace(const Statistics& statistics, size_t used_before,
+                             size_t committed_before,
+                             base::TimeDelta duration) const {
+diff --git a/src/heap/idle-heap-reducer.h b/src/heap/idle-heap-reducer.h
+index b63737f7d23000d153062738e4d01c55a460bc7e..0e780b408369acf99ccbe9c410477ad8490f4897 100644
+--- a/src/heap/idle-heap-reducer.h
++++ b/src/heap/idle-heap-reducer.h
+@@ -42,6 +42,7 @@ class IdleHeapReducer final {
+   using StackState = cppgc::EmbedderStackState;
+ 
+   class TimerTask;
++  class PackingTask;
+ 
+   struct Statistics {
+     size_t functions = 0;           // Compiled functions seen.
+@@ -63,6 +64,11 @@ class IdleHeapReducer final {
+   bool DiscardCode(size_t min_bytes, Statistics* statistics);
+   void ReleaseFreeNewSpaceMemory();
+   void ReleaseMarkingBitmaps();
++  // --wasm-idle-packing. Memories that are used again are packed again after
++  // they were left alone for one interval, whether or not there was a GC.
++  void PackWasmMemories();
++  void SchedulePacking();
++  void OnPackingTimer();
+   void Trace(const Statistics& statistics, size_t used_before,
+              size_t committed_before, base::TimeDelta duration) const;
+ 
+@@ -79,6 +85,9 @@ class IdleHeapReducer final {
+   bool compiled_since_reduction_ = false;
+   // The last reduction kept functions only because they had run recently.
+   bool follow_up_ = false;
++  bool packing_timer_pending_ = false;
++  bool has_restored_memory_ = false;
++  uint32_t restore_count_ = 0;
+ };
+ 
+ }  // namespace v8::internal
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+index 934d2374c60c96e3265cdb229ec603c415179440..11bd4d468e2d73d6bac0894f499476c832f55aec 100644
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -505,7 +505,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+       });
+       trap_handler::MakeCoveredMemoryLazy(
+           reinterpret_cast<uintptr_t>(backing_store->buffer_start()),
+-          initial_size);
++          initial_size, shared ? nullptr : isolate);
+       backing_store->set_flag(kIsLazilyCommitted);
+     }
+ #endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+diff --git a/src/trap-handler/handler-inside-win.cc b/src/trap-handler/handler-inside-win.cc
+index 81e7fb7ecf30551ebc0cbac3ca46737d9a9b2dee..fbc9a144291e83085ec2b72369b65ec83a66648b 100644
+--- a/src/trap-handler/handler-inside-win.cc
++++ b/src/trap-handler/handler-inside-win.cc
+@@ -94,6 +94,7 @@ TH_DISABLE_ASAN bool CommitChunk(CoveredMemoryRecord* memory, uintptr_t addr) {
+     if (VirtualAlloc(reinterpret_cast<void*>(memory->base + begin), size,
+                      MEM_COMMIT, PAGE_READWRITE) != nullptr) {
+       ++memory->lazy_commit_count;
++      RestorePackedChunks(memory, begin, size);
+       return true;
+     }
+     if (shift == kMinChunkShift) return false;
+diff --git a/src/trap-handler/handler-outside-win.cc b/src/trap-handler/handler-outside-win.cc
+index bf76ab60401af882bdb28b6164836238de4a1858..c3c8d7b16f010b4b7ae85d41361702b58bc37ba9 100644
+--- a/src/trap-handler/handler-outside-win.cc
++++ b/src/trap-handler/handler-outside-win.cc
+@@ -22,6 +22,9 @@
+ 
+ #include <windows.h>
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "src/trap-handler/handler-inside-win.h"
+ #include "src/trap-handler/trap-handler-internal.h"
+ #include "src/trap-handler/trap-handler.h"
+@@ -85,7 +88,8 @@ bool HasCommitBudget(size_t size) {
+   return GlobalMemoryStatusEx(&status) && status.ullAvailPageFile >= size;
+ }
+ 
+-void MakeCoveredMemoryLazy(uintptr_t base, size_t accessible_size) {
++void MakeCoveredMemoryLazy(uintptr_t base, size_t accessible_size,
++                           const void* owner) {
+   TH_CHECK(g_is_trap_handler_enabled);
+   TH_CHECK(base % kWasmPageSize == 0);
+   TH_CHECK(accessible_size % kWasmPageSize == 0);
+@@ -96,6 +100,7 @@ void MakeCoveredMemoryLazy(uintptr_t base, size_t accessible_size) {
+   TH_CHECK(memory->lazy_state == CoveredMemoryRecord::kNotLazy);
+   TH_CHECK(accessible_size <= memory->size);
+   memory->accessible_size = accessible_size;
++  memory->owner = owner;
+   memory->lazy_state = CoveredMemoryRecord::kLazy;
+   gLazyMemoryCount.fetch_add(1, std::memory_order_relaxed);
+ }
+@@ -128,6 +133,13 @@ void CommitLazyMemory(uintptr_t address, size_t size) {
+   if (!HasLazyMemory() || size == 0) return;
+   const uintptr_t end =
+       size > UINTPTR_MAX - address ? UINTPTR_MAX : address + size;
++  {
++    TrapHandlerGuard active_guard;
++    CoveredMemoryRecordsLock lock;
++    CoveredMemoryRecord* memory = FindLazyMemory(address);
++    if (memory == nullptr) return;
++    memory->exposed_to_kernel = true;
++  }
+ 
+   // This is about to be used, so the cheapest way to make sure that it is
+   // committed is to use it: the exception handler does the rest. One access
+@@ -141,13 +153,17 @@ void CommitLazyMemory(uintptr_t address, size_t size) {
+   }
+ 
+   TrapHandlerGuard active_guard;
+-  for (uintptr_t next = address;;) {
++  // Whole Wasm pages, since a packed one can only be restored as a whole.
++  for (uintptr_t next = address & ~uintptr_t{kWasmPageSize - 1};;) {
+     CoveredMemoryRecordsLock lock;
+     CoveredMemoryRecord* memory = FindLazyMemory(address);
+     if (memory == nullptr) return;
+     if (memory->lazy_state == CoveredMemoryRecord::kFullyCommitted) return;
+     const uintptr_t accessible_end = memory->base + memory->accessible_size;
+-    const uintptr_t commit_end = end < accessible_end ? end : accessible_end;
++    const uintptr_t commit_end =
++        end < accessible_end
++            ? (end + kWasmPageSize - 1) & ~uintptr_t{kWasmPageSize - 1}
++            : accessible_end;
+     if (next >= commit_end) {
+       if (address == memory->base && commit_end == accessible_end) {
+         memory->lazy_state = CoveredMemoryRecord::kFullyCommitted;
+@@ -158,10 +174,164 @@ void CommitLazyMemory(uintptr_t address, size_t size) {
+     const size_t remaining = commit_end - next;
+     const size_t step = remaining < kMaxCommitStep ? remaining : kMaxCommitStep;
+     if (!Commit(next, step)) return;
++    RestorePackedChunks(memory, next - memory->base, step);
+     next += step;
+   }
+ }
+ 
++namespace {
++
++LazyMemoryCompressor g_lazy_memory_compressor = nullptr;
++
++// Finds the memory of {owner} with the lowest address above {base} that can be
++// packed, and keeps it registered until {is_packing} is reset.
++CoveredMemoryRecord* StartPackingNext(const void* owner, uintptr_t base) {
++  TrapHandlerGuard active_guard;
++  CoveredMemoryRecordsLock lock;
++  CoveredMemoryRecord* next = nullptr;
++  for (CoveredMemoryRecord* current = gCoveredMemoryRecordsHead;
++       current != nullptr; current = current->next) {
++    if (current->lazy_state == CoveredMemoryRecord::kLazy &&
++        current->owner == owner && !current->exposed_to_kernel &&
++        current->base > base && (next == nullptr || current->base < next->base)) {
++      next = current;
++    }
++  }
++  if (next != nullptr) next->is_packing = true;
++  return next;
++}
++
++bool IsZero(const uint8_t* data, size_t size) {
++  const uint64_t* words = reinterpret_cast<const uint64_t*>(data);
++  for (size_t i = 0; i < size / sizeof(uint64_t); ++i) {
++    if (words[i] != 0) return false;
++  }
++  return true;
++}
++
++// Returns whether the chunk was released.
++bool PackChunk(CoveredMemoryRecord* memory, size_t index, uint8_t* scratch,
++               size_t scratch_size) {
++  uint8_t* const chunk =
++      reinterpret_cast<uint8_t*>(memory->base + index * kWasmPageSize);
++  void* data = nullptr;
++  size_t size = 0;
++  if (!IsZero(chunk, kWasmPageSize)) {
++    size = g_lazy_memory_compressor(chunk, kWasmPageSize, scratch, scratch_size);
++    if (size == 0 || size > kWasmPageSize / 4 * 3) return false;
++    data = malloc(size);
++    if (data == nullptr) return false;
++    memcpy(data, scratch, size);
++  }
++
++  void* unused;
++  bool success;
++  {
++    TrapHandlerGuard active_guard;
++    CoveredMemoryRecordsLock lock;
++    CoveredMemoryRecord::PackedChunk& entry = memory->packed[index];
++    unused = entry.data;
++    success = VirtualFree(chunk, kWasmPageSize, MEM_DECOMMIT);
++    entry.data = success ? data : nullptr;
++    entry.size = static_cast<uint32_t>(size);
++    entry.is_packed = success;
++  }
++  free(unused);
++  if (!success) free(data);
++  return success;
++}
++
++size_t Pack(CoveredMemoryRecord* memory, uint8_t* scratch, size_t scratch_size) {
++  // The accessible size only changes on this thread.
++  const size_t length = memory->accessible_size / kWasmPageSize;
++  if (memory->packed_length < length) {
++    using PackedChunk = CoveredMemoryRecord::PackedChunk;
++    PackedChunk* packed =
++        static_cast<PackedChunk*>(calloc(length, sizeof(PackedChunk)));
++    if (packed == nullptr) return 0;
++    PackedChunk* previous = memory->packed;
++    {
++      TrapHandlerGuard active_guard;
++      CoveredMemoryRecordsLock lock;
++      for (size_t i = 0; i < memory->packed_length; ++i) packed[i] = previous[i];
++      memory->packed = packed;
++      memory->packed_length = length;
++    }
++    free(previous);
++  }
++
++  size_t released = 0;
++  const uintptr_t end = memory->base + memory->accessible_size;
++  for (uintptr_t address = memory->base; address < end;) {
++    MEMORY_BASIC_INFORMATION info;
++    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
++      break;
++    }
++    uintptr_t region_end =
++        reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
++    if (region_end > end) region_end = end;
++    if (info.State == MEM_COMMIT) {
++      for (; address + kWasmPageSize <= region_end; address += kWasmPageSize) {
++        if (PackChunk(memory, (address - memory->base) / kWasmPageSize, scratch,
++                      scratch_size)) {
++          released += kWasmPageSize;
++        }
++      }
++    }
++    // Skip a chunk that is only partly committed.
++    address = (region_end + kWasmPageSize - 1) & ~uintptr_t{kWasmPageSize - 1};
++  }
++  return released;
++}
++
++}  // namespace
++
++void SetLazyMemoryCodec(LazyMemoryCompressor compress,
++                        LazyMemoryDecompressor decompress) {
++  g_lazy_memory_compressor = compress;
++  gLazyMemoryDecompressor.store(decompress, std::memory_order_relaxed);
++}
++
++size_t PackLazyMemories(const void* owner) {
++  TH_CHECK(owner != nullptr);
++  if (g_lazy_memory_compressor == nullptr || !HasLazyMemory()) return 0;
++  // Enough for the worst case of the usual byte-oriented compressors.
++  constexpr size_t kScratchSize = kWasmPageSize / 4 * 5;
++  uint8_t* scratch = static_cast<uint8_t*>(malloc(kScratchSize));
++  if (scratch == nullptr) return 0;
++  size_t released = 0;
++  uintptr_t base = 0;
++  while (CoveredMemoryRecord* memory = StartPackingNext(owner, base)) {
++    base = memory->base;
++    released += Pack(memory, scratch, kScratchSize);
++    TrapHandlerGuard active_guard;
++    CoveredMemoryRecordsLock lock;
++    memory->is_packing = false;
++  }
++  free(scratch);
++  return released;
++}
++
++uint32_t GetLazyMemoryRestoreCount() {
++  return gLazyMemoryRestoreCount.load(std::memory_order_relaxed);
++}
++
++void PreventPacking(uintptr_t base) {
++  while (true) {
++    {
++      TrapHandlerGuard active_guard;
++      CoveredMemoryRecordsLock lock;
++      CoveredMemoryRecord* memory = FindRecord(base);
++      if (!memory->is_packing) {
++        // {StartPackingNext} looks for memories that have an owner.
++        memory->owner = nullptr;
++        return;
++      }
++    }
++    Sleep(1);
++  }
++}
++
+ void SetLazyCommitFailureHandler(void (*handler)()) {
+   gLazyCommitFailureHandler.store(handler, std::memory_order_relaxed);
+ }
+diff --git a/src/trap-handler/handler-outside.cc b/src/trap-handler/handler-outside.cc
+index f0cc0624fcb7e36c65ca6431f27d548cc923e501..d5fabedf19f1634c84e288c2f5d5b95d5e9be69f 100644
+--- a/src/trap-handler/handler-outside.cc
++++ b/src/trap-handler/handler-outside.cc
+@@ -296,6 +296,11 @@ bool RegisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+   new_record->lazy_state = CoveredMemoryRecord::kNotLazy;
+   new_record->lazy_commit_count = 0;
+   new_record->accessible_size = 0;
++  new_record->packed = nullptr;
++  new_record->packed_length = 0;
++  new_record->owner = nullptr;
++  new_record->exposed_to_kernel = false;
++  new_record->is_packing = false;
+ #endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ 
+   TrapHandlerGuard active_guard;
+@@ -332,6 +337,10 @@ bool RegisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+ 
+ void UnregisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+   CoveredMemoryRecord* current = nullptr;
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  // This may run on a thread that sweeps array buffers.
++  PreventPacking(base);
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   {
+     TrapHandlerGuard active_guard;
+     CoveredMemoryRecordsLock lock;
+@@ -357,6 +366,12 @@ void UnregisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+     }
+ #endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   }
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  for (size_t i = 0; i < current->packed_length; ++i) {
++    free(current->packed[i].data);
++  }
++  free(current->packed);
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   free(current);
+ }
+ 
+diff --git a/src/trap-handler/handler-shared.cc b/src/trap-handler/handler-shared.cc
+index 1acb4f7f4352f74e58ed08aaff82841fc8ca7de6..745d19cbdc88527c7278f576160e155a3fca1f49 100644
+--- a/src/trap-handler/handler-shared.cc
++++ b/src/trap-handler/handler-shared.cc
+@@ -39,6 +39,30 @@ std::atomic<uintptr_t> gLandingPad = {0};
+ #if V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ std::atomic<size_t> gLazyMemoryCount = {0};
+ std::atomic<void (*)()> gLazyCommitFailureHandler = {nullptr};
++std::atomic<LazyMemoryDecompressor> gLazyMemoryDecompressor = {nullptr};
++std::atomic<uint32_t> gLazyMemoryRestoreCount = {0};
++
++void RestorePackedChunks(CoveredMemoryRecord* memory, size_t offset,
++                         size_t size) {
++  constexpr size_t kChunkSize = size_t{64} << 10;
++  if (memory->packed == nullptr) return;
++  bool restored = false;
++  for (size_t i = offset / kChunkSize;
++       i < memory->packed_length && i * kChunkSize < offset + size; ++i) {
++    CoveredMemoryRecord::PackedChunk& chunk = memory->packed[i];
++    if (!chunk.is_packed) continue;
++    if (chunk.size != 0) {
++      const LazyMemoryDecompressor decompress =
++          gLazyMemoryDecompressor.load(std::memory_order_relaxed);
++      TH_CHECK(decompress(chunk.data, chunk.size,
++                          reinterpret_cast<void*>(memory->base + i * kChunkSize),
++                          kChunkSize));
++    }
++    chunk.is_packed = false;
++    restored = true;
++  }
++  if (restored) gLazyMemoryRestoreCount.fetch_add(1, std::memory_order_relaxed);
++}
+ 
+ CoveredMemoryRecord* FindLazyMemory(uintptr_t addr) {
+   for (CoveredMemoryRecord* current = gCoveredMemoryRecordsHead;
+diff --git a/src/trap-handler/trap-handler-internal.h b/src/trap-handler/trap-handler-internal.h
+index a1a7edc2af85b26ef4a9551ece3aa6e6b4b27494..912f6fbdf01bde842847916d5274e8448d398a44 100644
+--- a/src/trap-handler/trap-handler-internal.h
++++ b/src/trap-handler/trap-handler-internal.h
+@@ -114,9 +114,32 @@ struct CoveredMemoryRecord {
+   // Number of chunks committed by the exception handler.
+   uint32_t lazy_commit_count;
+   size_t accessible_size;
++
++  // See {PackLazyMemories}. A chunk is 64 KiB. Its pages are missing while
++  // {is_packed}; {size} is 0 if all of it was zero. {data} may outlive the
++  // packed state, it is freed outside of the exception handler.
++  struct PackedChunk {
++    void* data;
++    uint32_t size;
++    bool is_packed;
++  };
++  PackedChunk* packed;
++  size_t packed_length;
++  // Only the thread of this isolate accesses the memory; null if it is shared.
++  const void* owner;
++  // A system call may still use a pointer into the memory.
++  bool exposed_to_kernel;
++  // {PackLazyMemories} works on the memory; it must not be unregistered.
++  bool is_packing;
+ #endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ };
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++// Waits while {PackLazyMemories} works on the memory at {base}, and keeps it from
++// starting again. Called before the memory is unregistered.
++void PreventPacking(uintptr_t base);
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+ class SandboxRecordsLock {
+   static std::atomic_flag spinlock_;
+ 
+@@ -153,6 +176,14 @@ extern std::atomic<void (*)()> gLazyCommitFailureHandler;
+ // accessible part contains {addr}, or nullptr. The caller must hold the
+ // {CoveredMemoryRecordsLock}.
+ TH_DISABLE_ASAN CoveredMemoryRecord* FindLazyMemory(uintptr_t addr);
++
++extern std::atomic<LazyMemoryDecompressor> gLazyMemoryDecompressor;
++extern std::atomic<uint32_t> gLazyMemoryRestoreCount;
++
++// Fills the packed chunks in [offset, offset + size) of {memory}, which were just
++// committed. The caller must hold the {CoveredMemoryRecordsLock}.
++TH_DISABLE_ASAN void RestorePackedChunks(CoveredMemoryRecord* memory,
++                                         size_t offset, size_t size);
+ #endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ 
+ // Searches the fault location table for an entry matching fault_addr. If found,
+diff --git a/src/trap-handler/trap-handler.h b/src/trap-handler/trap-handler.h
+index 5b5ea9127b9bdf92185d3cb2494c51d8dc1255ee..80695b0a87c7887f3410ac2664633473863ef4e5 100644
+--- a/src/trap-handler/trap-handler.h
++++ b/src/trap-handler/trap-handler.h
+@@ -189,8 +189,31 @@ bool TH_EXPORT_PRIVATE HasCommitBudget(size_t size);
+ /// [base, base + accessible_size) that is not committed yet must be reserved;
+ /// both values must be multiples of 64 KiB. Accesses beyond that range are
+ /// handled as before.
++/// {owner} is the isolate if no other thread can access the memory.
+ void TH_EXPORT_PRIVATE MakeCoveredMemoryLazy(uintptr_t base,
+-                                             size_t accessible_size);
++                                             size_t accessible_size,
++                                             const void* owner = nullptr);
++
++/// Packing. The contents of a lazily committed memory that is not in use can be
++/// replaced by a compressed copy; its pages are then missing again and the
++/// exception handler restores them on the next access.
++///
++/// The compressor returns the size of what it wrote, or 0. The decompressor runs
++/// in the exception handler: it must not allocate, take locks or access a lazily
++/// committed memory.
++using LazyMemoryCompressor = size_t (*)(const void* source, size_t source_size,
++                                        void* target, size_t target_capacity);
++using LazyMemoryDecompressor = bool (*)(const void* source, size_t source_size,
++                                        void* target, size_t target_size);
++void TH_EXPORT_PRIVATE SetLazyMemoryCodec(LazyMemoryCompressor compress,
++                                          LazyMemoryDecompressor decompress);
++
++/// Packs all memories of {owner} that were never passed to {CommitLazyMemory}.
++/// Must be called on the owner's thread. Returns the number of bytes released.
++size_t TH_EXPORT_PRIVATE PackLazyMemories(const void* owner);
++
++/// Changes whenever something that was packed has been restored.
++uint32_t TH_EXPORT_PRIVATE GetLazyMemoryRestoreCount();
+ 
+ /// Extends the accessible part of a memory passed to {MakeCoveredMemoryLazy}.
+ /// Returns false, without changing anything, if the new part had to be

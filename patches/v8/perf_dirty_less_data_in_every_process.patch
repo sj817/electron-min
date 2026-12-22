@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: dirty less data in every process
+
+- Take the entrypoint tags of builtins from their descriptor classes. Asking the
+  descriptors initialized the data of nearly all of them in every process, which
+  they otherwise only do on first use.
+- Keep how each flag was set outside of the flag table, so that setting a few
+  flags does not dirty most of its pages.
+- Pack the registries of read-only pointers, 24 to 12 bytes per entry.
+- Give the memory of the stub caches back when a full GC clears them.
+
+diff --git a/src/builtins/builtins.cc b/src/builtins/builtins.cc
+index 43b5fbba42d41687aa610ad0552023183287bb76..929c3567c84e82c56410bcc9aca98cf16c3ada06 100644
+--- a/src/builtins/builtins.cc
++++ b/src/builtins/builtins.cc
+@@ -587,9 +587,22 @@ CodeEntrypointTag Builtins::EntrypointTagFor(Builtin builtin) {
+     case TFS:
+     case TFH:
+     case ASM:
+-      return CallInterfaceDescriptorFor(builtin).tag();
++      break;
++  }
++  // The same as CallInterfaceDescriptorFor(builtin).tag(), but does not make
++  // the descriptor of every builtin initialize its data. This is called for all
++  // builtins when an isolate is set up.
++  switch (builtin) {
++#define CASE_OTHER(Name, ...)  \
++  case Builtin::k##Name:       \
++    return Builtin_##Name##_InterfaceDescriptor::kEntrypointTag;
++    BUILTIN_LIST(IGNORE_BUILTIN, IGNORE_BUILTIN, IGNORE_BUILTIN, CASE_OTHER,
++                 CASE_OTHER, CASE_OTHER, CASE_OTHER, IGNORE_BUILTIN,
++                 IGNORE_BUILTIN, CASE_OTHER)
++#undef CASE_OTHER
++    default:
++      UNREACHABLE();
+   }
+-  UNREACHABLE();
+ }
+ 
+ // static
+diff --git a/src/codegen/interface-descriptors.h b/src/codegen/interface-descriptors.h
+index 00fcd7d1b2c6cf01e623bbd69da4349617db76af..69395962c71b577d1e9eaf87f70c7c77ca1d8345 100644
+--- a/src/codegen/interface-descriptors.h
++++ b/src/codegen/interface-descriptors.h
+@@ -987,6 +987,7 @@ class WasmFXResumeThrowRefDescriptor final
+ 
+ class WasmFXSuspendDescriptor final
+     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
++ public:
+   INTERNAL_DESCRIPTOR()
+   SANDBOXING_MODE(kSandboxed)
+   DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kArgBuffer)
+@@ -1004,6 +1005,7 @@ class WasmFXSuspendDescriptor final
+ 
+ class WasmFXSwitchDescriptor final
+     : public StaticCallInterfaceDescriptor<WasmFXSwitchDescriptor> {
++ public:
+   INTERNAL_DESCRIPTOR()
+   SANDBOXING_MODE(kSandboxed)
+   DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kTargetStack,
+diff --git a/src/flags/flags-impl.h b/src/flags/flags-impl.h
+index b11a82316d29ee3554f3fe861ee9110e0b3f7da5..1d2f64d58a11343a053b40607ddf67dc774ab2b0 100644
+--- a/src/flags/flags-impl.h
++++ b/src/flags/flags-impl.h
+@@ -87,8 +87,8 @@ struct Flag {
+   void* valptr_;        // Pointer to the global flag variable.
+   const void* defptr_;  // Pointer to the default value.
+   bool owns_ptr_;       // Does the flag own its string value?
+-  SetBy set_by_ = SetBy::kDefault;
+-  // Name of the flag implying this flag, if any.
++  // Name of the flag implying this flag, if any. Only kept while contradictions
++  // are checked.
+   const char* implied_by_ = nullptr;
+ #ifdef DEBUG
+   // Pointer to the flag implying this flag, if any.
+@@ -250,7 +250,12 @@ struct Flag {
+   // Set a flag back to its default value.
+   V8_EXPORT_PRIVATE void Reset();
+ 
+-  void AllowOverwriting() { set_by_ = SetBy::kDefault; }
++  void AllowOverwriting() { set_set_by(SetBy::kDefault); }
++
++  // Kept outside of this structure, so that setting a few flags does not dirty
++  // most pages of the flag table in every process.
++  SetBy set_by() const;
++  void set_set_by(SetBy set_by);
+ };
+ 
+ }  // namespace v8::internal
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index f60bed15eaebe932aec25adb1a51b71f58eb1b28..659505a155ced21d9f766c48a9a7e1ae14bef474 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -166,7 +166,7 @@ bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
+                            const char* implied_by) {
+   CHECK_NE(SetBy::kDefault, new_set_by);
+   if (new_set_by == SetBy::kWeakImplication &&
+-      (set_by_ == SetBy::kImplication || set_by_ == SetBy::kCommandLine)) {
++      (set_by() == SetBy::kImplication || set_by() == SetBy::kCommandLine)) {
+     return false;
+   }
+   if (ShouldCheckFlagContradictions()) {
+@@ -190,7 +190,7 @@ bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
+     // repeated non-boolean flag is considered an error.
+     bool is_bool_flag = type_ == TYPE_MAYBE_BOOL || type_ == TYPE_BOOL;
+     bool check_implications = change_flag;
+-    switch (set_by_) {
++    switch (set_by()) {
+       case SetBy::kDefault:
+         break;
+       case SetBy::kWeakImplication:
+@@ -242,10 +242,10 @@ bool Flag::CheckFlagChange(SetBy new_set_by, bool change_flag,
+     // Readonly flags must never change value.
+     return false;
+   }
+-  set_by_ = new_set_by;
++  set_set_by(new_set_by);
+   if (IsAnyImplication(new_set_by)) {
+     DCHECK_NOT_NULL(implied_by);
+-    implied_by_ = implied_by;
++    if (ShouldCheckFlagContradictions()) implied_by_ = implied_by;
+ #ifdef DEBUG
+     implied_by_ptr_ = FindImplicationFlagByName(
+         implied_by[0] == '!' ? implied_by + 1 : implied_by);
+@@ -293,8 +293,8 @@ void Flag::ReleaseDynamicAllocations() {
+ }
+ 
+ void Flag::Reset() {
+-  set_by_ = SetBy::kDefault;
+-  implied_by_ = nullptr;
++  set_set_by(SetBy::kDefault);
++  if (implied_by_ != nullptr) implied_by_ = nullptr;
+ #ifdef DEBUG
+   implied_by_ptr_ = nullptr;
+ #endif
+@@ -341,6 +341,20 @@ Flag flags[] = {
+ 
+ constexpr size_t kNumFlags = arraysize(flags);
+ 
++// How each entry of `flags` got its value.
++std::atomic<uint8_t> flags_set_by[kNumFlags];
++
++Flag::SetBy Flag::set_by() const {
++  return static_cast<SetBy>(
++      flags_set_by[this - flags].load(std::memory_order_relaxed));
++}
++
++void Flag::set_set_by(SetBy set_by) {
++  // Flags are frozen, that is read-only, after V8 was initialized.
++  flags_set_by[this - flags].store(static_cast<uint8_t>(set_by),
++                                   std::memory_order_relaxed);
++}
++
+ base::Vector<Flag> Flags() { return base::ArrayVector(flags); }
+ 
+ namespace {
+diff --git a/src/heap/read-only-spaces.h b/src/heap/read-only-spaces.h
+index a6549d172e680b7da1a2ca9b6642479e071d80b9..49aab626f44179f4eb6a2cdec154953b1ae7698b 100644
+--- a/src/heap/read-only-spaces.h
++++ b/src/heap/read-only-spaces.h
+@@ -119,14 +119,34 @@ class ReadOnlyArtifacts final {
+     return initial_next_unique_sfi_id_;
+   }
+ 
+-  struct ExternalPointerRegistryEntry {
+-    ExternalPointerRegistryEntry(ExternalPointerHandle handle, Address value,
+-                                 ExternalPointerTag tag)
+-        : handle(handle), value(value), tag(tag) {}
+-    ExternalPointerHandle handle;
+-    Address value;
+-    ExternalPointerTag tag;
++  // There are thousands of these in every process, so they are packed.
++  template <typename Handle, typename Tag>
++  class PointerRegistryEntry {
++   public:
++    PointerRegistryEntry(Handle handle, Address value, Tag tag)
++        : handle_(handle),
++          value_low_(static_cast<uint32_t>(value)),
++          value_high_(static_cast<uint16_t>(uint64_t{value} >> 32)),
++          tag_(tag) {
++      static_assert(sizeof(Handle) == sizeof(uint32_t));
++      static_assert(sizeof(Tag) == sizeof(uint16_t));
++      CHECK_EQ(this->value(), value);
++    }
++    Handle handle() const { return handle_; }
++    Address value() const {
++      return static_cast<Address>(uint64_t{value_high_} << 32 | value_low_);
++    }
++    Tag tag() const { return tag_; }
++
++   private:
++    Handle handle_;
++    uint32_t value_low_;
++    uint16_t value_high_;
++    Tag tag_;
+   };
++
++  using ExternalPointerRegistryEntry =
++      PointerRegistryEntry<ExternalPointerHandle, ExternalPointerTag>;
+   void set_external_pointer_registry(
+       std::vector<ExternalPointerRegistryEntry>&& registry) {
+     DCHECK(external_pointer_registry_.empty());
+@@ -137,14 +157,8 @@ class ReadOnlyArtifacts final {
+     return external_pointer_registry_;
+   }
+ 
+-  struct TrustedPointerRegistryEntry {
+-    TrustedPointerRegistryEntry(TrustedPointerHandle handle, Address value,
+-                                TrustedPointerTag tag)
+-        : handle(handle), value(value), tag(tag) {}
+-    TrustedPointerHandle handle;
+-    Address value;
+-    TrustedPointerTag tag;
+-  };
++  using TrustedPointerRegistryEntry =
++      PointerRegistryEntry<TrustedPointerHandle, TrustedPointerTag>;
+   void set_trusted_pointer_registry(
+       std::vector<TrustedPointerRegistryEntry>&& registry) {
+     DCHECK(trusted_pointer_registry_.empty());
+diff --git a/src/ic/stub-cache.cc b/src/ic/stub-cache.cc
+index c0b2293c9f1e5d253c97e23ef41d93b2ba0bb729..0e09c2217fa135c4c89325a0570fb5555c9b3452 100644
+--- a/src/ic/stub-cache.cc
++++ b/src/ic/stub-cache.cc
+@@ -130,7 +130,7 @@ Tagged<MaybeObject> StubCache::Get(Tagged<Name> name, Tagged<Map> map) {
+ }
+ 
+ void StubCache::Clear() {
+-  tables_.ForEachUsed([](Entry& entry) { entry = Entry{}; });
++  tables_.Clear();
+ }
+ 
+ // static
+diff --git a/src/sandbox/external-pointer-table.cc b/src/sandbox/external-pointer-table.cc
+index c5f962f4438360c184dde8ce10f2e1138a533695..b8e2bed34408004eca67837c4ac0ebd499b99a7e 100644
+--- a/src/sandbox/external-pointer-table.cc
++++ b/src/sandbox/external-pointer-table.cc
+@@ -20,8 +20,8 @@ void ExternalPointerTable::SetUpFromReadOnlyArtifacts(
+   UnsealReadOnlySegmentScope unseal_scope(this);
+   for (const auto& registry_entry : artifacts->external_pointer_registry()) {
+     ExternalPointerHandle handle = AllocateAndInitializeEntry(
+-        read_only_space, registry_entry.value, registry_entry.tag);
+-    CHECK_EQ(handle, registry_entry.handle);
++        read_only_space, registry_entry.value(), registry_entry.tag());
++    CHECK_EQ(handle, registry_entry.handle());
+   }
+ }
+ 
+diff --git a/src/sandbox/trusted-pointer-table.cc b/src/sandbox/trusted-pointer-table.cc
+index 72ccc3f52524ff482b714b5abafcb6a626c140ae..8bd9ceba3e2d113269cf568685ab1db166a8a585 100644
+--- a/src/sandbox/trusted-pointer-table.cc
++++ b/src/sandbox/trusted-pointer-table.cc
+@@ -19,8 +19,8 @@ void TrustedPointerTable::SetUpFromReadOnlyArtifacts(
+   UnsealReadOnlySegmentScope unseal_scope(this);
+   for (const auto& registry_entry : artifacts->trusted_pointer_registry()) {
+     TrustedPointerHandle handle = AllocateAndInitializeEntry(
+-        read_only_space, registry_entry.value, registry_entry.tag, nullptr);
+-    CHECK_EQ(handle, registry_entry.handle);
++        read_only_space, registry_entry.value(), registry_entry.tag(), nullptr);
++    CHECK_EQ(handle, registry_entry.handle());
+   }
+ }
+ 
+diff --git a/src/utils/zero-page-table.h b/src/utils/zero-page-table.h
+index 8497525ac32da8cbc09f20711e14d5bf568a0ad7..b6f1cb8a2e2194a6e268430ca04028f58045aae9 100644
+--- a/src/utils/zero-page-table.h
++++ b/src/utils/zero-page-table.h
+@@ -72,6 +72,18 @@ class ZeroPageTable final {
+     }
+   }
+ 
++  // Makes all entries empty and gives their memory back. No other thread may use
++  // the table meanwhile.
++  void Clear() {
++    if (used_.load(std::memory_order_relaxed) == 0) return;
++    // What a discarded page contains is not specified, but it is either what
++    // was there or zeros.
++    ForEachUsed([](T& entry) { entry = T{}; });
++    CHECK(GetPlatformPageAllocator()->DiscardSystemPages(data_,
++                                                         AllocationSize()));
++    used_.store(0, std::memory_order_relaxed);
++  }
++
+  private:
+   static constexpr size_t kChunkSize = 4 * KB;
+   static constexpr size_t kChunks =

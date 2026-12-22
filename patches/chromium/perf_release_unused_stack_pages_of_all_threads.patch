@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: release unused stack pages of all threads
+
+Threads that wait keep the pages of their deepest call: 0.4 MiB in a main process
+with 35 threads. Suspend each briefly and discard what is below its stack pointer,
+when the allocator is reclaimed and again 20 seconds after a requested reclaim.
+
+Others suspend threads, too: V8 to restore the packed heap, and Electron to restore
+cold memory. Without the lock that those share, this only releases the stack of the
+current thread, as before. See SetThreadSuspensionLock().
+
+The cost: each thread stops for some microseconds, discarded pages fault again
+when they are used, and security software may find suspending threads suspicious.
+
+Feature: ReleaseUnusedStacks (on).
+
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index 41d917e951ceefbb8105c504db67ed22f4d22ff0..22e77d8e4b6adcdcfcf4286d7d84ed72d058618a 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -347,6 +347,9 @@ void MemoryReclaimerSupport::ReclaimSoon() {
+ void MemoryReclaimerSupport::RunRequestedReclaim() {
+   has_pending_requested_reclaim_ = false;
+   RunStartupReclaim();
++  // What follows a GC, such as compressing the heap, uses the stack again.
++  task_runner_->PostDelayedTask(FROM_HERE, BindOnce(&ReleaseUnusedStacks),
++                                Seconds(20));
+ }
+ 
+ NOINLINE void ReleaseUnusedStack() {
+@@ -365,9 +368,104 @@ NOINLINE void ReleaseUnusedStack() {
+ #endif  // BUILDFLAG(IS_WIN)
+ }
+ 
++// Whether ReleaseUnusedStacks() stops the other threads.
++static BASE_FEATURE(kReleaseUnusedStacks, FEATURE_ENABLED_BY_DEFAULT);
++
++static std::atomic<std::atomic<uint32_t>*> g_thread_suspension_lock = nullptr;
++
++void SetThreadSuspensionLock(std::atomic<uint32_t>* lock) {
++  g_thread_suspension_lock.store(lock, std::memory_order_release);
++}
++
++void ReleaseUnusedStacks() {
++#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++  std::atomic<uint32_t>* const lock =
++      g_thread_suspension_lock.load(std::memory_order_acquire);
++  if (!lock || !FeatureList::IsEnabled(kReleaseUnusedStacks)) {
++    return ReleaseUnusedStack();
++  }
++  struct ThreadBasicInformation {
++    LONG exit_status;
++    NT_TIB* teb;
++    void* client_id[2];
++    KAFFINITY affinity_mask;
++    LONG priority;
++    LONG base_priority;
++  };
++  using NtGetNextThread = LONG(NTAPI*)(HANDLE process, HANDLE previous,
++                                       ACCESS_MASK access, ULONG attributes,
++                                       ULONG flags, HANDLE* next);
++  using NtQueryInformationThread = LONG(NTAPI*)(
++      HANDLE thread, int kind, void* information, ULONG size, ULONG* returned);
++  // Before anything is suspended, because this takes locks.
++  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
++  const auto next_thread = reinterpret_cast<NtGetNextThread>(
++      ::GetProcAddress(ntdll, "NtGetNextThread"));
++  const auto query_thread = reinterpret_cast<NtQueryInformationThread>(
++      ::GetProcAddress(ntdll, "NtQueryInformationThread"));
++  if (!next_thread || !query_thread) {
++    return ReleaseUnusedStack();
++  }
++  HANDLE previous = nullptr;
++  while (true) {
++    HANDLE thread = nullptr;
++    const LONG status =
++        next_thread(::GetCurrentProcess(), previous,
++                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
++                        THREAD_QUERY_LIMITED_INFORMATION,
++                    0, 0, &thread);
++    if (previous) {
++      ::CloseHandle(previous);
++    }
++    if (status < 0) {
++      break;
++    }
++    previous = thread;
++    if (::GetThreadId(thread) == ::GetCurrentThreadId()) {
++      continue;
++    }
++    // Another thread that holds this suspends this one for most of the time.
++    uint32_t holder = 0;
++    while (!lock->compare_exchange_weak(holder, ::GetCurrentThreadId(),
++                                        std::memory_order_acquire)) {
++      holder = 0;
++      ::SwitchToThread();
++    }
++    if (::SuspendThread(thread) == static_cast<DWORD>(-1)) {
++      lock->store(0, std::memory_order_release);
++      continue;
++    }
++    // The thread may hold any lock: only system calls until it goes on. Its
++    // registers can only be read once it has stopped.
++    CONTEXT context;
++    context.ContextFlags = CONTEXT_CONTROL;
++    ThreadBasicInformation information = {};
++    if (::GetThreadContext(thread, &context) &&
++        query_thread(thread, 0, &information, sizeof(information), nullptr) >=
++            0 &&
++        information.teb) {
++      // There is nothing in use below the stack pointer. It can also point to a
++      // stack that is not the one of the thread, such as that of a fiber.
++      constexpr uintptr_t kPageSize = 4096;
++      const uintptr_t limit =
++          reinterpret_cast<uintptr_t>(information.teb->StackLimit);
++      const uintptr_t base =
++          reinterpret_cast<uintptr_t>(information.teb->StackBase);
++      const uintptr_t end = context.Rsp & ~(kPageSize - 1);
++      if (limit < end && end < base) {
++        ::DiscardVirtualMemory(reinterpret_cast<void*>(limit), end - limit);
++      }
++    }
++    ::ResumeThread(thread);
++    lock->store(0, std::memory_order_release);
++  }
++#endif  // BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
++  ReleaseUnusedStack();
++}
++
+ void MemoryReclaimerSupport::RunStartupReclaim() {
+   ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll();
+-  ReleaseUnusedStack();
++  ReleaseUnusedStacks();
+ #if BUILDFLAG(IS_WIN)
+   // The same for the heaps that system DLLs allocate from.
+   HEAP_OPTIMIZE_RESOURCES_INFORMATION info = {
+diff --git a/base/allocator/partition_alloc_support.h b/base/allocator/partition_alloc_support.h
+index ebb5320dbc68a7deb663f9b2337e292c6ed319a0..4a5d6db058c52637116a82975450d8a0b6f84567 100644
+--- a/base/allocator/partition_alloc_support.h
++++ b/base/allocator/partition_alloc_support.h
+@@ -6,6 +6,7 @@
+ #define BASE_ALLOCATOR_PARTITION_ALLOC_SUPPORT_H_
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -317,6 +318,15 @@ class BASE_EXPORT MemoryReclaimerSupport {
+ // them again costs a page fault each.
+ BASE_EXPORT void ReleaseUnusedStack();
+ 
++// The same for all threads of the process, if SetThreadSuspensionLock() was
++// called. Stops each of them for a moment.
++BASE_EXPORT void ReleaseUnusedStacks();
++
++// 0, or the id of the thread that may suspend others. Two threads that suspend
++// each other hang, so everything that does it in this process has to share one
++// lock, see v8::SetHeapPackingLock().
++BASE_EXPORT void SetThreadSuspensionLock(std::atomic<uint32_t>* lock);
++
+ // The function here is called right before crashing with
+ // `DoubleFreeOrCorruptionDetected()`. We provide an address for the slot start
+ // to the function, and it may use that for debugging purpose.

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: release unused stack pages
+
+Startup calls deeply and then uses a few pages of stack. Give the rest back when
+the allocator is reclaimed, and when a pool thread has been idle for a while.
+
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index fbe6c28eaf30550719f401e50587e263806fb9a9..41d917e951ceefbb8105c504db67ed22f4d22ff0 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -349,8 +349,25 @@ void MemoryReclaimerSupport::RunRequestedReclaim() {
+   RunStartupReclaim();
+ }
+ 
++NOINLINE void ReleaseUnusedStack() {
++#if BUILDFLAG(IS_WIN)
++  // Leave room for the frames of the call below.
++  constexpr uintptr_t kPageSize = 4096;
++  const uintptr_t limit = reinterpret_cast<uintptr_t>(
++      reinterpret_cast<NT_TIB*>(::NtCurrentTeb())->StackLimit);
++  const uintptr_t end =
++      (reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) -
++       2 * kPageSize) &
++      ~(kPageSize - 1);
++  if (end > limit) {
++    ::DiscardVirtualMemory(reinterpret_cast<void*>(limit), end - limit);
++  }
++#endif  // BUILDFLAG(IS_WIN)
++}
++
+ void MemoryReclaimerSupport::RunStartupReclaim() {
+   ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll();
++  ReleaseUnusedStack();
+ #if BUILDFLAG(IS_WIN)
+   // The same for the heaps that system DLLs allocate from.
+   HEAP_OPTIMIZE_RESOURCES_INFORMATION info = {
+diff --git a/base/allocator/partition_alloc_support.h b/base/allocator/partition_alloc_support.h
+index c797513c2d9c085fd02f7af513f683c09b1b18a1..ebb5320dbc68a7deb663f9b2337e292c6ed319a0 100644
+--- a/base/allocator/partition_alloc_support.h
++++ b/base/allocator/partition_alloc_support.h
+@@ -311,6 +311,12 @@ class BASE_EXPORT MemoryReclaimerSupport {
+   bool has_pending_requested_reclaim_ = false;
+ };
+ 
++// WebView3: gives the pages of the current thread's stack below the current
++// frame back to the system. Deep calls during startup leave up to 0.15 MiB of
++// them behind on a main thread. They stay committed, so growing the stack into
++// them again costs a page fault each.
++BASE_EXPORT void ReleaseUnusedStack();
++
+ // The function here is called right before crashing with
+ // `DoubleFreeOrCorruptionDetected()`. We provide an address for the slot start
+ // to the function, and it may use that for debugging purpose.
+diff --git a/base/task/thread_pool/worker_thread.cc b/base/task/thread_pool/worker_thread.cc
+index 8ba03b3e2a8d4d47d4db978a829a415fe65417f8..7367e23326887615e1a490f4363b9dd29b5d062b 100644
+--- a/base/task/thread_pool/worker_thread.cc
++++ b/base/task/thread_pool/worker_thread.cc
+@@ -11,6 +11,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/allocator/partition_alloc_support.h"
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
+ #include "base/debug/alias.h"
+@@ -86,6 +87,7 @@ void WorkerThread::Delegate::WaitForWork() {
+   // Timed out.
+   if (!was_signaled) {
+     partition_alloc::ThreadCache::PurgeCurrentThread();
++    allocator::ReleaseUnusedStack();
+ 
+     // The thread woke up to purge before its standard reclaim time. Sleep for
+     // what's remaining until then.

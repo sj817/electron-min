@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: look up known folders without the shell
+
+SHGetFolderPath loads shell32.dll and windows.storage.dll, which stay and fill
+their heaps. The paths are in the registry. Packaged processes, redirected
+folders with unknown variables and missing values still ask the shell.
+
+The cost: a second implementation of a lookup of the shell, which has to agree
+with it. There is no switch.
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 7ed8212c7c34dc3b49bbf98ef11276df7522e7a9..a84233450de1cc54632e71723337dfcc511adbb6 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -2018,6 +2018,8 @@ component("base") {
+       "win/scoped_gdi_object.h",
+       "win/scoped_handle.cc",
+       "win/scoped_handle.h",
++      "win/shell_folders.cc",
++      "win/shell_folders.h",
+       "win/scoped_handle_verifier.cc",
+       "win/scoped_handle_verifier.h",
+       "win/scoped_hdc.h",
+diff --git a/base/base_paths_win.cc b/base/base_paths_win.cc
+index 741638e9b8bd34002376a142b4e1d4afbb2af994..d6bd0555daa12f8938870e0f881ac50dee5a67f6 100644
+--- a/base/base_paths_win.cc
++++ b/base/base_paths_win.cc
+@@ -9,6 +9,9 @@
+ #include <KnownFolders.h>
+ #include <shlobj.h>
+ 
++#include <optional>
++#include <utility>
++
+ #include "base/environment.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -17,12 +20,40 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/win/current_module.h"
+ #include "base/win/scoped_co_mem.h"
++#include "base/win/shell_folders.h"
+ #include "base/win/windows_version.h"
+ 
+ using base::FilePath;
+ 
+ namespace base {
+ 
++namespace {
++
++// The folders that every process asks for at startup, without the shell.
++std::optional<FilePath> GetFolderFromRegistry(int key) {
++  switch (key) {
++    case DIR_PROGRAM_FILESX86:
++      return win::GetShellFolderFromRegistry(CSIDL_PROGRAM_FILESX86);
++    case DIR_PROGRAM_FILES:
++    case DIR_PROGRAM_FILES6432:
++      return win::GetShellFolderFromRegistry(CSIDL_PROGRAM_FILES);
++    case DIR_IE_INTERNET_CACHE:
++      return win::GetShellFolderFromRegistry(CSIDL_INTERNET_CACHE);
++    case DIR_ROAMING_APP_DATA:
++      return win::GetShellFolderFromRegistry(CSIDL_APPDATA);
++    case DIR_COMMON_APP_DATA:
++      return win::GetShellFolderFromRegistry(CSIDL_COMMON_APPDATA);
++    case DIR_LOCAL_APP_DATA:
++      return win::GetShellFolderFromRegistry(CSIDL_LOCAL_APPDATA);
++    case DIR_USER_DESKTOP:
++      return win::GetShellFolderFromRegistry(CSIDL_DESKTOPDIRECTORY);
++    default:
++      return std::nullopt;
++  }
++}
++
++}  // namespace
++
+ bool PathProviderWin(int key, FilePath* result) {
+   // We need to go compute the value. It would be nice to support paths with
+   // names longer than MAX_PATH, but the system functions don't seem to be
+@@ -33,6 +64,10 @@ bool PathProviderWin(int key, FilePath* result) {
+   system_buffer[0] = 0;
+ 
+   FilePath cur;
++  if (std::optional<FilePath> folder = GetFolderFromRegistry(key)) {
++    *result = *std::move(folder);
++    return true;
++  }
+   switch (key) {
+     case base::FILE_EXE:
+       if (GetModuleFileName(NULL, system_buffer, MAX_PATH) == 0) {
+diff --git a/base/files/file_util_win.cc b/base/files/file_util_win.cc
+index 4b3b7ee07ba65acc141c61db981beabd51875b3d..ff3eba68f2618b04c85f04fe0fa6c950f891448b 100644
+--- a/base/files/file_util_win.cc
++++ b/base/files/file_util_win.cc
+@@ -57,6 +57,7 @@
+ #include "base/uuid.h"
+ #include "base/win/scoped_handle.h"
+ #include "base/win/security_util.h"
++#include "base/win/shell_folders.h"
+ #include "base/win/sid.h"
+ #include "base/win/windows_types.h"
+ #include "base/win/windows_version.h"
+@@ -770,6 +771,11 @@ bool GetTempDir(FilePath* path) {
+ }
+ 
+ FilePath GetHomeDir() {
++  if (std::optional<FilePath> home =
++          win::GetShellFolderFromRegistry(CSIDL_PROFILE)) {
++    return *std::move(home);
++  }
++
+   wchar_t result[MAX_PATH];
+   if (SUCCEEDED(SHGetFolderPath(NULL, CSIDL_PROFILE, NULL, SHGFP_TYPE_CURRENT,
+                                 result)) &&
+diff --git a/base/win/shell_folders.cc b/base/win/shell_folders.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..389ec84b3680f618ce02b06bb28b85c8e9b0b0de
+--- /dev/null
++++ b/base/win/shell_folders.cc
+@@ -0,0 +1,161 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/win/shell_folders.h"
++
++#include <windows.h>
++
++#include <appmodel.h>
++#include <shlobj.h>
++
++#include <string>
++#include <string_view>
++
++#include "base/compiler_specific.h"
++#include "base/strings/strcat_win.h"
++#include "base/strings/string_util_win.h"
++#include "base/win/registry.h"
++
++namespace base::win {
++
++namespace {
++
++constexpr wchar_t kUserShellFolders[] =
++    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
++    L"User Shell Folders";
++constexpr wchar_t kProfileList[] =
++    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
++
++// Reads a string as it is stored, without replacing variables: RegKey would take
++// them from the environment block of this process, the shell does not.
++std::optional<std::wstring> ReadString(HKEY root,
++                                       const wchar_t* key_name,
++                                       const wchar_t* value_name) {
++  RegKey key;
++  if (key.Open(root, key_name, KEY_QUERY_VALUE) != ERROR_SUCCESS) {
++    return std::nullopt;
++  }
++  wchar_t buffer[MAX_PATH];
++  DWORD size = sizeof(buffer);
++  DWORD type = REG_NONE;
++  if (key.ReadValue(value_name, buffer, &size, &type) != ERROR_SUCCESS ||
++      (type != REG_SZ && type != REG_EXPAND_SZ)) {
++    return std::nullopt;
++  }
++  // The terminator is optional.
++  std::wstring_view value(buffer, size / sizeof(wchar_t));
++  value = value.substr(0, value.find(L'\0'));
++  if (value.empty()) {
++    return std::nullopt;
++  }
++  return std::wstring(value);
++}
++
++std::optional<std::wstring> GetVariable(std::wstring_view name) {
++  if (EqualsCaseInsensitiveASCII(name, L"USERPROFILE")) {
++    return ReadString(HKEY_CURRENT_USER, L"Volatile Environment",
++                      L"USERPROFILE");
++  }
++  if (EqualsCaseInsensitiveASCII(name, L"ProgramData")) {
++    return ReadString(HKEY_LOCAL_MACHINE, kProfileList, L"ProgramData");
++  }
++  if (EqualsCaseInsensitiveASCII(name, L"SystemDrive")) {
++    wchar_t windows[MAX_PATH];
++    const UINT length = ::GetWindowsDirectoryW(windows, MAX_PATH);
++    if (length < 3 || length >= MAX_PATH || windows[1] != L':') {
++      return std::nullopt;
++    }
++    return std::wstring(windows, 2);
++  }
++  return std::nullopt;
++}
++
++// Turns a stored value into a path if it is of the usual form: absolute, or with
++// a variable at its start that can be looked up.
++std::optional<FilePath> ToFolder(std::optional<std::wstring> value) {
++  // %ProgramData% is itself %SystemDrive%\ProgramData.
++  for (int depth = 0; value && value->starts_with(L'%') && depth < 2; ++depth) {
++    const size_t end = value->find(L'%', 1);
++    if (end == std::wstring::npos) {
++      return std::nullopt;
++    }
++    const std::optional<std::wstring> variable =
++        GetVariable(std::wstring_view(*value).substr(1, end - 1));
++    if (!variable) {
++      return std::nullopt;
++    }
++    value = StrCat({*variable, std::wstring_view(*value).substr(end + 1)});
++  }
++  if (!value || value->contains(L'%') || value->ends_with(L'\\') ||
++      value->size() >= MAX_PATH) {
++    return std::nullopt;
++  }
++  FilePath folder(*value);
++  if (!folder.IsAbsolute() || folder.ReferencesParent()) {
++    return std::nullopt;
++  }
++  // The shell does not return folders that do not exist, but it can create them.
++  const DWORD attributes = ::GetFileAttributesW(value->c_str());
++  if (attributes == INVALID_FILE_ATTRIBUTES ||
++      !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
++    return std::nullopt;
++  }
++  return folder;
++}
++
++// Packaged applications can have folders of their own.
++bool HasPackageIdentity() {
++  UINT32 length = 0;
++  return ::GetCurrentPackageFullName(&length, nullptr) !=
++         APPMODEL_ERROR_NO_PACKAGE;
++}
++
++std::optional<FilePath> GetUserFolder(const wchar_t* name) {
++  return ToFolder(ReadString(HKEY_CURRENT_USER, kUserShellFolders, name));
++}
++
++}  // namespace
++
++std::optional<FilePath> GetShellFolderFromRegistry(int csidl) {
++#if defined(_WIN64)
++  if (HasPackageIdentity()) {
++    return std::nullopt;
++  }
++  constexpr wchar_t kCurrentVersion[] =
++      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
++  switch (csidl) {
++    case CSIDL_PROFILE:
++      return ToFolder(L"%USERPROFILE%");
++    case CSIDL_APPDATA:
++      return GetUserFolder(L"AppData");
++    case CSIDL_LOCAL_APPDATA:
++      return GetUserFolder(L"Local AppData");
++    case CSIDL_DESKTOPDIRECTORY:
++      return GetUserFolder(L"Desktop");
++    case CSIDL_PERSONAL:  // Also CSIDL_MYDOCUMENTS.
++      return GetUserFolder(L"Personal");
++    case CSIDL_INTERNET_CACHE:
++      return GetUserFolder(L"Cache");
++    case CSIDL_COMMON_APPDATA:
++      return ToFolder(ReadString(HKEY_LOCAL_MACHINE, kUserShellFolders,
++                                 L"Common AppData"));
++    case CSIDL_PROGRAM_FILES:
++      return ToFolder(
++          ReadString(HKEY_LOCAL_MACHINE, kCurrentVersion, L"ProgramFilesDir"));
++    case CSIDL_PROGRAM_FILESX86:
++      return ToFolder(ReadString(HKEY_LOCAL_MACHINE, kCurrentVersion,
++                                 L"ProgramFilesDir (x86)"));
++  }
++#endif  // defined(_WIN64)
++  return std::nullopt;
++}
++
++std::optional<FilePath> GetDownloadsFolderFromRegistry() {
++  if (HasPackageIdentity()) {
++    return std::nullopt;
++  }
++  return GetUserFolder(L"{374DE290-123F-4565-9164-39C4925E467B}");
++}
++
++}  // namespace base::win
+diff --git a/base/win/shell_folders.h b/base/win/shell_folders.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c265e29593788c54651ccd49c4f125bc4476aa82
+--- /dev/null
++++ b/base/win/shell_folders.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_WIN_SHELL_FOLDERS_H_
++#define BASE_WIN_SHELL_FOLDERS_H_
++
++#include <optional>
++
++#include "base/base_export.h"
++#include "base/files/file_path.h"
++
++namespace base::win {
++
++// The folder that SHGetFolderPath() returns for `csidl`, but read from where the
++// shell keeps it, without shell32.dll and windows.storage.dll (0.2 MiB of private
++// memory and their part of the heap). Returns nullopt for every folder and every
++// setup that this does not know; ask the shell then.
++BASE_EXPORT std::optional<FilePath> GetShellFolderFromRegistry(int csidl);
++
++// The same for FOLDERID_Downloads, which has no CSIDL.
++BASE_EXPORT std::optional<FilePath> GetDownloadsFolderFromRegistry();
++
++}  // namespace base::win
++
++#endif  // BASE_WIN_SHELL_FOLDERS_H_
+diff --git a/chrome/common/chrome_paths_win.cc b/chrome/common/chrome_paths_win.cc
+index 9ab342785936f8e9c8f64ac5088dedcf276058ce..2312af4d5735572cfb51d9dc09f5a108f20bd621 100644
+--- a/chrome/common/chrome_paths_win.cc
++++ b/chrome/common/chrome_paths_win.cc
+@@ -8,9 +8,13 @@
+ #include <shellapi.h>
+ #include <shlobj.h>
+ 
++#include <optional>
++#include <utility>
++
+ #include "base/files/file_path.h"
+ #include "base/path_service.h"
+ #include "base/win/scoped_co_mem.h"
++#include "base/win/shell_folders.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_paths_internal.h"
+ #include "chrome/common/chrome_switches.h"
+@@ -22,6 +26,11 @@ namespace {
+ 
+ // Generic function to call SHGetFolderPath().
+ bool GetUserDirectory(int csidl_folder, base::FilePath* result) {
++  if (std::optional<base::FilePath> folder =
++          base::win::GetShellFolderFromRegistry(csidl_folder)) {
++    *result = *std::move(folder);
++    return true;
++  }
+   // We need to go compute the value. It would be nice to support paths
+   // with names longer than MAX_PATH, but the system functions don't seem
+   // to be designed for it either, with the exception of GetTempPath
+@@ -81,6 +90,11 @@ bool GetUserDownloadsDirectorySafe(base::FilePath* result) {
+ // "dangerous" folder, callers should validate that the returned path is not
+ // dangerous before using it.
+ bool GetUserDownloadsDirectory(base::FilePath* result) {
++  if (std::optional<base::FilePath> folder =
++          base::win::GetDownloadsFolderFromRegistry()) {
++    *result = *std::move(folder);
++    return true;
++  }
+   base::win::ScopedCoMem<wchar_t> path_buf;
+   if (SUCCEEDED(
+           ::SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &path_buf))) {

@@ -1,0 +1,186 @@
+// Copyright (c) 2026 Anthropic, PBC.
+// Use of this source code is governed by the MIT license that can be
+// found in the LICENSE file.
+
+#include "shell/common/webview3_cold_memory.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <string>
+#include <utility>
+
+#include "base/allocator/partition_alloc_support.h"
+#include "base/command_line.h"
+#include "base/files/file.h"
+#include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/no_destructor.h"
+#include "base/strings/stringprintf.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "content/public/common/content_switches.h"
+#include "partition_alloc/internal/partition_address_space_internal.h"
+#include "sandbox/policy/switches.h"
+#include "shell/common/cold_memory_win.h"
+#include "third_party/blink/public/common/switches.h"
+#include "v8/include/cppgc/internal/caged-heap.h"
+#include "v8/include/v8-heap-packing.h"
+
+namespace electron {
+
+const char kWebView3PackColdMemorySwitch[] = "webview3-pack-cold-memory";
+const char kWebView3TraceColdMemorySwitch[] = "webview3-trace-cold-memory";
+
+namespace {
+
+bool g_is_initialized = false;
+
+// Adds the whole reservation that contains `address`.
+void AddReservation(uintptr_t address) {
+  MEMORY_BASIC_INFORMATION info;
+  if (address == 0 ||
+      !::VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) {
+    return;
+  }
+  void* const base = info.AllocationBase;
+  if (!base)
+    return;
+  uintptr_t end = reinterpret_cast<uintptr_t>(base);
+  while (::VirtualQuery(reinterpret_cast<void*>(end), &info, sizeof(info)) &&
+         info.AllocationBase == base) {
+    end += info.RegionSize;
+  }
+  cold_memory::AddRange(reinterpret_cast<uintptr_t>(base),
+                        end - reinterpret_cast<uintptr_t>(base));
+}
+
+// V8 can pack Blink's heap itself. Only one of us may.
+bool IsCppHeapPackedByV8() {
+  std::string flags =
+      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+          blink::switches::kJavaScriptFlags);
+  std::ranges::replace(flags, '_', '-');
+  return flags.contains("--idle-cppheap-packing");
+}
+
+// Two of these only exist once V8 is initialized, or Blink.
+void AddReservations() {
+  using AddressSpace = partition_alloc::internal::PartitionAddressSpace;
+  static std::array<uintptr_t, 3> known = {};
+  const std::array<uintptr_t, 3> current = {
+      AddressSpace::RegularPoolBase(),
+      // Array buffers.
+      AddressSpace::IsConfigurablePoolInitialized()
+          ? AddressSpace::ConfigurablePoolBase()
+          : 0,
+#if defined(CPPGC_CAGED_HEAP)
+      IsCppHeapPackedByV8() ? 0 : cppgc::internal::CagedHeapBase::GetBase(),
+#else
+      0,
+#endif
+  };
+  for (size_t i = 0; i < current.size(); ++i) {
+    if (current[i] != known[i])
+      AddReservation(current[i]);
+    known[i] = current[i];
+  }
+}
+
+void Trace(base::File& file) {
+  static uint32_t seen_events = 0;
+  static uint32_t last_rounds = 0;
+  const cold_memory::Statistics s = cold_memory::GetStatistics();
+  std::string text;
+  std::array<cold_memory::Event, 64> events;
+  const size_t count = cold_memory::GetEvents(events.data(), events.size());
+  const uint32_t new_events =
+      std::min<uint32_t>(s.events - seen_events, static_cast<uint32_t>(count));
+  if (new_events == 0 && s.rounds == last_rounds)
+    return;
+  static constexpr std::array<const char*, 6> kKinds = {
+      "read", "write", "system call", "I/O", "request", "busy"};
+  const uintptr_t module =
+      reinterpret_cast<uintptr_t>(::GetModuleHandleW(nullptr));
+  for (size_t i = count - new_events; i < count; ++i) {
+    const cold_memory::Event& event = events[i];
+    base::StringAppendF(
+        &text, "[%lu] %.1f s ago, thread %u: %s %llx at %llx%s\n",
+        ::GetCurrentProcessId(), (::GetTickCount64() - event.time_ms) / 1e3,
+        event.thread, kKinds[event.kind], event.address,
+        event.instruction - module, event.all ? ", restored everything" : "");
+  }
+  base::StringAppendF(
+      &text,
+      "[%lu] packed %u pages -> %u KB; hot %u, pinned %u, changed %u, dense "
+      "%u; rounds %u, busy %u; restored %u units, %u times everything (last "
+      "%u us); suspended for %u us\n",
+      ::GetCurrentProcessId(), s.packed_pages, s.compressed_bytes / 1024,
+      s.hot_pages, s.pinned_pages, s.changed_pages, s.dense_pages, s.rounds,
+      s.busy, s.single_restores, s.full_restores, s.restore_us, s.suspended_us);
+  seen_events = s.events;
+  last_rounds = s.rounds;
+  file.WriteAtCurrentPos(base::as_byte_span(text));
+}
+
+void RunTick(scoped_refptr<base::SequencedTaskRunner> task_runner,
+             base::File trace_file) {
+  AddReservations();
+  const uint32_t delay = cold_memory::Tick();
+  if (trace_file.IsValid())
+    Trace(trace_file);
+  base::SequencedTaskRunner* const runner = task_runner.get();
+  runner->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&RunTick, std::move(task_runner), std::move(trace_file)),
+      base::Milliseconds(delay));
+}
+
+}  // namespace
+
+void MaybeInitializeColdMemoryPacking(const base::CommandLine& command_line) {
+  // One lock for everybody who suspends other threads, whatever is enabled.
+  v8::SetHeapPackingLock(cold_memory::GetSuspensionLock());
+  base::allocator::SetThreadSuspensionLock(cold_memory::GetSuspensionLock());
+  if (!command_line.HasSwitch(kWebView3PackColdMemorySwitch))
+    return;
+  // Drivers may keep pointers to memory of a GPU process.
+  const std::string type =
+      command_line.GetSwitchValueASCII(::switches::kProcessType);
+  if (!type.empty() && type != ::switches::kRendererProcess &&
+      type != ::switches::kUtilityProcess) {
+    return;
+  }
+  // So that asynchronous I/O, which refers to malloc memory, is recognized.
+  AddReservations();
+  g_is_initialized = cold_memory::Initialize();
+}
+
+void MaybeStartColdMemoryPacking() {
+  if (!g_is_initialized)
+    return;
+  base::File trace_file;
+  const base::FilePath path =
+      base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
+          kWebView3TraceColdMemorySwitch);
+  scoped_refptr<base::SequencedTaskRunner> task_runner =
+      base::ThreadPool::CreateSequencedTaskRunner(
+          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN});
+  if (!path.empty()) {
+    // The renderer may not open files later.
+    trace_file.Initialize(
+        path, base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_APPEND);
+  }
+  base::SequencedTaskRunner* const runner = task_runner.get();
+  runner->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&RunTick, std::move(task_runner), std::move(trace_file)),
+      base::Seconds(10));
+}
+
+}  // namespace electron

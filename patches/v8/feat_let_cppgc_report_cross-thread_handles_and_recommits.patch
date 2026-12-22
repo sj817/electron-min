@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: feat: let cppgc report cross-thread handles and recommits
+
+Packing of the idle CppHeap (--idle-cppheap-packing, next patch) has to restore
+memory before two things happen that do not fault:
+
+- Another thread gets a way to the objects, through a new strong cross-thread
+  persistent handle.
+- The heap recommits system pages when it reuses memory, including neighbours
+  that it believes to be committed. One of those may be packed, and would become
+  an empty page that the later restore overwrites.
+
+Add a callback for each. Without a callback this costs a null check.
+
+diff --git a/include/cppgc/internal/persistent-node.h b/include/cppgc/internal/persistent-node.h
+index 055034f0982c098bcb5ff4543348cef4582dc139..f7aa846e217f098c87f111902a7f98e91a4cc063 100644
+--- a/include/cppgc/internal/persistent-node.h
++++ b/include/cppgc/internal/persistent-node.h
+@@ -213,6 +213,9 @@ class V8_EXPORT CrossThreadPersistentRegion final
+ 
+   V8_INLINE PersistentNode* AllocateNode(void* owner, TraceRootCallback trace) {
+     PersistentRegionLock::AssertLocked();
++    if (allocation_callback_) [[unlikely]] {
++      allocation_callback_(allocation_callback_data_);
++    }
+     auto* node = TryAllocateNodeFromFreeList(owner, trace);
+     if (node) [[likely]] {
+       return node;
+@@ -231,6 +234,15 @@ class V8_EXPORT CrossThreadPersistentRegion final
+   size_t NodesInUse() const;
+ 
+   void ClearAllUsedNodes();
++
++  // `callback` runs before a node is allocated, on that thread and with the
++  // PersistentRegionLock held. Requires the lock. Null removes it.
++  using AllocationCallback = void (*)(void* data);
++  void SetAllocationCallback(AllocationCallback callback, void* data);
++
++ private:
++  AllocationCallback allocation_callback_ = nullptr;
++  void* allocation_callback_data_ = nullptr;
+ };
+ 
+ }  // namespace internal
+diff --git a/src/heap/cppgc-internal/heap-base.h b/src/heap/cppgc-internal/heap-base.h
+index 47768bc40ea53f91e29c98c9386ba1f01a9dc866..feb3cce3ae58cf8561705e838816a9ccbc6d4309 100644
+--- a/src/heap/cppgc-internal/heap-base.h
++++ b/src/heap/cppgc-internal/heap-base.h
+@@ -132,6 +132,20 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle,
+   // i.e. of the size of a system page.
+   size_t commit_page_size_bits() const { return commit_page_size_bits_; }
+ 
++  // Runs before the system pages of [begin, begin + size) are recommitted, some
++  // of which may be committed already as far as this heap knows. Allocating
++  // thread only.
++  using RecommitCallback = void (*)(void* data, uintptr_t begin, size_t size);
++  void SetRecommitCallback(RecommitCallback callback, void* data) {
++    recommit_callback_ = callback;
++    recommit_callback_data_ = data;
++  }
++  void NotifyRecommit(uintptr_t begin, size_t size) {
++    if (recommit_callback_) {
++      recommit_callback_(recommit_callback_data_, begin, size);
++    }
++  }
++
+   // How free system pages on normal pages are purged when memory is released.
+   // Decommitted memory is inaccessible until it is recommitted.
+   PurgeMemoryMode purge_memory_mode() const { return purge_memory_mode_; }
+@@ -361,6 +375,9 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle,
+   ObjectAllocator object_allocator_;
+   Sweeper sweeper_;
+ 
++  RecommitCallback recommit_callback_ = nullptr;
++  void* recommit_callback_data_ = nullptr;
++
+   PersistentRegion strong_persistent_region_;
+   PersistentRegion weak_persistent_region_;
+   CrossThreadPersistentRegion strong_cross_thread_persistent_region_;
+diff --git a/src/heap/cppgc-internal/heap-page.cc b/src/heap/cppgc-internal/heap-page.cc
+index 7418d5918d946f2998a538ba99a666dbd55d14d9..e325a92eb6cd24b83ca25c6519aec6ed651fdcc7 100644
+--- a/src/heap/cppgc-internal/heap-page.cc
++++ b/src/heap/cppgc-internal/heap-page.cc
+@@ -308,6 +308,7 @@ void NormalPage::RestoreSystemPages(Address begin, size_t size) {
+         RoundDown(reinterpret_cast<uintptr_t>(begin), commit_page_size);
+     const uintptr_t recommit_end =
+         RoundUp(reinterpret_cast<uintptr_t>(begin) + size, commit_page_size);
++    heap().NotifyRecommit(recommit_begin, recommit_end - recommit_begin);
+     if (V8_UNLIKELY(!heap().platform()->GetPageAllocator()->SetPermissions(
+             reinterpret_cast<void*>(recommit_begin),
+             recommit_end - recommit_begin,
+diff --git a/src/heap/cppgc-internal/persistent-node.cc b/src/heap/cppgc-internal/persistent-node.cc
+index d432fd41553b107f96308b14e0e239744e509c45..750774124b57c7c1ab1652b3b6dc26d71ae6751a 100644
+--- a/src/heap/cppgc-internal/persistent-node.cc
++++ b/src/heap/cppgc-internal/persistent-node.cc
+@@ -164,6 +164,13 @@ size_t CrossThreadPersistentRegion::NodesInUse() const {
+   return nodes_in_use_.load(std::memory_order_relaxed);
+ }
+ 
++void CrossThreadPersistentRegion::SetAllocationCallback(
++    AllocationCallback callback, void* data) {
++  PersistentRegionLock::AssertLocked();
++  allocation_callback_ = callback;
++  allocation_callback_data_ = data;
++}
++
+ void CrossThreadPersistentRegion::ClearAllUsedNodes() {
+   PersistentRegionLock::AssertLocked();
+   PersistentRegionBase::ClearAllUsedNodes<CrossThreadPersistentBase>();

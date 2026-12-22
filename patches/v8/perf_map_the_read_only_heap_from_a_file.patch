@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: map the read-only heap from a file
+
+Every process deserializes the same read-only heap into private memory. Let the
+embedder supply a file with the finished pages (Windows x64), recorded by
+running the final binaries once, and replace pages that are equal to it with
+views of that file. Pages with builtins' Code objects hold addresses in the
+executable, so they usually differ and stay private.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index ef516dc5a4bae6141fe469ce58ecca843d6e94af..0422764baa98b2c4117478602b2c94c648a85cad 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4136,6 +4136,7 @@ v8_header_set("v8_headers") {
+     # The following headers cannot be platform-specific. The include validation
+     # of `gn gen $dir --check` requires all header files to be available on all
+     # platforms.
++    "include/v8-read-only-heap-image.h",
+     "include/v8-wasm-lazy-commit.h",
+     "include/v8-wasm-trap-handler-posix.h",
+     "include/v8-wasm-trap-handler-win.h",
+@@ -4786,6 +4787,7 @@ v8_header_set("v8_internal_headers") {
+     "src/heap/parked-scope.h",
+     "src/heap/pending-allocations.h",
+     "src/heap/read-only-heap-inl.h",
++    "src/heap/read-only-heap-image.h",
+     "src/heap/read-only-heap.h",
+     "src/heap/read-only-promotion.h",
+     "src/heap/read-only-spaces.h",
+@@ -6690,6 +6692,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/heap/object-stats.cc",
+     "src/heap/paged-spaces.cc",
+     "src/heap/pending-allocations.cc",
++    "src/heap/read-only-heap-image.cc",
+     "src/heap/read-only-heap.cc",
+     "src/heap/read-only-promotion.cc",
+     "src/heap/read-only-spaces.cc",
+diff --git a/include/v8-read-only-heap-image.h b/include/v8-read-only-heap-image.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d00b40fd4dce5c95f0e7a8a4c400bd0805fa388
+--- /dev/null
++++ b/include/v8-read-only-heap-image.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_READ_ONLY_HEAP_IMAGE_H_
++#define V8_READ_ONLY_HEAP_IMAGE_H_
++
++#include <stddef.h>
++
++#include "v8config.h"  // NOLINT(build/include_directory)
++
++namespace v8 {
++
++/**
++ * Every process deserializes the same read-only heap into private memory. A
++ * read-only heap image is a file with the finished pages, which are then mapped
++ * in place of the private ones: the memory is shared between processes and is
++ * not charged to any of them. Windows x64 only.
++ *
++ * The image is made by running the final binaries once, see
++ * DumpReadOnlyHeapImage(). It may hold the heaps of several snapshots. Only
++ * V8 pages that equal the deserialized ones byte for byte are used, so an image
++ * that does not belong to the binaries costs time but does no harm. Pages with
++ * builtins' Code objects contain addresses in the executable. They stay private
++ * unless it happens to be loaded where it was when the image was made.
++ */
++
++/**
++ * `section` is the HANDLE of a file mapping object for the whole image file,
++ * with (at least) read access, and stays owned by the caller. Must be called
++ * before the first isolate is created. The file must not change while any
++ * process uses it, which Windows ensures if it was opened without write sharing.
++ */
++V8_EXPORT void SetReadOnlyHeapImage(void* section, size_t size);
++
++/**
++ * Makes the first isolate write its read-only heap to a new file at `path`.
++ * Images may be concatenated. Must be called before that isolate is created.
++ */
++V8_EXPORT void DumpReadOnlyHeapImage(const wchar_t* path);
++
++}  // namespace v8
++
++#endif  // V8_READ_ONLY_HEAP_IMAGE_H_
+diff --git a/src/heap/read-only-heap-image.cc b/src/heap/read-only-heap-image.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2402cc94e385253b0e0db0dd5218d5638556b4ac
+--- /dev/null
++++ b/src/heap/read-only-heap-image.cc
+@@ -0,0 +1,278 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/heap/read-only-heap-image.h"
++
++#include "include/v8-read-only-heap-image.h"
++
++#if defined(_WIN32) && defined(_WIN64)
++#define V8_READ_ONLY_HEAP_IMAGE 1
++#include <windows.h>
++// The order matters.
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <utility>
++#else
++#define V8_READ_ONLY_HEAP_IMAGE 0
++#endif
++
++#include "src/base/logging.h"
++
++namespace v8 {
++
++#if V8_READ_ONLY_HEAP_IMAGE
++
++namespace internal {
++
++namespace {
++
++// Set once, before there is an isolate.
++void* image_section = nullptr;
++size_t image_file_size = 0;
++wchar_t* dump_path = nullptr;
++
++// Views have to start at multiples of this in the file.
++constexpr size_t kFileAlignment = 64 * 1024;
++constexpr uint32_t kMagic = 0x49484f52;  // "ROHI"
++constexpr uint32_t kMaxPages = 64;
++
++struct ImageHeader {
++  uint32_t magic;
++  uint32_t page_count;
++  // Of the header and all pages. Another image may follow.
++  uint64_t image_size;
++  struct Page {
++    uint32_t cage_offset;
++    uint32_t size;
++    uint64_t file_offset;  // From the header.
++  } pages[kMaxPages];
++};
++static_assert(sizeof(ImageHeader) <= kFileAlignment);
++
++// Not in the import libraries V8 links against.
++constexpr DWORD kReplacePlaceholder = 0x00004000;
++constexpr DWORD kPreservePlaceholder = 0x00000002;
++
++template <typename Function>
++Function GetKernelFunction(const char* name) {
++  return reinterpret_cast<Function>(reinterpret_cast<void*>(
++      GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), name)));
++}
++
++using Page = ReadOnlyHeapImage::Page;
++
++constexpr size_t RoundUpTo(size_t value, size_t multiple) {
++  return (value + multiple - 1) / multiple * multiple;
++}
++
++using VirtualAlloc2Function = void*(WINAPI*)(HANDLE, void*, SIZE_T, ULONG,
++                                             ULONG, void*, ULONG);
++using MapViewOfFile3Function = void*(WINAPI*)(HANDLE, HANDLE, void*, ULONG64,
++                                              SIZE_T, ULONG, ULONG, void*,
++                                              ULONG);
++using UnmapViewOfFile2Function = BOOL(WINAPI*)(HANDLE, void*, ULONG);
++
++// Calls |callback(offset, size, accessible)| for each run of memory with the
++// same state. Some objects have a payload that is not accessible.
++template <typename Callback>
++void ForEachRun(uintptr_t start, size_t size, Callback callback) {
++  for (size_t offset = 0; offset < size;) {
++    MEMORY_BASIC_INFORMATION info;
++    CHECK_NE(0, VirtualQuery(reinterpret_cast<void*>(start + offset), &info,
++                             sizeof(info)));
++    const size_t run = (std::min)(static_cast<size_t>(info.RegionSize),
++                                size - offset);
++    callback(offset, run,
++             info.State == MEM_COMMIT && info.Protect != PAGE_NOACCESS);
++    offset += run;
++  }
++}
++
++bool PageEquals(uintptr_t page, const char* image, size_t size) {
++  bool equal = true;
++  ForEachRun(page, size, [&](size_t offset, size_t run, bool accessible) {
++    if (accessible && equal) {
++      equal = memcmp(reinterpret_cast<const char*>(page) + offset,
++                     image + offset, run) == 0;
++    }
++  });
++  return equal;
++}
++
++// Which of the pages the image at `header` contains, or nothing if it is the
++// image of a different heap.
++std::vector<bool> FindEqualPages(const ImageHeader* header, uintptr_t cage_base,
++                                 const std::vector<Page>& pages,
++                                 size_t granularity) {
++  if (header->page_count != pages.size()) return {};
++  std::vector<bool> equal(pages.size());
++  for (size_t i = 0; i < pages.size(); i++) {
++    const ImageHeader::Page& entry = header->pages[i];
++    if (entry.cage_offset != pages[i].address - cage_base ||
++        entry.size != pages[i].size ||
++        entry.file_offset % kFileAlignment != 0 ||
++        entry.file_offset > header->image_size ||
++        RoundUpTo(entry.size, granularity) >
++            header->image_size - entry.file_offset) {
++      return {};
++    }
++    equal[i] = PageEquals(
++        pages[i].address,
++        reinterpret_cast<const char*>(header) + entry.file_offset, entry.size);
++  }
++  return equal;
++}
++
++void Dump(uintptr_t cage_base, const std::vector<Page>& pages,
++          size_t granularity) {
++  CHECK_LE(pages.size(), kMaxPages);
++  FILE* file = _wfopen(dump_path, L"wbx");
++  if (file == nullptr) return;
++  std::vector<char> image(kFileAlignment);
++  for (size_t i = 0; i < pages.size(); i++) {
++    const uintptr_t page = pages[i].address;
++    const size_t file_offset = image.size();
++    image.resize(file_offset + RoundUpTo(pages[i].size, granularity));
++    ForEachRun(page, pages[i].size,
++               [&](size_t offset, size_t run, bool accessible) {
++                 if (!accessible) return;
++                 memcpy(image.data() + file_offset + offset,
++                        reinterpret_cast<const char*>(page) + offset, run);
++               });
++    reinterpret_cast<ImageHeader*>(image.data())->pages[i] = {
++        static_cast<uint32_t>(page - cage_base),
++        static_cast<uint32_t>(pages[i].size), file_offset};
++  }
++  ImageHeader* header = reinterpret_cast<ImageHeader*>(image.data());
++  header->magic = kMagic;
++  header->page_count = static_cast<uint32_t>(pages.size());
++  header->image_size = image.size();
++  fwrite(image.data(), 1, image.size(), file);
++  fclose(file);
++}
++
++}  // namespace
++
++// static
++std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
++                                              const std::vector<Page>& pages,
++                                              size_t granularity) {
++  // Allocations are replaced as a whole, so each of them has to be a view.
++  if (granularity % kFileAlignment != 0) return {};
++  if (dump_path != nullptr) {
++    Dump(cage_base, pages, granularity);
++    return {};
++  }
++  if (image_section == nullptr) return {};
++
++  const auto map_view_of_file_3 =
++      GetKernelFunction<MapViewOfFile3Function>("MapViewOfFile3");
++  if (!map_view_of_file_3) return {};
++
++  const char* const file = static_cast<const char*>(
++      MapViewOfFile(image_section, FILE_MAP_READ, 0, 0, 0));
++  if (file == nullptr) return {};
++
++  // The file holds one image per snapshot. Take the one that fits best.
++  const ImageHeader* header = nullptr;
++  std::vector<bool> equal;
++  for (size_t position = 0; position + kFileAlignment <= image_file_size;) {
++    const ImageHeader* candidate =
++        reinterpret_cast<const ImageHeader*>(file + position);
++    if (candidate->magic != kMagic || candidate->page_count > kMaxPages ||
++        candidate->image_size < kFileAlignment ||
++        candidate->image_size > image_file_size - position ||
++        candidate->image_size % kFileAlignment != 0) {
++      break;
++    }
++    std::vector<bool> candidate_equal =
++        FindEqualPages(candidate, cage_base, pages, granularity);
++    if (std::count(candidate_equal.begin(), candidate_equal.end(), true) >
++        std::count(equal.begin(), equal.end(), true)) {
++      header = candidate;
++      equal = std::move(candidate_equal);
++    }
++    position += candidate->image_size;
++  }
++
++  for (size_t i = 0; i < equal.size(); i++) {
++    if (!equal[i]) continue;
++    void* const start = reinterpret_cast<void*>(pages[i].address);
++    const size_t size = RoundUpTo(pages[i].size, granularity);
++    const char* const content =
++        reinterpret_cast<const char*>(header) + header->pages[i].file_offset;
++    std::vector<std::pair<size_t, size_t>> inaccessible;
++    ForEachRun(pages[i].address, size,
++               [&](size_t offset, size_t run, bool accessible) {
++                 if (!accessible) inaccessible.emplace_back(offset, run);
++               });
++
++    // Only memory that came from a placeholder can become one again.
++    if (!VirtualFree(start, size, MEM_RELEASE | kPreservePlaceholder)) {
++      equal[i] = false;
++      continue;
++    }
++    if (!map_view_of_file_3(image_section, GetCurrentProcess(), start,
++                            content - file, size, kReplacePlaceholder,
++                            PAGE_READONLY, nullptr, 0)) {
++      // Out of kernel resources. The heap has to be there, so give up on this
++      // process rather than run without it.
++      FATAL("Cannot map the read-only heap: %lu", GetLastError());
++    }
++    for (const auto& [offset, run] : inaccessible) {
++      DWORD old;
++      CHECK(VirtualProtect(static_cast<char*>(start) + offset, run,
++                           PAGE_NOACCESS, &old));
++    }
++  }
++  CHECK(UnmapViewOfFile(file));
++  return equal;
++}
++
++// static
++void ReadOnlyHeapImage::UnmapPage(void* address, size_t allocation_size) {
++  CHECK(GetKernelFunction<UnmapViewOfFile2Function>("UnmapViewOfFile2")(
++      GetCurrentProcess(), address, kPreservePlaceholder));
++  CHECK_EQ(address, GetKernelFunction<VirtualAlloc2Function>("VirtualAlloc2")(
++                      GetCurrentProcess(), address, allocation_size,
++                      MEM_RESERVE | kReplacePlaceholder, PAGE_NOACCESS,
++                      nullptr, 0));
++}
++
++}  // namespace internal
++
++void SetReadOnlyHeapImage(void* section, size_t size) {
++  internal::image_section = section;
++  internal::image_file_size = size;
++}
++
++void DumpReadOnlyHeapImage(const wchar_t* path) {
++  internal::dump_path = _wcsdup(path);
++}
++
++#else  // V8_READ_ONLY_HEAP_IMAGE
++
++namespace internal {
++
++// static
++std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
++                                              const std::vector<Page>& pages,
++                                              size_t granularity) {
++  return {};
++}
++
++// static
++void ReadOnlyHeapImage::UnmapPage(void* address, size_t allocation_size) {
++  UNREACHABLE();
++}
++
++}  // namespace internal
++
++void SetReadOnlyHeapImage(void* section, size_t size) {}
++void DumpReadOnlyHeapImage(const wchar_t* path) {}
++
++#endif  // V8_READ_ONLY_HEAP_IMAGE
++
++}  // namespace v8
+diff --git a/src/heap/read-only-heap-image.h b/src/heap/read-only-heap-image.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f417b28321ed1c312cdc1e7023c96d722ce457bf
+--- /dev/null
++++ b/src/heap/read-only-heap-image.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_READ_ONLY_HEAP_IMAGE_H_
++#define V8_HEAP_READ_ONLY_HEAP_IMAGE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <vector>
++
++// The implementation needs <windows.h>, which does not go together with most of
++// V8's headers.
++
++namespace v8::internal {
++
++// See include/v8-read-only-heap-image.h.
++class ReadOnlyHeapImage final {
++ public:
++  struct Page {
++    uintptr_t address;
++    size_t size;
++  };
++
++  ReadOnlyHeapImage() = delete;
++
++  // Replaces sealed pages with views of the image, if one was set. Returns for
++  // each page whether it was replaced: those that contain absolute addresses,
++  // which depend on where the executable was loaded, may differ and stay.
++  // Each page is an allocation of page.size bytes, rounded up to a multiple of
++  // `granularity`.
++  static std::vector<bool> MapPages(uintptr_t cage_base,
++                                    const std::vector<Page>& pages,
++                                    size_t granularity);
++  // Turns a view back into reserved memory, as page allocators expect it.
++  static void UnmapPage(void* address, size_t allocation_size);
++};
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_READ_ONLY_HEAP_IMAGE_H_
+diff --git a/src/heap/read-only-heap.cc b/src/heap/read-only-heap.cc
+index e6d447b11d0b3b5c251e25edaea32e09c34ce8b6..84a1d70f10d2aef6a0ee1b94fbb19a09423dfe66 100644
+--- a/src/heap/read-only-heap.cc
++++ b/src/heap/read-only-heap.cc
+@@ -56,6 +56,7 @@ void ReadOnlyHeap::SetUp(Isolate* isolate,
+       artifacts->read_only_heap()->DeserializeIntoIsolate(
+           isolate, read_only_snapshot_data, can_rehash);
+       artifacts->read_only_heap()->DecommitGuardRegions(isolate);
++      artifacts->MapPagesFromImage(isolate);
+       artifacts->set_initial_next_unique_sfi_id(isolate->next_unique_sfi_id());
+       read_only_heap_created = true;
+     } else {
+diff --git a/src/heap/read-only-spaces.cc b/src/heap/read-only-spaces.cc
+index ddb2458b4610b7fd98a52139b1ddadcbb47100fe..101e8d704cabea20089f5711e3e939e250862813 100644
+--- a/src/heap/read-only-spaces.cc
++++ b/src/heap/read-only-spaces.cc
+@@ -23,6 +23,7 @@
+ #include "src/heap/main-allocator-inl.h"
+ #include "src/heap/marking-state-inl.h"
+ #include "src/heap/memory-allocator.h"
++#include "src/heap/read-only-heap-image.h"
+ #include "src/heap/read-only-heap.h"
+ #include "src/objects/heap-object.h"
+ #include "src/objects/objects-inl.h"
+@@ -39,10 +40,14 @@ ReadOnlyArtifacts::~ReadOnlyArtifacts() {
+   // SharedReadOnlySpace is aware that it doesn't actually own the pages.
+   shared_read_only_space_->TearDown(nullptr);
+ 
+-  for (ReadOnlyPage* metadata : pages_) {
++  for (size_t i = 0; i < pages_.size(); i++) {
++    ReadOnlyPage* metadata = pages_[i];
+     void* chunk_address = reinterpret_cast<void*>(metadata->ChunkAddress());
+     size_t size =
+         RoundUp(metadata->size(), page_allocator_->AllocatePageSize());
++    if (!page_is_mapped_from_image_.empty() && page_is_mapped_from_image_[i]) {
++      ReadOnlyHeapImage::UnmapPage(chunk_address, size);
++    }
+     CHECK(page_allocator_->FreePages(chunk_address, size));
+     delete metadata;
+   }
+@@ -75,6 +80,17 @@ void ReadOnlyArtifacts::set_read_only_heap(
+   read_only_heap_ = std::move(read_only_heap);
+ }
+ 
++void ReadOnlyArtifacts::MapPagesFromImage(Isolate* isolate) {
++  // Pages that are still in the heap may be written to.
++  if (pages_.empty()) return;
++  std::vector<ReadOnlyHeapImage::Page> pages;
++  for (ReadOnlyPage* page : pages_) {
++    pages.push_back({page->ChunkAddress(), page->size()});
++  }
++  page_is_mapped_from_image_ = ReadOnlyHeapImage::MapPages(
++      isolate->cage_base(), pages, page_allocator_->AllocatePageSize());
++}
++
+ void ReadOnlyArtifacts::InitializeChecksum(
+     SnapshotData* read_only_snapshot_data) {
+ #ifdef DEBUG
+diff --git a/src/heap/read-only-spaces.h b/src/heap/read-only-spaces.h
+index b5cacb224a2c69400d186b3c6516df5fc3a22e4c..a6549d172e680b7da1a2ca9b6642479e071d80b9 100644
+--- a/src/heap/read-only-spaces.h
++++ b/src/heap/read-only-spaces.h
+@@ -106,6 +106,10 @@ class ReadOnlyArtifacts final {
+   }
+ 
+   void set_read_only_heap(std::unique_ptr<ReadOnlyHeap> read_only_heap);
++
++  // Replaces the finished pages with a mapped file, see read-only-heap-image.h.
++  void MapPagesFromImage(Isolate* isolate);
++
+   ReadOnlyHeap* read_only_heap() const { return read_only_heap_.get(); }
+ 
+   void set_initial_next_unique_sfi_id(uint32_t id) {
+@@ -163,6 +167,7 @@ class ReadOnlyArtifacts final {
+   std::unique_ptr<SharedReadOnlySpace> shared_read_only_space_;
+   std::unique_ptr<ReadOnlyHeap> read_only_heap_;
+   uint32_t initial_next_unique_sfi_id_ = 0;
++  std::vector<bool> page_is_mapped_from_image_;  // Empty: none is.
+   std::vector<ExternalPointerRegistryEntry> external_pointer_registry_;
+   std::vector<TrustedPointerRegistryEntry> trusted_pointer_registry_;
+ #ifdef DEBUG

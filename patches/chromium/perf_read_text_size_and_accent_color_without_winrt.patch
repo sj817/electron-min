@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: read text size and accent color without WinRT
+
+UISettings starts WinRT, loads a dozen DLLs and leaves 0.3 MiB in the main
+process. Both values are in the registry, where the settings app writes them. The
+WinRT objects are only created if a value is missing there. Pen and caption style
+are looked at when they are needed.
+
+The cost: the registry layout is not a documented interface. A changed caption
+style only applies to pages that are loaded later.
+
+Features: TextScaleFactorFromRegistry, AccentColorFromRegistry (on),
+PrepareForPenAtStartup, ObserveSystemCaptionStyle (off).
+
+diff --git a/ui/color/win/accent_color_observer.cc b/ui/color/win/accent_color_observer.cc
+index 041a35c35a87ed7841c4b052127abf05b0dbbef3..9d1105221ab52792142654c3133f8463b99a9481 100644
+--- a/ui/color/win/accent_color_observer.cc
++++ b/ui/color/win/accent_color_observer.cc
+@@ -7,8 +7,11 @@
+ #include <windows.ui.viewmanagement.h>
+ #include <wrl/client.h>
+ 
++#include <array>
++#include <cstdint>
+ #include <utility>
+ 
++#include "base/feature_list.h"
+ #include "base/no_destructor.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/win/core_winrt_util.h"
+@@ -18,7 +21,38 @@
+ 
+ namespace {
+ 
++// The palette that Windows derives from the accent color, and that UISettings
++// reads, too. It holds the color that is really used, unlike the value among the
++// settings of DWM. UISettings brings Windows.UI and its COM infrastructure into
++// the process.
++BASE_FEATURE(kAccentColorFromRegistry, base::FEATURE_ENABLED_BY_DEFAULT);
++
++std::optional<SkColor> TryGetAccentColorFromPalette() {
++  base::win::RegKey key(
++      HKEY_CURRENT_USER,
++      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
++      KEY_QUERY_VALUE);
++  // Three lighter shades, the color, three darker shades and a complement, each
++  // as red, green, blue and a byte that is not used.
++  std::array<uint8_t, 32> palette;
++  DWORD size = palette.size();
++  DWORD type = 0;
++  if (!key.Valid() ||
++      key.ReadValue(L"AccentPalette", palette.data(), &size, &type) !=
++          ERROR_SUCCESS ||
++      type != REG_BINARY || size != palette.size()) {
++    return std::nullopt;
++  }
++  return SkColorSetRGB(palette[12], palette[13], palette[14]);
++}
++
+ std::optional<SkColor> TryGetAccentColorFromUISettings() {
++  if (base::FeatureList::IsEnabled(kAccentColorFromRegistry)) {
++    if (std::optional<SkColor> color = TryGetAccentColorFromPalette()) {
++      return color;
++    }
++  }
++
+   Microsoft::WRL::ComPtr<ABI::Windows::UI::ViewManagement::IUISettings>
+       ui_settings;
+   base::win::ScopedHString class_id = base::win::ScopedHString::Create(
+diff --git a/ui/display/win/uwp_text_scale_factor.cc b/ui/display/win/uwp_text_scale_factor.cc
+index 0f7e687d3feb699aaddabed022eb18def4d8f4cd..39e0003182e41fbf0794de0b6b36e1c75e187fd8 100644
+--- a/ui/display/win/uwp_text_scale_factor.cc
++++ b/ui/display/win/uwp_text_scale_factor.cc
+@@ -10,12 +10,19 @@
+ #include <wrl/event.h>
+ 
+ #include <memory>
++#include <optional>
+ 
++#include "base/feature_list.h"
++#include "base/functional/bind.h"
+ #include "base/lazy_instance.h"
+ #include "base/logging.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/threading/thread_checker.h"
+ #include "base/win/core_winrt_util.h"
++#include "base/win/object_watcher.h"
++#include "base/win/registry.h"
+ #include "base/win/scoped_com_initializer.h"
++#include "base/win/scoped_handle.h"
+ #include "base/win/scoped_hstring.h"
+ 
+ namespace display::win {
+@@ -35,6 +42,13 @@ typedef ITypedEventHandler<UISettings*, IInspectable*>
+ // A zero value indicates an invalid token.
+ constexpr EventRegistrationToken kInvalidEventRegistrationToken{0LL};
+ 
++// UISettings brings Windows.UI, its COM infrastructure and their data into the
++// process for this one number, which it reads from the registry.
++BASE_FEATURE(kTextScaleFactorFromRegistry, base::FEATURE_ENABLED_BY_DEFAULT);
++
++constexpr wchar_t kAccessibilityKey[] = L"Software\\Microsoft\\Accessibility";
++constexpr wchar_t kTextScaleFactorValue[] = L"TextScaleFactor";
++
+ // Override the default instance for testing purposes.
+ UwpTextScaleFactor* g_implementation_for_testing = nullptr;
+ 
+@@ -75,11 +89,100 @@ bool CreateUiSettingsComObject(ComPtr<IUISettings2>& ptr) {
+   return true;
+ }
+ 
++// Reads what Settings > Accessibility > Text size stores: a percentage from 100
++// to 225, or nothing as long as it was never changed.
++class RegistryTextScaleFactor : public base::win::ObjectWatcher::Delegate {
++ public:
++  explicit RegistryTextScaleFactor(base::RepeatingClosure on_changed)
++      : on_changed_(std::move(on_changed)) {
++    OpenAndWatch();
++    factor_ = Read();
++  }
++  RegistryTextScaleFactor(const RegistryTextScaleFactor&) = delete;
++  RegistryTextScaleFactor& operator=(const RegistryTextScaleFactor&) = delete;
++
++  float factor() const { return factor_; }
++
++ private:
++  void OpenAndWatch() {
++    // Without a task runner there are no notifications, as in some tests.
++    const bool can_watch = base::SequencedTaskRunner::HasCurrentDefault();
++    is_parent_ = key_.Open(HKEY_CURRENT_USER, kAccessibilityKey,
++                           KEY_READ | KEY_NOTIFY) != ERROR_SUCCESS;
++    if (!is_parent_) {
++      if (can_watch) {
++        key_.StartWatching(base::BindOnce(
++            &RegistryTextScaleFactor::OnKeyChanged, base::Unretained(this)));
++      }
++      return;
++    }
++
++    // Notice when the key is created. RegKey::StartWatching() would report every
++    // change further below, too, and other programs write there all the time.
++    if (!can_watch ||
++        key_.Open(HKEY_CURRENT_USER, L"Software\\Microsoft",
++                  KEY_READ | KEY_NOTIFY) != ERROR_SUCCESS) {
++      return;
++    }
++    if (!parent_event_.is_valid()) {
++      parent_event_.Set(::CreateEvent(nullptr, /*bManualReset=*/TRUE,
++                                      /*bInitialState=*/FALSE, nullptr));
++    }
++    // Closing the key that was watched before signals it.
++    ::ResetEvent(parent_event_.get());
++    if (::RegNotifyChangeKeyValue(
++            key_.Handle(), /*bWatchSubtree=*/FALSE,
++            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
++            parent_event_.get(), /*fAsynchronous=*/TRUE) == ERROR_SUCCESS) {
++      parent_watcher_.StartWatchingOnce(parent_event_.get(), this);
++    }
++  }
++
++  // base::win::ObjectWatcher::Delegate:
++  void OnObjectSignaled(HANDLE object) override { OnKeyChanged(); }
++
++  void OnKeyChanged() {
++    OpenAndWatch();
++    const float factor = Read();
++    if (factor == factor_) {
++      return;
++    }
++    factor_ = factor;
++    on_changed_.Run();
++  }
++
++  float Read() const {
++    DWORD percent = 0;
++    if (!key_.Valid() || is_parent_ ||
++        key_.ReadValueDW(kTextScaleFactorValue, &percent) != ERROR_SUCCESS ||
++        percent < 100 || percent > 225) {
++      return 1.0f;
++    }
++    return percent / 100.0f;
++  }
++
++  const base::RepeatingClosure on_changed_;
++  base::win::RegKey key_;
++  // While `kAccessibilityKey` does not exist, `key_` is the one above it.
++  bool is_parent_ = false;
++  base::win::ScopedHandle parent_event_;
++  base::win::ObjectWatcher parent_watcher_;
++  float factor_ = 1.0f;
++};
++
+ // Implements the actual logic for getting screen metrics.
+ class UwpTextScaleFactorImpl : public UwpTextScaleFactor {
+  public:
+   UwpTextScaleFactorImpl()
+       : text_scale_factor_changed_token_(kInvalidEventRegistrationToken) {
++    if (base::FeatureList::IsEnabled(kTextScaleFactorFromRegistry)) {
++      // Unretained() is safe because this owns `registry_`.
++      registry_.emplace(base::BindRepeating(
++          &UwpTextScaleFactorImpl::NotifyUwpTextScaleFactorChanged,
++          base::Unretained(this)));
++      return;
++    }
++
+     // We want to bracket all use of our COM object with COM initialization
+     // in order to be sure we don't leak COM listeners into the OS. This may
+     // extend the lifetime of COM on this thread but we do not expect it to be
+@@ -129,6 +232,10 @@ class UwpTextScaleFactorImpl : public UwpTextScaleFactor {
+   float GetTextScaleFactor() const override {
+     DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+ 
++    if (registry_) {
++      return registry_->factor();
++    }
++
+     double result = 1.0;
+ 
+     // This is just a null check, so if we don't have access to the text
+@@ -158,6 +265,7 @@ class UwpTextScaleFactorImpl : public UwpTextScaleFactor {
+     return S_OK;
+   }
+ 
++  std::optional<RegistryTextScaleFactor> registry_;
+   std::unique_ptr<base::win::ScopedCOMInitializer> scoped_com_initializer_;
+   ComPtr<IUISettings2> ui_settings_com_object_;
+   EventRegistrationToken text_scale_factor_changed_token_;
+diff --git a/ui/native_theme/native_theme_win.cc b/ui/native_theme/native_theme_win.cc
+index aee3632950931d9c67152ec4136740f165431b2a..a9c71d693508cf565ba79894256e8490447f6104 100644
+--- a/ui/native_theme/native_theme_win.cc
++++ b/ui/native_theme/native_theme_win.cc
+@@ -74,6 +74,11 @@ namespace {
+ // Gates caching the system caption style in CaptionStyle::FromSystemSettings().
+ BASE_FEATURE(kSystemCaptionStyleCaching, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++// Whether to be notified when the style of captions changes in the settings of
++// Windows, which loads Windows.Media.dll. Without this, a changed style applies
++// to pages that are loaded later.
++BASE_FEATURE(kObserveSystemCaptionStyle, base::FEATURE_DISABLED_BY_DEFAULT);
++
+ using ThemeHandles = base::flat_map<base::wcstring_view, HANDLE>;
+ 
+ void SetCheckerboardShader(SkPaint* paint, int left, int top) {
+@@ -1131,6 +1136,12 @@ NativeThemeWin::~NativeThemeWin() {
+ void NativeThemeWin::RegisterClosedCaptionPropertiesChangedListener() {
+   CHECK(!caption_properties_changed_token_.value);
+ 
++  if (!GetClosedCaptionPropertiesStaticsOverride() &&
++      !base::FeatureList::IsEnabled(kObserveSystemCaptionStyle) &&
++      !base::FeatureList::IsEnabled(kSystemCaptionStyleCaching)) {
++    return;
++  }
++
+   HRESULT hr = S_OK;
+   if (GetClosedCaptionPropertiesStaticsOverride()) {
+     caption_statics2_ = GetClosedCaptionPropertiesStaticsOverride();
+diff --git a/ui/views/win/pen_id_handler.cc b/ui/views/win/pen_id_handler.cc
+index 62bf746863776f3f7a8ce2cc365bec9a9d00064a..53538e23a0e1731d7ef72f78105693785b0f3af0 100644
+--- a/ui/views/win/pen_id_handler.cc
++++ b/ui/views/win/pen_id_handler.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/views/win/pen_id_handler.h"
+ 
++#include "base/feature_list.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
+@@ -27,6 +28,10 @@ using Microsoft::WRL::ComPtr;
+ #define HID_USAGE_ID_TSN ((UINT)0x5b)
+ #define HID_USAGE_ID_TVID ((UINT)0x91)
+ 
++// Whether to get ready for a pen before there is one. That loads InputHost.dll
++// and CoreMessaging.dll into every process with a window.
++BASE_FEATURE(kPrepareForPenAtStartup, base::FEATURE_DISABLED_BY_DEFAULT);
++
+ PenIdHandler::GetPenDeviceStatics get_pen_device_statics = nullptr;
+ 
+ class PenIdStatics {
+@@ -137,6 +142,11 @@ void PenIdHandler::InitPenIdStatics() {
+ 
+   initialized = true;
+ 
++  // Without this, the first event of a pen does it.
++  if (!base::FeatureList::IsEnabled(kPrepareForPenAtStartup)) {
++    return;
++  }
++
+   // Initialize the statics by creating a static instance of PenIdStatics. This
+   // is done in a worker thread to avoid jank during startup. If the statics
+   // are not initialized by the time they are needed, use of

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: watch the network with fewer system services
+
+Use the connectivity hint of Windows instead of NLA over COM, do not start the
+service that reads the DNS configuration if only the system resolver is used, and
+load winhttp.dll just for reading the proxy settings.
+
+The cost: the type of a connection (Ethernet, Wi-Fi) is unknown, and a connection
+that Windows reports as hidden counts as online.
+
+Feature: EnableGetNetworkConnectivityHintAPI (on).
+
+diff --git a/net/base/features.cc b/net/base/features.cc
+index ccca563b08f5ee6af7ff82d293ee1a8db5ec19bb..ddd293eb4b7dde86e4119fe763f99cdc7d2f9a9e 100644
+--- a/net/base/features.cc
++++ b/net/base/features.cc
+@@ -381,9 +381,10 @@ BASE_FEATURE(kAlpsParsing, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE(kEnableWebsocketsOverHttp3, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ #if BUILDFLAG(IS_WIN)
+-// Disabled because of https://crbug.com/1489696.
++// Disabled upstream because of https://crbug.com/1489696: a connection can be
++// reported as hidden. NetworkChangeNotifierWin does not take that for offline.
+ BASE_FEATURE(kEnableGetNetworkConnectivityHintAPI,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
++             base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kTcpPortRandomizationWin, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+diff --git a/net/base/network_change_notifier.cc b/net/base/network_change_notifier.cc
+index 82e78f0f5ac12e3b176d775af4eae0b5cc5ed817..5088fc91d879bb6133fbf5e7ee68c5eae82fd41a 100644
+--- a/net/base/network_change_notifier.cc
++++ b/net/base/network_change_notifier.cc
+@@ -28,6 +28,7 @@
+ #include "net/dns/dns_config.h"
+ #include "net/dns/dns_config_service.h"
+ #include "net/dns/system_dns_config_change_notifier.h"
++#include "net/net_buildflags.h"
+ #include "net/url_request/url_request.h"
+ #include "url/gurl.h"
+ 
+@@ -900,7 +901,16 @@ NetworkChangeNotifier::NetworkChangeNotifier(
+   {
+     base::AutoLock auto_lock(NetworkChangeNotifierCreationLock());
+     if (!system_dns_config_notifier_) {
++#if BUILDFLAG(NET_SYSTEM_DNS_ONLY)
++      // Only the resolver of the system is used, which follows changes of the
++      // DNS settings by itself, and cached results are dropped when an address
++      // of this computer changes. Reading the settings takes dnsapi.dll, the
++      // list of the adapters, the hosts file and watches on all of them.
++      static base::NoDestructor<SystemDnsConfigChangeNotifier> singleton{
++          nullptr /* task_runner */, nullptr /* dns_config_service */};
++#else
+       static base::NoDestructor<SystemDnsConfigChangeNotifier> singleton{};
++#endif  // BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+       system_dns_config_notifier_ = singleton.get();
+     }
+ 
+diff --git a/net/base/network_change_notifier_win.cc b/net/base/network_change_notifier_win.cc
+index f3e8f49afaa3198b41b88e072fad9ea7db226fd2..6a01532debfcb4a36ee28748d8137c91b2c2cc09 100644
+--- a/net/base/network_change_notifier_win.cc
++++ b/net/base/network_change_notifier_win.cc
+@@ -142,13 +142,14 @@ NetworkChangeNotifierWin::RecomputeCurrentConnectionTypeModern() {
+     case NetworkConnectivityLevelHintUnknown:
+       return NetworkChangeNotifier::CONNECTION_UNKNOWN;
+     case NetworkConnectivityLevelHintNone:
+-    case NetworkConnectivityLevelHintHidden:
+       return NetworkChangeNotifier::CONNECTION_NONE;
++    case NetworkConnectivityLevelHintHidden:
+     case NetworkConnectivityLevelHintLocalAccess:
+     case NetworkConnectivityLevelHintInternetAccess:
+     case NetworkConnectivityLevelHintConstrainedInternetAccess:
+-      // TODO(droger): Return something more detailed than CONNECTION_UNKNOWN.
+-      return ConnectionTypeFromInterfaces();
++      // Connected. The type (Ethernet, WiFi) stays unknown: finding out means to
++      // list the adapters, which brings in both DHCP client libraries.
++      return NetworkChangeNotifier::CONNECTION_UNKNOWN;
+   }
+ 
+   NOTREACHED();
+diff --git a/net/proxy_resolution/win/proxy_config_service_win.cc b/net/proxy_resolution/win/proxy_config_service_win.cc
+index 4004f97d40a86a7089e85eeaef3dbed4f7304491..e7147410394764ccb02e989d15c4ff087ff215af 100644
+--- a/net/proxy_resolution/win/proxy_config_service_win.cc
++++ b/net/proxy_resolution/win/proxy_config_service_win.cc
+@@ -14,6 +14,8 @@
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "base/native_library.h"
++#include "base/scoped_native_library.h"
+ #include "base/strings/string_tokenizer.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -174,8 +176,15 @@ void ProxyConfigServiceWin::OnObjectSignaled(base::win::RegKey* key) {
+ void ProxyConfigServiceWin::GetCurrentProxyConfig(
+     const NetworkTrafficAnnotationTag traffic_annotation,
+     ProxyConfigWithAnnotation* config) {
++  // Only keep the library for this call: the settings are read once, and again
++  // when they change. The proxy resolver loads it for itself if there is a
++  // script for the configuration.
++  base::ScopedNativeLibrary winhttp(base::LoadSystemLibrary(L"winhttp.dll"));
++  const auto get_ie_config =
++      reinterpret_cast<decltype(&::WinHttpGetIEProxyConfigForCurrentUser)>(
++          winhttp.GetFunctionPointer("WinHttpGetIEProxyConfigForCurrentUser"));
+   WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie_config = {0};
+-  if (!WinHttpGetIEProxyConfigForCurrentUser(&ie_config)) {
++  if (!get_ie_config || !get_ie_config(&ie_config)) {
+     LOG(ERROR) << "WinHttpGetIEProxyConfigForCurrentUser failed: "
+                << GetLastError();
+     *config = ProxyConfigWithAnnotation::CreateDirect();

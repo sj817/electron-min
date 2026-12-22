@@ -727,7 +727,11 @@ void NodeBindings::Initialize(v8::Isolate* const isolate,
   uint64_t process_flags =
       node::ProcessInitializationFlags::kNoInitializeCppgc |
       node::ProcessInitializationFlags::kNoInitializeV8 |
-      node::ProcessInitializationFlags::kNoInitializeNodeV8Platform;
+      node::ProcessInitializationFlags::kNoInitializeNodeV8Platform |
+      // Node would serialize every built-in module that it compiles without a
+      // build-time code cache and keep the copy for later worker threads:
+      // 0.7 MiB in the main process of massCode, 0.5 MiB in its renderer.
+      node::ProcessInitializationFlags::kNoHarvestBuiltinCodeCache;
 
   // We do not want the child processes spawned from the utility process
   // to inherit the custom stdio handles created for the parent.

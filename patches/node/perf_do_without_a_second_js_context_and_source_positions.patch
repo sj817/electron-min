@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do without a second JS context and source positions
+
+- splitRoot() and fileURLToPath() ran regular expressions in a separate context,
+  to leave RegExp.lastMatch and friends alone. That context was created at
+  startup and takes about 85 KiB. Do both without regular expressions.
+- Do not ask V8 for detailed source positions by default. They are for CPU
+  profiles; stack traces generate them when needed. Every function had a table,
+  close to 400 KiB in the main process of a mid-sized app.
+
+diff --git a/lib/fs.js b/lib/fs.js
+index fb1560333aba23ccfe22ec1bd12da12b55524da0..8c047a419699ff200187d2a42e57615e4bc77f25 100644
+--- a/lib/fs.js
++++ b/lib/fs.js
+@@ -42,6 +42,7 @@ const {
+   StringPrototypeCharCodeAt,
+   StringPrototypeIndexOf,
+   StringPrototypeSlice,
++  StringPrototypeStartsWith,
+   SymbolDispose,
+   uncurryThis,
+ } = primordials;
+@@ -89,7 +90,6 @@ const {
+   promisify: {
+     custom: kCustomPromisifiedSymbol,
+   },
+-  SideEffectFreeRegExpPrototypeExec,
+   defineLazyProperties,
+   isWindows,
+   isMacOS,
+@@ -135,8 +135,11 @@ const {
+   warnOnNonPortableTemplate,
+ } = require('internal/fs/utils');
+ const {
+-  CHAR_FORWARD_SLASH,
+   CHAR_BACKWARD_SLASH,
++  CHAR_COLON,
++  CHAR_FORWARD_SLASH,
++  CHAR_LOWERCASE_A,
++  CHAR_LOWERCASE_Z,
+ } = require('internal/constants');
+ const {
+   isInt32,
+@@ -3298,19 +3301,45 @@ function unwatchFile(filename, listener) {
+ let splitRoot;
+ let getRealpathRootLstatPath;
+ if (isWindows) {
+-  // Regex to find the device root on Windows (e.g. 'c:\\'), including trailing
+-  // slash.
+-  const splitRootRe = /^(?:[a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)?[\\/]*/;
+-  const namespacedDriveRootRe = /^\\\\\?\\([a-zA-Z]:\\)$/;
++  // These would be regular expressions, if running those without affecting
++  // RegExp.lastMatch and friends did not take a whole JS context.
++  const isSeparatorAt = (str, i) => {
++    const code = StringPrototypeCharCodeAt(str, i);
++    return code === CHAR_BACKWARD_SLASH || code === CHAR_FORWARD_SLASH;
++  };
++  const isDriveAt = (str, i) => {
++    const letter = StringPrototypeCharCodeAt(str, i) | 0x20;
++    return letter >= CHAR_LOWERCASE_A && letter <= CHAR_LOWERCASE_Z &&
++      StringPrototypeCharCodeAt(str, i + 1) === CHAR_COLON;
++  };
++  const skipName = (str, i) => {
++    while (i < str.length && !isSeparatorAt(str, i)) ++i;
++    return i;
++  };
++
++  // Finds the device root on Windows (e.g. 'c:\\' or '\\\\server\\share\\'),
++  // including trailing slashes.
+   splitRoot = function splitRoot(str) {
+-    return SideEffectFreeRegExpPrototypeExec(splitRootRe, str)[0];
++    let end = 0;
++    if (isDriveAt(str, 0)) {
++      end = 2;
++    } else if (isSeparatorAt(str, 0) && isSeparatorAt(str, 1)) {
++      const server = skipName(str, 2);
++      if (server > 2 && server < str.length) {
++        const share = skipName(str, server + 1);
++        if (share > server + 1) end = share;
++      }
++    }
++    while (end < str.length && isSeparatorAt(str, end)) ++end;
++    return StringPrototypeSlice(str, 0, end);
+   };
+ 
+   // The root probe is the only use of this path. Passing a namespaced drive
+   // root to the binding would lose its trailing separator during resolution.
+   getRealpathRootLstatPath = function getRealpathRootLstatPath(path) {
+-    const match = SideEffectFreeRegExpPrototypeExec(namespacedDriveRootRe, path);
+-    return match === null ? path : match[1];
++    // '\\\\?\\c:\\' without the prefix.
++    return path.length === 7 && StringPrototypeStartsWith(path, '\\\\?\\') &&
++      isDriveAt(path, 4) && path[6] === '\\' ? StringPrototypeSlice(path, 4) : path;
+   };
+ } else {
+   splitRoot = function splitRoot(str) {
+diff --git a/lib/internal/url.js b/lib/internal/url.js
+index d39b0810aca21913e150c2ebb197bdf52a309fb2..78e25939cdf293b230f82a3ec00aed933e3aa005 100644
+--- a/lib/internal/url.js
++++ b/lib/internal/url.js
+@@ -21,6 +21,7 @@ const {
+   StringPrototypeCodePointAt,
+   StringPrototypeIncludes,
+   StringPrototypeIndexOf,
++  StringPrototypeReplaceAll,
+   StringPrototypeSlice,
+   StringPrototypeStartsWith,
+   StringPrototypeToWellFormed,
+@@ -46,7 +47,6 @@ const {
+   removeColors,
+   kEnumerableProperty,
+   kEmptyObject,
+-  SideEffectFreeRegExpPrototypeSymbolReplace,
+   isWindows,
+ } = require('internal/util');
+ 
+@@ -99,7 +99,6 @@ const querystring = require('querystring');
+ 
+ const bindingUrl = internalBinding('url');
+ 
+-const FORWARD_SLASH = /\//g;
+ 
+ const contextForInspect = Symbol('context');
+ 
+@@ -1509,7 +1508,7 @@ function getPathFromURLWin32(url) {
+       }
+     }
+   }
+-  pathname = SideEffectFreeRegExpPrototypeSymbolReplace(FORWARD_SLASH, pathname, '\\');
++  pathname = StringPrototypeReplaceAll(pathname, '/', '\\');
+   // Fast-path: if there is no percent-encoding, avoid decodeURIComponent.
+   if (StringPrototypeIncludes(pathname, '%')) {
+     pathname = decodeURIComponent(pathname);
+@@ -1557,7 +1556,7 @@ function getPathBufferFromURLWin32(url) {
+   // Because we are converting to a Windows file path here, we need to replace
+   // the explicit forward slash separators with backslashes. Note that this
+   // intentionally disregards any percent-encoded forward slashes in the path.
+-  pathname = SideEffectFreeRegExpPrototypeSymbolReplace(FORWARD_SLASH, pathname, '\\');
++  pathname = StringPrototypeReplaceAll(pathname, '/', '\\');
+ 
+   // Now, let's start to build our Buffer. We will initially start with a
+   // Buffer allocated to fit in the entire string. Worst case there are no
+diff --git a/src/node.h b/src/node.h
+index cb9cbb75ca9a50aae794f24dd58eada879642172..23a57f063c230202e119ce90eda0626ef79e5b8b 100644
+--- a/src/node.h
++++ b/src/node.h
+@@ -454,8 +454,9 @@ enum IsolateSettingsFlags {
+ };
+ 
+ struct IsolateSettings {
+-  uint64_t flags = MESSAGE_LISTENER_WITH_ERROR_LEVEL |
+-      DETAILED_SOURCE_POSITIONS_FOR_PROFILING;
++  // Without DETAILED_SOURCE_POSITIONS_FOR_PROFILING: source position tables
++  // are generated when a stack trace needs them, not kept for every function.
++  uint64_t flags = MESSAGE_LISTENER_WITH_ERROR_LEVEL;
+   v8::MicrotasksPolicy policy = v8::MicrotasksPolicy::kExplicit;
+ 
+   // Error handling callbacks

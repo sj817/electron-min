@@ -106,6 +106,7 @@
 #include "chrome/browser/win/chrome_select_file_dialog_factory.h"
 #include "components/os_crypt/async/browser/os_crypt_win.h"
 #include "shell/browser/win/install_dir_access.h"
+#include "shell/common/webview3_cold_memory.h"
 #include "ui/base/l10n/l10n_util_win.h"
 #include "ui/gfx/system_fonts_win.h"
 #include "ui/shell_dialogs/select_file_dialog_factory.h"
@@ -525,6 +526,9 @@ int ElectronBrowserMainParts::PostCreateThreads() {
   GetInternalPlugins(&plugins);
   for (const auto& plugin : plugins)
     plugin_service->RegisterInternalPlugin(plugin);
+#endif
+#if BUILDFLAG(IS_WIN)
+  MaybeStartColdMemoryPacking();
 #endif
   return 0;
 }

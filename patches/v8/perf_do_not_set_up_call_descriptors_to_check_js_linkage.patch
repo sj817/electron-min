@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do not set up call descriptors to check JS linkage
+
+Builtins::HasJSLinkage() compared the call interface descriptor of a builtin with
+JSTrampolineDescriptor. That initializes the data of the descriptor, and it is
+asked for all builtins when an isolate is set up, so every process wrote the data
+of nearly all descriptors. Compare the descriptor keys instead.
+
+The gain is small, about 30 KB per process. The cost is a second place that
+knows which kinds of builtins have JS linkage.
+
+diff --git a/src/builtins/builtins.cc b/src/builtins/builtins.cc
+index 929c3567c84e82c56410bcc9aca98cf16c3ada06..4cfad7e0ccd0fad9cd338e3c06847165b3927812 100644
+--- a/src/builtins/builtins.cc
++++ b/src/builtins/builtins.cc
+@@ -282,7 +282,23 @@ Callable Builtins::CallableFor(Isolate* isolate, Builtin builtin) {
+ 
+ // static
+ bool Builtins::HasJSLinkage(Builtin builtin) {
+-  return CallInterfaceDescriptorFor(builtin) == JSTrampolineDescriptor{};
++  // The same as comparing CallInterfaceDescriptorFor(builtin), but does not make
++  // the descriptor of every builtin initialize its data. This is called for all
++  // builtins when an isolate is set up.
++  switch (builtin) {
++#define CASE_OTHER(Name, ...)                            \
++  case Builtin::k##Name:                                 \
++    return Builtin_##Name##_InterfaceDescriptor::key() == \
++           JSTrampolineDescriptor::key();
++    BUILTIN_LIST(IGNORE_BUILTIN, IGNORE_BUILTIN, IGNORE_BUILTIN, CASE_OTHER,
++                 CASE_OTHER, CASE_OTHER, CASE_OTHER, IGNORE_BUILTIN,
++                 IGNORE_BUILTIN, CASE_OTHER)
++#undef CASE_OTHER
++    default: {
++      const Kind kind = Builtins::KindOf(builtin);
++      return kind == TFJ_TSA || kind == TFJ || kind == CPP;
++    }
++  }
+ }
+ 
+ // static

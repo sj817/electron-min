@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: build option parsers on demand
+
+The parsers are some 2,400 heap objects, 0.2 MiB in every process that contains
+Node.js, even if it never runs it. Build them when options are parsed or listed
+and drop them afterwards.
+
+diff --git a/src/node_options.cc b/src/node_options.cc
+index 1b7cdca7aa153a1cd2146a5110efeafd423a6e95..177ab2ec53307e174371fd96bec71be304915455 100644
+--- a/src/node_options.cc
++++ b/src/node_options.cc
+@@ -598,9 +598,30 @@ class PerProcessOptionsParser : public OptionsParser<PerProcessOptions> {
+   explicit PerProcessOptionsParser(const PerIsolateOptionsParser& iop);
+ };
+ 
++// WebView3: the parsers are some 2,400 heap objects, 0.2 MiB in every process
++// that contains Node.js, even if it never runs it. They are only needed while
++// options are parsed or listed, so they are built then and dropped afterwards.
++struct Parsers {
++#if HAVE_INSPECTOR
++  DebugOptionsParser dop;
++  EnvironmentOptionsParser eop{dop};
++#else
++  EnvironmentOptionsParser eop;
++#endif  // HAVE_INSPECTOR
++  PerIsolateOptionsParser piop{eop};
++  PerProcessOptionsParser ppop{piop};
++};
++
++std::shared_ptr<const Parsers> GetParsers() {
++  static Mutex mutex;
++  static std::weak_ptr<const Parsers> current;
++  Mutex::ScopedLock lock(mutex);
++  std::shared_ptr<const Parsers> parsers = current.lock();
++  if (!parsers) current = parsers = std::make_shared<const Parsers>();
++  return parsers;
++}
++
+ #if HAVE_INSPECTOR
+-const DebugOptionsParser _dop_instance{};
+-const EnvironmentOptionsParser _eop_instance{_dop_instance};
+ 
+ // This Parse is not dead code. It is used by embedders (e.g., Electron).
+ template <>
+@@ -609,14 +630,10 @@ void Parse(
+   StringVector* const v8_args,
+   DebugOptions* const options,
+   OptionEnvvarSettings required_env_settings, StringVector* const errors) {
+-  _dop_instance.Parse(
++  GetParsers()->dop.Parse(
+     args, exec_args, v8_args, options, required_env_settings, errors);
+ }
+-#else
+-const EnvironmentOptionsParser _eop_instance{};
+ #endif  // HAVE_INSPECTOR
+-const PerIsolateOptionsParser _piop_instance{_eop_instance};
+-const PerProcessOptionsParser _ppop_instance{_piop_instance};
+ 
+ template <>
+ void Parse(
+@@ -624,7 +641,7 @@ void Parse(
+   StringVector* const v8_args,
+   PerIsolateOptions* const options,
+   OptionEnvvarSettings required_env_settings, StringVector* const errors) {
+-  _piop_instance.Parse(
++  GetParsers()->piop.Parse(
+     args, exec_args, v8_args, options, required_env_settings, errors);
+ }
+ 
+@@ -634,7 +651,7 @@ void Parse(
+   StringVector* const v8_args,
+   PerProcessOptions* const options,
+   OptionEnvvarSettings required_env_settings, StringVector* const errors) {
+-  _ppop_instance.Parse(
++  GetParsers()->ppop.Parse(
+     args, exec_args, v8_args, options, required_env_settings, errors);
+ }
+ 
+@@ -1891,7 +1908,8 @@ HostPort SplitHostPort(const std::string& arg,
+ 
+ std::string GetBashCompletion() {
+   Mutex::ScopedLock lock(per_process::cli_options_mutex);
+-  const auto& parser = _ppop_instance;
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
++  const auto& parser = parsers->ppop;
+ 
+   std::ostringstream out;
+ 
+@@ -1931,7 +1949,8 @@ std::unordered_map<std::string, options_parser::OptionMappingDetails>
+ MapEnvOptionsFlagInputType() {
+   std::unordered_map<std::string, options_parser::OptionMappingDetails>
+       type_map;
+-  const auto& parser = _ppop_instance;
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
++  const auto& parser = parsers->ppop;
+   for (const auto& item : parser.options_) {
+     if (!item.first.empty() && !item.first.starts_with('[') &&
+         item.second.env_setting == kAllowedInEnvvar) {
+@@ -1963,7 +1982,8 @@ std::unordered_map<std::string, options_parser::OptionMappingDetails>
+ MapOptionsByNamespace(std::string namespace_name) {
+   std::unordered_map<std::string, options_parser::OptionMappingDetails>
+       type_map;
+-  const auto& parser = _ppop_instance;
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
++  const auto& parser = parsers->ppop;
+   for (const auto& item : parser.options_) {
+     if (!item.first.empty() && !item.first.starts_with('[') &&
+         item.second.namespace_id == namespace_name) {
+@@ -1981,6 +2001,8 @@ std::unordered_map<
+     std::string,
+     std::unordered_map<std::string, options_parser::OptionMappingDetails>>
+ MapNamespaceOptionsAssociations() {
++  // Keeps the parsers alive between the calls below.
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
+   std::vector<std::string> available_namespaces =
+       options_parser::MapAvailableNamespaces();
+   std::unordered_map<
+@@ -2016,6 +2038,7 @@ struct IterateCLIOptionsScope {
+ // Return a map containing all the options and their metadata as well
+ // as the aliases
+ void GetCLIOptionsValues(const FunctionCallbackInfo<Value>& args) {
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
+   Isolate* isolate = args.GetIsolate();
+   Local<Context> context = isolate->GetCurrentContext();
+   Environment* env = Environment::GetCurrent(context);
+@@ -2032,13 +2055,13 @@ void GetCLIOptionsValues(const FunctionCallbackInfo<Value>& args) {
+ 
+   LocalVector<Name> option_names(isolate);
+   LocalVector<Value> option_values(isolate);
+-  option_names.reserve(_ppop_instance.options_.size() * 2);
+-  option_values.reserve(_ppop_instance.options_.size() * 2);
++  option_names.reserve(parsers->ppop.options_.size() * 2);
++  option_values.reserve(parsers->ppop.options_.size() * 2);
+ 
+   Local<Value> undefined_value = Undefined(isolate);
+   Local<Value> null_value = Null(isolate);
+ 
+-  for (const auto& item : _ppop_instance.options_) {
++  for (const auto& item : parsers->ppop.options_) {
+     Local<Value> value;
+     const auto& option_info = item.second;
+     auto field = option_info.field;
+@@ -2056,7 +2079,7 @@ void GetCLIOptionsValues(const FunctionCallbackInfo<Value>& args) {
+           value =
+               Number::New(isolate,
+                           static_cast<double>(
+-                              *_ppop_instance.Lookup<int64_t>(field, opts)));
++                              *parsers->ppop.Lookup<int64_t>(field, opts)));
+         } else {
+           value = undefined_value;
+         }
+@@ -2080,30 +2103,30 @@ void GetCLIOptionsValues(const FunctionCallbackInfo<Value>& args) {
+       case kInteger:
+         value = Number::New(
+             isolate,
+-            static_cast<double>(*_ppop_instance.Lookup<int64_t>(field, opts)));
++            static_cast<double>(*parsers->ppop.Lookup<int64_t>(field, opts)));
+         break;
+       case kUInteger:
+         value = Number::New(
+             isolate,
+-            static_cast<double>(*_ppop_instance.Lookup<uint64_t>(field, opts)));
++            static_cast<double>(*parsers->ppop.Lookup<uint64_t>(field, opts)));
+         break;
+       case kString:
+         if (!ToV8Value(context,
+-                       *_ppop_instance.Lookup<std::string>(field, opts))
++                       *parsers->ppop.Lookup<std::string>(field, opts))
+                  .ToLocal(&value)) {
+           return;
+         }
+         break;
+       case kStringList:
+         if (!ToV8Value(context,
+-                       *_ppop_instance.Lookup<StringVector>(field, opts))
++                       *parsers->ppop.Lookup<StringVector>(field, opts))
+                  .ToLocal(&value)) {
+           return;
+         }
+         break;
+       case kHostPort: {
+         const HostPort& host_port =
+-            *_ppop_instance.Lookup<HostPort>(field, opts);
++            *parsers->ppop.Lookup<HostPort>(field, opts);
+         Local<Value> host;
+         if (!ToV8Value(context, host_port.host()).ToLocal(&host)) {
+           return;
+@@ -2138,6 +2161,7 @@ void GetCLIOptionsValues(const FunctionCallbackInfo<Value>& args) {
+ }
+ 
+ void GetCLIOptionsInfo(const FunctionCallbackInfo<Value>& args) {
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
+   Isolate* isolate = args.GetIsolate();
+   Local<Context> context = isolate->GetCurrentContext();
+   Environment* env = Environment::GetCurrent(context);
+@@ -2160,7 +2184,7 @@ void GetCLIOptionsInfo(const FunctionCallbackInfo<Value>& args) {
+   }
+ 
+   Local<Value> null_value = Null(isolate);
+-  for (const auto& item : _ppop_instance.options_) {
++  for (const auto& item : parsers->ppop.options_) {
+     const auto& option_info = item.second;
+     auto field = option_info.field;
+ 
+@@ -2191,7 +2215,7 @@ void GetCLIOptionsInfo(const FunctionCallbackInfo<Value>& args) {
+   }
+ 
+   Local<Value> aliases;
+-  if (!ToV8Value(context, _ppop_instance.aliases_).ToLocal(&aliases)) return;
++  if (!ToV8Value(context, parsers->ppop.aliases_).ToLocal(&aliases)) return;
+ 
+   if (aliases.As<Object>()
+           ->SetPrototype(context,
+@@ -2245,6 +2269,7 @@ void GetEmbedderOptions(const FunctionCallbackInfo<Value>& args) {
+ // This is used to determine the type of the input for each option
+ // to generate the config file json schema
+ void GetEnvOptionsInputType(const FunctionCallbackInfo<Value>& args) {
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
+   Isolate* isolate = args.GetIsolate();
+   Local<Context> context = isolate->GetCurrentContext();
+   Environment* env = Environment::GetCurrent(context);
+@@ -2259,7 +2284,7 @@ void GetEnvOptionsInputType(const FunctionCallbackInfo<Value>& args) {
+ 
+   Local<Object> options_metadata = Object::New(isolate);
+ 
+-  for (const auto& item : _ppop_instance.options_) {
++  for (const auto& item : parsers->ppop.options_) {
+     if (!item.first.empty() && !item.first.starts_with('[') &&
+         item.second.env_setting == kAllowedInEnvvar) {
+       const auto mapping_details = options_parser::OptionMappingDetails{
+@@ -2344,6 +2369,7 @@ void GetNamespaceOptionsInputType(const FunctionCallbackInfo<Value>& args) {
+ // Return an array containing all currently active options as flag
+ // strings from all sources (command line, NODE_OPTIONS, config file)
+ void GetOptionsAsFlags(const FunctionCallbackInfo<Value>& args) {
++  const std::shared_ptr<const Parsers> parsers = GetParsers();
+   Isolate* isolate = args.GetIsolate();
+   Local<Context> context = isolate->GetCurrentContext();
+   Environment* env = Environment::GetCurrent(context);
+@@ -2361,7 +2387,7 @@ void GetOptionsAsFlags(const FunctionCallbackInfo<Value>& args) {
+   std::vector<std::string> flags;
+   PerProcessOptions* opts = per_process::cli_options.get();
+ 
+-  for (const auto& item : _ppop_instance.options_) {
++  for (const auto& item : parsers->ppop.options_) {
+     const std::string& option_name = item.first;
+     const auto& option_info = item.second;
+     auto field = option_info.field;
+@@ -2407,18 +2433,18 @@ void GetOptionsAsFlags(const FunctionCallbackInfo<Value>& args) {
+         break;
+       }
+       case kInteger: {
+-        int64_t current_value = *_ppop_instance.Lookup<int64_t>(field, opts);
++        int64_t current_value = *parsers->ppop.Lookup<int64_t>(field, opts);
+         flags.push_back(option_name + "=" + std::to_string(current_value));
+         break;
+       }
+       case kUInteger: {
+-        uint64_t current_value = *_ppop_instance.Lookup<uint64_t>(field, opts);
++        uint64_t current_value = *parsers->ppop.Lookup<uint64_t>(field, opts);
+         flags.push_back(option_name + "=" + std::to_string(current_value));
+         break;
+       }
+       case kString: {
+         const std::string& current_value =
+-            *_ppop_instance.Lookup<std::string>(field, opts);
++            *parsers->ppop.Lookup<std::string>(field, opts);
+         // Only include if not empty
+         if (!current_value.empty()) {
+           flags.push_back(option_name + "=" + current_value);
+@@ -2427,7 +2453,7 @@ void GetOptionsAsFlags(const FunctionCallbackInfo<Value>& args) {
+       }
+       case kStringList: {
+         const std::vector<std::string>& current_values =
+-            *_ppop_instance.Lookup<StringVector>(field, opts);
++            *parsers->ppop.Lookup<StringVector>(field, opts);
+         // Add each string in the list as a separate flag
+         for (const std::string& value : current_values) {
+           flags.push_back(option_name + "=" + value);
+@@ -2436,7 +2462,7 @@ void GetOptionsAsFlags(const FunctionCallbackInfo<Value>& args) {
+       }
+       case kHostPort: {
+         const HostPort& host_port =
+-            *_ppop_instance.Lookup<HostPort>(field, opts);
++            *parsers->ppop.Lookup<HostPort>(field, opts);
+         // Only include if host is not empty or port is not default
+         if (!host_port.host().empty() || host_port.port() != 0) {
+           std::string host_port_str = host_port.host();

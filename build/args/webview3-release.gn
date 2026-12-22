@@ -98,6 +98,8 @@ enable_bidi_mapper = false
 enable_supervised_users = false
 
 # Memory (script/webview3/memory-report.md).
+v8_support_la57 = false  # 16 instead of 32 bytes per JS dispatch table entry
+v8_enable_descriptor_array_lookup_table = false
 webview3_memory_preset = 1  # default: V8 young generation capped at 4 MiB
 win_cfg_link = false  # B1: no /guard:cf, drops the per-process CFG bitmap
 enable_backup_ref_ptr_support = false  # B2: no BRP in-slot ref counts

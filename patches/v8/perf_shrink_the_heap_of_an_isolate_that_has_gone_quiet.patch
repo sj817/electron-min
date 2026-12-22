@@ -1,0 +1,924 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: shrink the heap of an isolate that has gone quiet
+
+With --idle-heap-reduction, an isolate that has not compiled anything or run a
+GC for ten seconds drops the machine code, bytecode and feedback of functions
+that have not run recently, compiled regular expressions and spare array
+capacity, compacts all spaces and returns free pages. Functions are compiled
+again when they are called.
+
+Regular bytecode flushing hardly ever gets there: it needs three minutes and
+then a full GC, which an idle isolate does not have, and it never applies to
+functions that got baseline code or to resumable functions.
+
+Baseline code that another thread has compiled waits for JavaScript to run
+before it is installed. Drop it with the rest, and never install it on a
+function that got new bytecode meanwhile.
+
+On Windows, also give back the memory of freed code pages. Discarding falls
+back to MEM_RESET for executable pages, which keeps them resident and committed.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 88b67e50d56181538d1c7b75c41edab4fe171513..ef516dc5a4bae6141fe469ce58ecca843d6e94af 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4759,6 +4759,7 @@ v8_header_set("v8_internal_headers") {
+     "src/heap/marking-worklist-inl.h",
+     "src/heap/marking-worklist.h",
+     "src/heap/marking.h",
++    "src/heap/idle-heap-reducer.h",
+     "src/heap/memory-allocator.h",
+     "src/heap/memory-chunk-constants.h",
+     "src/heap/memory-chunk-inl.h",
+@@ -6676,6 +6677,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/heap/marking-barrier.cc",
+     "src/heap/marking-worklist.cc",
+     "src/heap/marking.cc",
++    "src/heap/idle-heap-reducer.cc",
+     "src/heap/memory-allocator.cc",
+     "src/heap/memory-chunk.cc",
+     "src/heap/memory-measurement.cc",
+diff --git a/src/base/bounded-page-allocator.cc b/src/base/bounded-page-allocator.cc
+index 1206b328d628cca859625da04a8fbfc3e5b955b0..009628af64f26d2e8dfb565b39a47fb2e01fe240 100644
+--- a/src/base/bounded-page-allocator.cc
++++ b/src/base/bounded-page-allocator.cc
+@@ -225,6 +225,24 @@ bool BoundedPageAllocator::ReserveForSharedMemoryMapping(void* ptr,
+   return success;
+ }
+ 
++namespace {
++
++// For PageFreeingMode::kDiscard, where pages get recommitted before they are
++// used again.
++bool DiscardFreedPages(v8::PageAllocator* page_allocator, void* address,
++                       size_t size) {
++#if V8_OS_WIN
++  // Windows cannot discard executable pages. It falls back to MEM_RESET, which
++  // leaves them in the working set and committed until memory runs short.
++  // Recommitting works from any state here.
++  return page_allocator->DecommitPages(address, size);
++#else
++  return page_allocator->DiscardSystemPages(address, size);
++#endif  // V8_OS_WIN
++}
++
++}  // namespace
++
+ bool BoundedPageAllocator::FreePages(void* raw_address, size_t size) {
+   if (size == 0 || size > region_allocator_.size()) {
+     return false;
+@@ -257,7 +275,7 @@ bool BoundedPageAllocator::FreePages(void* raw_address, size_t size) {
+         break;
+ 
+       case PageFreeingMode::kDiscard:
+-        success = page_allocator_->DiscardSystemPages(raw_address, size);
++        success = DiscardFreedPages(page_allocator_, raw_address, size);
+         break;
+     }
+   }
+@@ -315,7 +333,8 @@ bool BoundedPageAllocator::ReleasePages(void* raw_address, size_t size,
+                                                   PageAllocator::kNoAccess);
+         break;
+       case PageFreeingMode::kDiscard:
+-        success = page_allocator_->DiscardSystemPages(free_address, free_size);
++        success =
++            DiscardFreedPages(page_allocator_, free_address, free_size);
+         break;
+     }
+   }
+diff --git a/src/baseline/baseline-batch-compiler.cc b/src/baseline/baseline-batch-compiler.cc
+index 7bbea6702c8be13cb2fa599d113a86e074c956a1..fff166804c03060cbab308f8370a5dbe6900eb15 100644
+--- a/src/baseline/baseline-batch-compiler.cc
++++ b/src/baseline/baseline-batch-compiler.cc
+@@ -70,6 +70,9 @@ class BaselineCompilerTask {
+     if (!CanCompileWithConcurrentBaseline(*shared_function_info_, isolate)) {
+       return;
+     }
++    // Nor if it was flushed and compiled again meanwhile. Baseline code only
++    // works with the very bytecode it was compiled from.
++    if (shared_function_info_->GetBytecodeArray(isolate) != *bytecode_) return;
+ 
+     shared_function_info_->set_baseline_code(*code, kReleaseStore);
+     shared_function_info_->set_age(0);
+diff --git a/src/baseline/baseline-batch-compiler.h b/src/baseline/baseline-batch-compiler.h
+index 546f87a0561e428285aedab97a2ef027300427b4..4b22ab9ad5c32bd71488398499d4a084015ebd32 100644
+--- a/src/baseline/baseline-batch-compiler.h
++++ b/src/baseline/baseline-batch-compiler.h
+@@ -33,6 +33,9 @@ class BaselineBatchCompiler {
+ 
+   void InstallBatch();
+ 
++  // Drops everything that is queued, being compiled or waiting to be installed.
++  // May wait for a batch that another thread is compiling.
++  void Flush() { FlushForTesting(); }
+   V8_EXPORT_PRIVATE void FlushForTesting();
+ 
+  private:
+diff --git a/src/codegen/compiler.cc b/src/codegen/compiler.cc
+index 6243dbf51f9371076c811ebd17d6de5d1cc7bbbd..0ebbb72f0d4a87f884e60cdff1c42fe779c8c6e4 100644
+--- a/src/codegen/compiler.cc
++++ b/src/codegen/compiler.cc
+@@ -3331,6 +3331,10 @@ bool Compiler::Compile(Isolate* isolate, Handle<SharedFunctionInfo> shared_info,
+     script->set_compiled_lazy_function_positions(*list);
+   }
+ 
++  if (IdleHeapReducer* reducer = isolate->heap()->idle_heap_reducer()) {
++    reducer->NotifyCompiled();
++  }
++
+   DCHECK(!isolate->has_exception());
+   DCHECK(is_compiled_scope->is_compiled());
+   return true;
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 7d9dc6e9f608963c9e4690bf40f9046d9ee8d150..9f115bf5d928f835fa6df76f7933960e47eb4eb9 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2752,6 +2752,17 @@ DEFINE_MIN_VALUE_IMPLICATION(memory_reducer_delay_ms, 1u)
+ DEFINE_UINT(gc_memory_reducer_start_delay_ms, 30'000u,
+             "Delay before memory reducer start")
+ DEFINE_MIN_VALUE_IMPLICATION(gc_memory_reducer_start_delay_ms, 1u)
++DEFINE_BOOL(idle_heap_reduction, false,
++            "Drop the code of functions that have not run recently, compact "
++            "all spaces and release free pages once the isolate is idle")
++DEFINE_UINT(idle_heap_reduction_delay_ms, 10'000u,
++            "Time without compilation or GC before an idle heap is reduced")
++DEFINE_MIN_VALUE_IMPLICATION(idle_heap_reduction_delay_ms, 1000u)
++DEFINE_UINT(idle_heap_reduction_min_kb, 64u,
++            "Code that has to be found for a second reduction to go ahead")
++DEFINE_DEVELOPER_FLAG(trace_idle_heap_reduction, "print idle heap reductions")
++DEFINE_STRING(trace_idle_heap_reduction_file, nullptr,
++              "append --trace-idle-heap-reduction output to this file")
+ DEFINE_BOOL(memory_reducer_limit_based, false,
+             "Use the limit-based memory reducer that updates allocation limits "
+             "after a delay to trigger GC")
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index ac689c53914eb0b392c2389e343223c05aa86c59..f60bed15eaebe932aec25adb1a51b71f58eb1b28 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -741,6 +741,13 @@ uint32_t ComputeFlagListHash() {
+         flag.PointsTo(&v8_flags.initial_heap_size)) {
+       continue;
+     }
++    // Nor are these, which only decide when memory is given back.
++    if (flag.PointsTo(&v8_flags.idle_heap_reduction) ||
++        flag.PointsTo(&v8_flags.idle_heap_reduction_delay_ms) ||
++        flag.PointsTo(&v8_flags.idle_heap_reduction_min_kb) ||
++        flag.PointsTo(&v8_flags.shrink_string_table)) {
++      continue;
++    }
+ #if V8_ENABLE_WEBASSEMBLY
+     if (flag.PointsTo(&v8_flags.wasm_lazy_commit)) continue;
+ #endif  // V8_ENABLE_WEBASSEMBLY
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index c29b7c237644c535bf2943e6481adae218aff0ca..7bb54d4b92fab806676c0407f897c56cd57b8639 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -1531,6 +1531,10 @@ void Heap::CollectGarbage(
+       isolate()->CheckDetachedContextsAfterGC();
+     }
+ 
++    if (idle_heap_reducer_) {
++      idle_heap_reducer_->NotifyGarbageCollection(
++          collector == GarbageCollector::MARK_COMPACTOR);
++    }
+     if (collector == GarbageCollector::MARK_COMPACTOR) {
+       if (memory_reducer_ != nullptr) {
+         memory_reducer_->NotifyMarkCompact(committed_memory_before);
+@@ -5642,6 +5646,9 @@ void Heap::SetUpSpaces() {
+   if (v8_flags.memory_reducer && incremental_marking()->IsEnabled()) {
+     memory_reducer_ = MemoryReducer::Create(this);
+   }
++  if (v8_flags.idle_heap_reduction) {
++    idle_heap_reducer_ = std::make_unique<IdleHeapReducer>(this);
++  }
+   if (V8_UNLIKELY(TracingFlags::is_gc_stats_enabled())) {
+     CreateObjectStats();
+   }
+@@ -5733,6 +5740,8 @@ void Heap::NotifyDeserializationComplete() {
+ }
+ 
+ void Heap::NotifyBootstrapComplete() {
++  // Contexts leave garbage behind, even if they never run a function.
++  if (idle_heap_reducer_) idle_heap_reducer_->NotifyCompiled();
+   // This function is invoked for each native context creation. We are
+   // interested only in the first native context.
+   if (old_generation_capacity_after_bootstrap_ == 0) {
+@@ -5956,6 +5965,7 @@ void Heap::TearDown() {
+   if (memory_reducer_ != nullptr) {
+     memory_reducer_.reset();
+   }
++  idle_heap_reducer_.reset();
+ 
+   live_object_stats_.reset();
+   dead_object_stats_.reset();
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index 6818eb886e328a94e5211bcac2cdb73c0365fa57..89596c1b6321d4c92b4ee40bdaad108fe1f6e92e 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -39,6 +39,7 @@
+ #include "src/heap/gc-callbacks.h"
+ #include "src/heap/heap-allocator.h"
+ #include "src/heap/marking-state.h"
++#include "src/heap/idle-heap-reducer.h"
+ #include "src/heap/memory-reducer.h"
+ #include "src/heap/minor-gc-job.h"
+ #include "src/heap/sweeper.h"
+@@ -215,6 +216,8 @@ enum class GCFlag : uint8_t {
+   // --expose-gc) or through DevTools (using LowMemoryNotification).
+   kForced = 1 << 1,
+   kLastResort = 1 << 2,
++  // IdleHeapReducer: compact as much as possible, also return free pages.
++  kIdleReduction = 1 << 3,
+ };
+ 
+ // Temporarily enables CSS to conservatively scan the stack starting from the
+@@ -1119,6 +1122,9 @@ class Heap final {
+   HeapGrowingMode CurrentHeapGrowingMode();
+ 
+   MemoryReducerBase* memory_reducer() const { return memory_reducer_.get(); }
++  IdleHeapReducer* idle_heap_reducer() const {
++    return idle_heap_reducer_.get();
++  }
+ 
+   HeapLimits* limits() const { return limits_.get(); }
+ 
+@@ -1665,6 +1671,10 @@ class Heap final {
+ 
+   bool IsLastResortGC() { return current_gc_flags_ & GCFlag::kLastResort; }
+ 
++  bool IsIdleReductionGC() const {
++    return current_gc_flags_ & GCFlag::kIdleReduction;
++  }
++
+   MarkingState* marking_state() { return &marking_state_; }
+ 
+   NonAtomicMarkingState* non_atomic_marking_state() {
+@@ -2235,6 +2245,7 @@ class Heap final {
+   std::unique_ptr<ConcurrentMarking> concurrent_marking_;
+   std::unique_ptr<MemoryMeasurement> memory_measurement_;
+   std::unique_ptr<MemoryReducerBase> memory_reducer_;
++  std::unique_ptr<IdleHeapReducer> idle_heap_reducer_;
+   std::unique_ptr<ObjectStats> live_object_stats_;
+   std::unique_ptr<ObjectStats> dead_object_stats_;
+   std::unique_ptr<MinorGCJob> minor_gc_job_;
+@@ -2421,6 +2432,7 @@ class Heap final {
+   friend class HeapObjectIterator;
+   friend class HeapVerification;
+   friend class HeapVerifier;
++  friend class IdleHeapReducer;
+   friend class IgnoreLocalGCRequests;
+   friend class IncrementalMarking;
+   friend class IncrementalMarkingJob;
+@@ -2581,6 +2593,7 @@ class V8_NODISCARD AlwaysAllocateScope {
+   friend class Isolate;
+   // TODO(1445003): Remove this after investigating the crash.
+   friend class GlobalBackingStoreRegistry;
++  friend class IdleHeapReducer;
+ 
+   explicit inline AlwaysAllocateScope(Heap* heap);
+   Heap* heap_;
+diff --git a/src/heap/idle-heap-reducer.cc b/src/heap/idle-heap-reducer.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..195d08da9b771f69d55264132512523f3e293880
+--- /dev/null
++++ b/src/heap/idle-heap-reducer.cc
+@@ -0,0 +1,474 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/heap/idle-heap-reducer.h"
++
++#include <algorithm>
++#include <unordered_set>
++#include <vector>
++
++#include "src/base/platform/platform.h"
++#include "src/baseline/baseline-batch-compiler.h"
++#include "src/codegen/compilation-cache.h"
++#include "src/debug/debug.h"
++#include "src/deoptimizer/deoptimizer.h"
++#include "src/execution/frames-inl.h"
++#include "src/execution/isolate-inl.h"
++#include "src/execution/v8threads.h"
++#include "src/flags/flags.h"
++#include "src/heap/gc-tracer.h"
++#include "src/heap/heap-inl.h"
++#include "src/heap/incremental-marking.h"
++#include "src/heap/local-heap-inl.h"
++#include "src/heap/memory-allocator.h"
++#include "src/heap/memory-pool.h"
++#include "src/heap/new-spaces-inl.h"
++#include "src/heap/sweeper.h"
++#include "src/init/isolate-group.h"
++#include "src/objects/feedback-cell-inl.h"
++#include "src/objects/js-array-inl.h"
++#include "src/objects/js-function-inl.h"
++#include "src/objects/js-generator-inl.h"
++#include "src/objects/js-regexp-inl.h"
++#include "src/objects/number-string-cache-inl.h"
++#include "src/objects/script-inl.h"
++#include "src/objects/shared-function-info-inl.h"
++#include "src/sandbox/js-dispatch-table-inl.h"
++#include "src/tasks/cancelable-task.h"
++#include "src/utils/allocation.h"
++
++#if V8_ENABLE_WEBASSEMBLY
++#include "src/wasm/wasm-engine.h"
++#endif  // V8_ENABLE_WEBASSEMBLY
++
++namespace v8::internal {
++
++namespace {
++
++constexpr int kMaxBackoff = 8;
++// Spare array slots worth a filler object.
++constexpr uint32_t kMinTrimmedSlots = 4;
++
++base::TimeDelta Delay() {
++  return base::TimeDelta::FromMilliseconds(
++      v8_flags.idle_heap_reduction_delay_ms);
++}
++
++bool CanBeCompiledAgain(Tagged<SharedFunctionInfo> shared) {
++  if (HeapLayout::InReadOnlySpace(shared)) return false;
++  if (!shared->allows_lazy_compilation()) return false;
++  if (!IsScript(shared->script())) return false;
++  Tagged<Script> script = Cast<Script>(shared->script());
++  if (script->type() == Script::Type::kExtension) return false;
++  return IsString(script->source());
++}
++
++// The size of the bytecode and machine code that SharedFunctionInfo holds, or 0
++// if it has none that can be discarded.
++size_t DiscardableCodeSize(Tagged<SharedFunctionInfo> shared) {
++  Tagged<SharedFunctionInfo::DiscardableData> data;
++  if (!shared->CanDiscardCompiled(&data)) return 0;
++  size_t size = 0;
++  if (Is<Code>(data)) {
++    Tagged<Code> baseline_code = TrustedCast<Code>(data);
++    size += baseline_code->instruction_size();
++    data = baseline_code->bytecode_or_interpreter_data();
++  }
++  if (!IsBytecodeArray(data)) return 0;
++  return size + TrustedCast<BytecodeArray>(data)->Size();
++}
++
++size_t TrimElements(Heap* heap, Tagged<JSArray> array) {
++  if (!IsFastElementsKind(array->GetElementsKind())) return 0;
++  if (!IsSmi(array->length())) return 0;
++  const uint32_t length = Smi::ToInt(array->length());
++  Tagged<FixedArrayBase> elements = array->elements();
++  if (HeapLayout::InReadOnlySpace(elements) ||
++      HeapLayout::InWritableSharedSpace(elements) ||
++      TrustedHeapLayout::InAnyLargeSpace(heap->isolate(), elements) ||
++      elements->IsCowArray()) {
++    return 0;
++  }
++  const auto trim = [&](auto typed_elements, size_t slot_size) -> size_t {
++    const uint32_t capacity = typed_elements->capacity().value();
++    if (capacity < length + kMinTrimmedSlots) return 0;
++    if (length == 0) {
++      array->set_elements(ReadOnlyRoots(heap).empty_fixed_array(),
++                          SKIP_WRITE_BARRIER);
++    } else {
++      heap->RightTrimArray(typed_elements, length, capacity);
++    }
++    return (capacity - length) * slot_size;
++  };
++  if (IsFixedDoubleArray(elements)) {
++    return trim(Cast<FixedDoubleArray>(elements), kDoubleSize);
++  }
++  return trim(Cast<FixedArray>(elements), kTaggedSize);
++}
++
++}  // namespace
++
++class IdleHeapReducer::TimerTask final : public CancelableTask {
++ public:
++  TimerTask(IdleHeapReducer* reducer, StackState stack_state)
++      : CancelableTask(reducer->heap_->isolate()),
++        reducer_(reducer),
++        stack_state_(stack_state) {}
++
++ private:
++  void RunInternal() override {
++    Isolate* isolate = reducer_->heap_->isolate();
++    SetCurrentIsolateScope isolate_scope(isolate);
++    SetCurrentLocalHeapScope thread_local_scope(isolate);
++    reducer_->OnTimer(stack_state_);
++  }
++
++  IdleHeapReducer* const reducer_;
++  const StackState stack_state_;
++};
++
++IdleHeapReducer::IdleHeapReducer(Heap* heap)
++    : heap_(heap),
++      task_runner_(heap->GetForegroundTaskRunner(TaskPriority::kUserVisible)),
++      last_full_gc_(base::TimeTicks::Now()) {}
++
++void IdleHeapReducer::NotifyCompiled() {
++  compiled_since_reduction_ = true;
++  NotifyActivity();
++}
++
++void IdleHeapReducer::NotifyGarbageCollection(bool is_full_gc) {
++  if (is_full_gc) last_full_gc_ = base::TimeTicks::Now();
++  if (!reducing_) NotifyActivity();
++}
++
++void IdleHeapReducer::NotifyActivity() {
++  last_activity_ = base::TimeTicks::Now();
++  follow_up_ = false;
++  if (!timer_pending_) Schedule(Delay() * backoff_);
++}
++
++void IdleHeapReducer::Schedule(base::TimeDelta delay) {
++  DCHECK(!timer_pending_);
++  if (heap_->IsTearingDown()) return;
++  timer_pending_ = true;
++  const double seconds = std::max(delay.InSecondsF(), 0.1);
++  // Without a stack there are no handles or frames to respect.
++  if (task_runner_->NonNestableDelayedTasksEnabled()) {
++    task_runner_->PostNonNestableDelayedTask(
++        std::make_unique<TimerTask>(this, StackState::kNoHeapPointers),
++        seconds);
++  } else {
++    task_runner_->PostDelayedTask(
++        std::make_unique<TimerTask>(this, StackState::kMayContainHeapPointers),
++        seconds);
++  }
++}
++
++void IdleHeapReducer::OnTimer(StackState stack_state) {
++  timer_pending_ = false;
++  if (heap_->IsTearingDown()) return;
++
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const base::TimeDelta remaining =
++      last_activity_ + Delay() * backoff_ - now;
++  if (remaining > base::TimeDelta()) {
++    Schedule(remaining);
++    return;
++  }
++
++  heap_->allocator()->new_space_allocator()->FreeLinearAllocationArea();
++  heap_->tracer()->SampleAllocation(
++      now, heap_->NewSpaceAllocationCounter(),
++      heap_->OldGenerationAllocationCounter(),
++      heap_->EmbedderAllocationCounter(),
++      heap_->ExternalAllocationCounter());
++  if (!CanRunNow()) {
++    Schedule(Delay());
++    return;
++  }
++  Reduce(stack_state);
++}
++
++bool IdleHeapReducer::CanRunNow() const {
++  Isolate* isolate = heap_->isolate();
++  return heap_->deserialization_complete() && !isolate->serializer_enabled() &&
++         heap_->incremental_marking()->IsStopped() &&
++         heap_->HasLowAllocationRate() &&
++         JavaScriptStackFrameIterator(isolate).done() &&
++         isolate->thread_manager()->FirstThreadStateInUse() == nullptr;
++}
++
++void IdleHeapReducer::Reduce(StackState stack_state) {
++  Isolate* isolate = heap_->isolate();
++  const base::TimeTicks start = base::TimeTicks::Now();
++  const size_t used_before = heap_->SizeOfObjects();
++  const size_t committed_before = heap_->CommittedMemory();
++
++  HandleScope handle_scope(isolate);
++  reducing_ = true;
++  Statistics statistics;
++  // A follow-up is only worth a GC if it finds enough to discard. A GC has to
++  // follow whenever something is discarded.
++  const size_t min_bytes =
++      follow_up_ ? v8_flags.idle_heap_reduction_min_kb * size_t{KB} : 0;
++  if (DiscardCode(min_bytes, &statistics)) {
++    isolate->compilation_cache()->Clear();
++    heap_->set_smi_string_cache(
++        *SmiStringCache::New(isolate, SmiStringCache::kInitialSize));
++    heap_->set_double_string_cache(
++        *DoubleStringCache::New(isolate, DoubleStringCache::kInitialSize));
++#if V8_ENABLE_WEBASSEMBLY
++    if (v8_flags.flush_liftoff_code) wasm::GetWasmEngine()->FlushLiftoffCode();
++#endif  // V8_ENABLE_WEBASSEMBLY
++
++    // Pages are chosen for compaction by what they held before marking, so the
++    // first GC frees what was discarded and the second compacts the rest.
++    EmbedderStackStateScope stack_scope(
++        heap_, EmbedderStackStateOrigin::kImplicitThroughTask, stack_state);
++    for (int i = 0; i < 2; i++) {
++      heap_->CollectAllGarbage(
++          GCFlag::kReduceMemoryFootprint | GCFlag::kIdleReduction,
++          GarbageCollectionReason::kMemoryReducer,
++          kGCCallbackFlagCollectAllExternalMemory);
++      heap_->EnsureSweepingCompleted(
++          Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
++          CompleteSweepingReason::kMajorGC);
++    }
++    ReleaseFreeNewSpaceMemory();
++    ReleaseMarkingBitmaps();
++    if (MemoryPool* pool = IsolateGroup::current()->memory_pool()) {
++      pool->ReleaseImmediately(isolate);
++    }
++  }
++  reducing_ = false;
++
++  const base::TimeTicks end = base::TimeTicks::Now();
++  if (compiled_since_reduction_ && !last_reduction_.IsNull()) {
++    if (end - last_reduction_ < Delay() * (4 * backoff_)) {
++      backoff_ = std::min(backoff_ * 2, kMaxBackoff);
++    } else {
++      backoff_ = std::max(backoff_ / 2, 1);
++    }
++  }
++  last_reduction_ = end;
++  compiled_since_reduction_ = false;
++  Trace(statistics, used_before, committed_before, end - start);
++
++  // What ran shortly before this reduction can go once it stays quiet.
++  if (!follow_up_ && statistics.recent_functions > 0) {
++    follow_up_ = true;
++    if (!timer_pending_) Schedule(Delay() * backoff_);
++  }
++}
++
++bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
++  Isolate* isolate = heap_->isolate();
++  if (!v8_flags.flush_bytecode || isolate->disable_bytecode_flushing() ||
++      isolate->debug()->is_active()) {
++    return min_bytes == 0;
++  }
++
++  // Optimized code keeps the bytecode of everything inlined into it alive.
++  Deoptimizer::DeoptimizeAll(isolate);
++#ifdef V8_ENABLE_SPARKPLUG
++  // Baseline code compiled on another thread waits for JavaScript to run before
++  // it is installed, which may be long after its function was discarded here.
++  isolate->baseline_batch_compiler()->Flush();
++#endif  // V8_ENABLE_SPARKPLUG
++
++  // The age of a function is reset when it is called and counts seconds in
++  // steps of a full GC, where the first one only sets it to 1.
++  const int seconds_since_gc = static_cast<int>(
++      (base::TimeTicks::Now() - last_full_gc_).InSeconds());
++  const int min_age = static_cast<int>(Delay().InSeconds()) - 2;
++
++  HandleScope handle_scope(isolate);
++  std::vector<Handle<SharedFunctionInfo>> candidates;
++  {
++    std::vector<Tagged<SharedFunctionInfo>> resumable;
++    std::unordered_set<Address> suspended;
++    HeapObjectIterator iterator(heap_);
++    for (Tagged<HeapObject> object = iterator.Next(); !object.is_null();
++         object = iterator.Next()) {
++      if (IsSharedFunctionInfo(object)) {
++        Tagged<SharedFunctionInfo> shared = Cast<SharedFunctionInfo>(object);
++        const size_t size = DiscardableCodeSize(shared);
++        if (size == 0) continue;
++        statistics->functions++;
++        if (!CanBeCompiledAgain(shared) || shared->HasDebugInfo(isolate)) {
++          continue;
++        }
++        const int age = shared->age();
++        if (age == 0 || age - 1 + seconds_since_gc < min_age) {
++          // The GC does not age resumable functions.
++          if (age == 0) shared->set_age(1);
++          statistics->recent_functions++;
++        } else if (IsResumableFunction(shared->kind())) {
++          resumable.push_back(shared);
++        } else {
++          candidates.push_back(handle(shared, isolate));
++          statistics->discarded_bytes += size;
++        }
++      } else if (IsJSGeneratorObject(object)) {
++        Tagged<JSGeneratorObject> generator = Cast<JSGeneratorObject>(object);
++        if (!generator->is_closed()) {
++          suspended.insert(generator->function()->shared().ptr());
++        }
++      } else if (IsScript(object)) {
++        // Computed again when a position in the script is asked for.
++        Tagged<Script> script = Cast<Script>(object);
++        if (!HeapLayout::InReadOnlySpace(script) && script->has_line_ends() &&
++            script->CanHaveLineEnds()) {
++          script->set_line_ends(Smi::zero());
++        }
++      } else if (IsJSRegExp(object)) {
++        Tagged<JSRegExp> regexp = Cast<JSRegExp>(object);
++        if (!regexp->has_data()) continue;
++        Tagged<RegExpData> data = regexp->data(isolate);
++        if (data->type_tag() == RegExpData::Type::IRREGEXP &&
++            data->HasCompiledCode()) {
++          TrustedCast<IrRegExpData>(data)->DiscardCompiledCodeForSerialization();
++          statistics->regexps++;
++        }
++      }
++    }
++    for (Tagged<SharedFunctionInfo> shared : resumable) {
++      if (suspended.contains(shared.ptr())) {
++        statistics->suspended_functions++;
++        continue;
++      }
++      candidates.push_back(handle(shared, isolate));
++      statistics->discarded_bytes += DiscardableCodeSize(shared);
++    }
++  }
++
++  if (statistics->discarded_bytes < min_bytes) return false;
++
++  // Discarding allocates, so it has to wait for the end of the iteration.
++  std::unordered_set<Address> discarded_baseline_code;
++  {
++    AlwaysAllocateScope always_allocate(heap_);
++    for (Handle<SharedFunctionInfo> shared : candidates) {
++      if (!shared->CanDiscardCompiled()) continue;
++      if (shared->HasBaselineCode()) {
++        discarded_baseline_code.insert(shared->baseline_code(kAcquireLoad).ptr());
++      }
++      SharedFunctionInfo::DiscardCompiled(isolate, shared);
++      statistics->discarded_functions++;
++    }
++  }
++
++  HeapObjectIterator iterator(heap_);
++
++  // A feedback cell keeps the dispatch entry of its closures, for the next one
++  // that is created, even if there is none left. So it is not enough to reset
++  // the functions below. (Optimized code was removed from entries above.)
++  JSDispatchTable& dispatch_table = isolate->js_dispatch_table();
++  dispatch_table.IterateActiveEntriesIn(
++      heap_->js_dispatch_table_space(), [&](JSDispatchHandle handle) {
++        if (discarded_baseline_code.contains(
++                dispatch_table.GetCode(handle).ptr())) {
++          dispatch_table.SetCodeNoWriteBarrier(
++              handle, *BUILTIN_CODE(isolate, InterpreterEntryTrampoline),
++              isolate);
++        }
++      });
++
++  for (Tagged<HeapObject> object = iterator.Next(); !object.is_null();
++       object = iterator.Next()) {
++    if (IsJSFunction(object)) {
++      Tagged<JSFunction> function = Cast<JSFunction>(object);
++      if (function->shared()->is_compiled()) continue;
++      function->ResetIfCodeFlushed(isolate);
++      Tagged<FeedbackCell> cell = function->raw_feedback_cell();
++      if (IsClosureFeedbackCellArray(cell->value())) {
++        cell->set_value(ReadOnlyRoots(isolate).undefined_value(),
++                        SKIP_WRITE_BARRIER);
++      }
++    } else if (IsJSArray(object)) {
++      statistics->trimmed_array_bytes +=
++          TrimElements(heap_, Cast<JSArray>(object));
++    }
++  }
++  return true;
++}
++
++void IdleHeapReducer::ReleaseFreeNewSpaceMemory() {
++  NewSpace* new_space = heap_->new_space();
++  if (new_space == nullptr) return;
++  heap_->allocator()->new_space_allocator()->FreeLinearAllocationArea();
++  SemiSpace& to_space = new_space->to_space();
++  v8::PageAllocator* page_allocator =
++      heap_->memory_allocator()->page_allocator(NEW_SPACE);
++  bool is_free = false;
++  for (NormalPage* page : to_space) {
++    Address free_start = page->area_start();
++    if (page == to_space.current_page()) {
++      is_free = true;
++      const Address top = new_space->allocation_top();
++      if (page->ContainsLimit(top)) free_start = top;
++    } else if (!is_free) {
++      continue;
++    }
++    // Leaves the header of the filler that keeps the page iterable.
++    if (free_start + sizeof(FreeSpace) >= page->area_end()) continue;
++    if (auto area = Sweeper::ComputeDiscardMemoryArea(
++            free_start + sizeof(FreeSpace), page->area_end())) {
++      CHECK(page_allocator->DiscardSystemPages(
++          reinterpret_cast<void*>(area->begin()), area->size()));
++    }
++  }
++}
++
++// Every page has 8 KB of mark bits outside of the heap, which only matter while
++// marking.
++void IdleHeapReducer::ReleaseMarkingBitmaps() {
++  PagedSpaceIterator spaces(heap_);
++  for (PagedSpace* space = spaces.Next(); space != nullptr;
++       space = spaces.Next()) {
++    for (NormalPage* page : *space) {
++      MarkingBitmap* bitmap = page->marking_bitmap();
++      // The content of discarded memory is either unchanged or zero, so this
++      // must not touch bitmaps that are in use.
++      if (!bitmap->IsClean()) continue;
++      const Address start = reinterpret_cast<Address>(bitmap);
++      if (auto area = Sweeper::ComputeDiscardMemoryArea(
++              start, start + MarkingBitmap::kSize)) {
++        CHECK(GetPlatformPageAllocator()->DiscardSystemPages(
++            reinterpret_cast<void*>(area->begin()), area->size()));
++      }
++    }
++  }
++}
++
++void IdleHeapReducer::Trace(const Statistics& statistics, size_t used_before,
++                            size_t committed_before,
++                            base::TimeDelta duration) const {
++  if (!v8_flags.trace_idle_heap_reduction) return;
++  FILE* file = v8_flags.trace_idle_heap_reduction_file
++                   ? base::OS::FOpen(v8_flags.trace_idle_heap_reduction_file, "a")
++                   : stdout;
++  if (file == nullptr) return;
++  base::OS::FPrint(
++      file,
++      "[%d:%p] idle heap reduction%s: used %zu -> %zu KB, committed %zu -> "
++      "%zu KB, %.1f ms; functions %zu: discarded %zu (%zu KB), recent %zu, "
++      "suspended %zu; regexps %zu; arrays %zu KB; backoff %d\n",
++      base::OS::GetCurrentProcessId(), reinterpret_cast<void*>(heap_->isolate()),
++      follow_up_ ? " (follow-up)" : "", used_before / KB,
++      heap_->SizeOfObjects() / KB, committed_before / KB,
++      heap_->CommittedMemory() / KB, duration.InMillisecondsF(),
++      statistics.functions, statistics.discarded_functions,
++      statistics.discarded_bytes / KB, statistics.recent_functions,
++      statistics.suspended_functions, statistics.regexps,
++      statistics.trimmed_array_bytes / KB, backoff_);
++  if (file == stdout) {
++    fflush(file);
++  } else {
++    base::Fclose(file);
++  }
++}
++
++}  // namespace v8::internal
+diff --git a/src/heap/idle-heap-reducer.h b/src/heap/idle-heap-reducer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b63737f7d23000d153062738e4d01c55a460bc7e
+--- /dev/null
++++ b/src/heap/idle-heap-reducer.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_IDLE_HEAP_REDUCER_H_
++#define V8_HEAP_IDLE_HEAP_REDUCER_H_
++
++#include <cstddef>
++#include <memory>
++
++#include "include/cppgc/common.h"
++#include "include/v8-platform.h"
++#include "src/base/macros.h"
++#include "src/base/platform/time.h"
++
++namespace v8::internal {
++
++class Heap;
++
++// Shrinks the heap of an isolate that has gone quiet (--idle-heap-reduction).
++//
++// Bytecode is normally flushed after three minutes without running, but only
++// by a full GC, and a quiet isolate has none; functions with baseline code and
++// resumable functions are never flushed. So everything that ran while the
++// application started stays compiled for good. Once nothing has been compiled
++// and no GC has run for a while, this drops the machine code, bytecode and
++// feedback of all functions that have not run recently, compiled regular
++// expressions and spare array capacity, then compacts all spaces and gives
++// free pages back to the system. Functions are compiled again when called.
++class IdleHeapReducer final {
++ public:
++  explicit IdleHeapReducer(Heap* heap);
++  IdleHeapReducer(const IdleHeapReducer&) = delete;
++  IdleHeapReducer& operator=(const IdleHeapReducer&) = delete;
++
++  // Main thread only. Something worth collecting later was created: a function
++  // was compiled, a context was created, or a GC ran.
++  void NotifyCompiled();
++  void NotifyGarbageCollection(bool is_full_gc);
++
++ private:
++  using StackState = cppgc::EmbedderStackState;
++
++  class TimerTask;
++
++  struct Statistics {
++    size_t functions = 0;           // Compiled functions seen.
++    size_t recent_functions = 0;    // Kept: ran since the last check.
++    size_t suspended_functions = 0; // Kept: a suspended generator needs them.
++    size_t discarded_functions = 0;
++    size_t discarded_bytes = 0;     // Bytecode and baseline code.
++    size_t regexps = 0;
++    size_t trimmed_array_bytes = 0;
++  };
++
++  void NotifyActivity();
++  void Schedule(base::TimeDelta delay);
++  void OnTimer(StackState stack_state);
++  bool CanRunNow() const;
++  void Reduce(StackState stack_state);
++  // Unless there is less than `min_bytes` to discard. Returns whether to go on.
++  // If so, a GC has to follow before JavaScript runs.
++  bool DiscardCode(size_t min_bytes, Statistics* statistics);
++  void ReleaseFreeNewSpaceMemory();
++  void ReleaseMarkingBitmaps();
++  void Trace(const Statistics& statistics, size_t used_before,
++             size_t committed_before, base::TimeDelta duration) const;
++
++  Heap* const heap_;
++  const std::shared_ptr<v8::TaskRunner> task_runner_;
++  base::TimeTicks last_activity_;
++  base::TimeTicks last_full_gc_;
++  base::TimeTicks last_reduction_;
++  // Multiplies the delay. Grows while functions are compiled again soon after
++  // a reduction, so that a periodic task does not cause endless recompilation.
++  int backoff_ = 1;
++  bool timer_pending_ = false;
++  bool reducing_ = false;
++  bool compiled_since_reduction_ = false;
++  // The last reduction kept functions only because they had run recently.
++  bool follow_up_ = false;
++};
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_IDLE_HEAP_REDUCER_H_
+diff --git a/src/heap/mark-compact.cc b/src/heap/mark-compact.cc
+index 962631ae1e710de01b1895956d5aad5c9361acd5..d3b35602562a1166d3273237adc7ce97f7a80b14 100644
+--- a/src/heap/mark-compact.cc
++++ b/src/heap/mark-compact.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <iterator>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ 
+@@ -753,7 +754,10 @@ void MarkCompactCollector::ComputeEvacuationHeuristics(
+   // exist enough compaction speed samples.
+   const float kTargetMsPerArea = .5;
+ 
+-  if (heap_->ShouldReduceMemory()) {
++  if (heap_->IsIdleReductionGC()) {
++    *target_fragmentation_percent = 4;
++    *max_evacuated_bytes = std::numeric_limits<size_t>::max() / 2;
++  } else if (heap_->ShouldReduceMemory()) {
+     *target_fragmentation_percent = kTargetFragmentationPercentForReduceMemory;
+     *max_evacuated_bytes = kMaxEvacuatedBytesForReduceMemory;
+   } else if (heap_->ShouldOptimizeForMemoryUsage()) {
+diff --git a/src/heap/new-spaces.h b/src/heap/new-spaces.h
+index 83cf6b40d8ed5f4bcbce27050324e23f976acad0..f4725d5aac7e095d61646452748d184f6e2069a9 100644
+--- a/src/heap/new-spaces.h
++++ b/src/heap/new-spaces.h
+@@ -391,6 +391,7 @@ class V8_EXPORT_PRIVATE NewSpace final : public SpaceWithLinearArea {
+   V8_INLINE void DecrementAllocationTop(Address new_top);
+ 
+   Address allocation_top() const { return allocation_top_; }
++  friend class IdleHeapReducer;
+ 
+   base::Mutex mutex_;
+ 
+diff --git a/src/heap/sweeper.cc b/src/heap/sweeper.cc
+index 4a380855f1939822d09c38d3c5d626c0130b4b9e..4963c99575b0d9dcf8a1108cbff62168fbe18c26 100644
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -225,6 +225,7 @@ void Sweeper::InitializeSweeping() {
+   DCHECK(!sweeping_in_progress_);
+   DCHECK(concurrent_sweepers_.empty());
+   should_reduce_memory_ = heap_->ShouldReduceMemory();
++  is_idle_reduction_ = heap_->IsIdleReductionGC();
+   trace_id_ =
+       (reinterpret_cast<uint64_t>(this) ^ heap_->tracer()->CurrentEpoch()) << 1;
+   background_trace_id_ = trace_id_ + 1;
+@@ -434,7 +435,9 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
+   // contribute to reduce the memory footprint. On the other hand, these
+   // calls become expensive the more memory is allocated in the system and
+   // can result in hangs. Thus, it is better to not discard on Windows.
+-  constexpr bool kDiscardEmptyPages = false;
++  // An idle reduction compacts first, so few calls are left, and nothing waits
++  // for them.
++  const bool kDiscardEmptyPages = is_idle_reduction_ && !page->is_executable();
+ #endif  // !defined(V8_OS_WIN)
+ 
+   if (kDiscardEmptyPages && discard_area) {
+diff --git a/src/heap/sweeper.h b/src/heap/sweeper.h
+index 74fe56b369b281826e63e6e95e45a35851f3ffe1..ca5afbe6a26b02c922a00175869f3d9477d38605 100644
+--- a/src/heap/sweeper.h
++++ b/src/heap/sweeper.h
+@@ -183,6 +183,7 @@ class Sweeper {
+   uint64_t trace_id_ = 0;
+   uint64_t background_trace_id_ = 0;
+   bool should_reduce_memory_ = false;
++  bool is_idle_reduction_ = false;
+ };
+ 
+ }  // namespace internal

@@ -231,7 +231,9 @@ int NodeMain() {
 
     uint64_t process_flags =
         node::ProcessInitializationFlags::kNoInitializeV8 |
-        node::ProcessInitializationFlags::kNoInitializeNodeV8Platform;
+        node::ProcessInitializationFlags::kNoInitializeNodeV8Platform |
+        // JavascriptEnvironment does, with gin's page allocator.
+        node::ProcessInitializationFlags::kNoInitializeCppgc;
 
 #if BUILDFLAG(IS_WIN)
     // Node.js aborts when it cannot replace missing stdio handles with NUL.

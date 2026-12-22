@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: do not start threads that are not used
+
+Start the threads for rasterizing the browser UI and for capturing screens with
+their first task, and let Perfetto and memory dumps share a pool thread.
+
+The cost: the first task waits for its thread to start, and tracing and memory
+dumps run at best-effort priority. With --trace-startup, Perfetto has its own
+thread as before.
+
+Features: PerfettoInThreadPool, MemoryDumpsInThreadPool (on).
+
+diff --git a/base/trace_event/memory_dump_manager.cc b/base/trace_event/memory_dump_manager.cc
+index da0d14ad6b1fbcb62571f04ae7a9a7a1ebfd0dbf..1fde6334966bc80ba1e5eabe35f92d3233b4d864 100644
+--- a/base/trace_event/memory_dump_manager.cc
++++ b/base/trace_event/memory_dump_manager.cc
+@@ -16,6 +16,7 @@
+ #include "base/base_switches.h"
+ #include "base/command_line.h"
+ #include "base/debug/alias.h"
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -24,6 +25,8 @@
+ #include "base/strings/strcat.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/task/thread_pool/thread_pool_instance.h"
+ #include "base/threading/thread.h"
+ #include "base/time/time.h"
+ #include "base/timer/elapsed_timer.h"
+@@ -55,6 +58,8 @@
+ 
+ namespace base::trace_event {
+ 
++BASE_FEATURE(kMemoryDumpsInThreadPool, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ namespace {
+ 
+ MemoryDumpManager* g_memory_dump_manager_for_testing = nullptr;
+@@ -298,6 +303,7 @@ void MemoryDumpManager::ResetForTesting() {
+   AutoLock lock(lock_);
+   request_dump_function_.Reset();
+   dump_providers_.clear();
++  pool_task_runner_.reset();
+ }
+ 
+ scoped_refptr<SequencedTaskRunner>
+@@ -311,6 +317,18 @@ MemoryDumpManager::GetOrCreateBgTaskRunnerLocked() {
+   if (dump_thread_) {
+     return dump_thread_->task_runner();
+   }
++  if (pool_task_runner_) {
++    return pool_task_runner_;
++  }
++
++  // Dumps are rare, but the coordinator is bound to this task runner in every
++  // main process. Share the thread for blocking background work with others.
++  if (ThreadPoolInstance::Get() &&
++      FeatureList::IsEnabled(kMemoryDumpsInThreadPool)) {
++    pool_task_runner_ = ThreadPool::CreateSingleThreadTaskRunner(
++        {MayBlock(), TaskPriority::BEST_EFFORT});
++    return pool_task_runner_;
++  }
+ 
+   dump_thread_ = std::make_unique<Thread>("MemoryInfra");
+   bool started = dump_thread_->Start();
+diff --git a/base/trace_event/memory_dump_manager.h b/base/trace_event/memory_dump_manager.h
+index 884d5db1e4f6678a5e824c2a244769146860164f..605252ed73e5fda353105439c297e7f383e800b4 100644
+--- a/base/trace_event/memory_dump_manager.h
++++ b/base/trace_event/memory_dump_manager.h
+@@ -282,6 +282,9 @@ class BASE_EXPORT MemoryDumpManager {
+   // affinity.
+   std::unique_ptr<Thread> dump_thread_ GUARDED_BY(lock_);
+ 
++  // Used instead of |dump_thread_| in processes with a thread pool.
++  scoped_refptr<SequencedTaskRunner> pool_task_runner_ GUARDED_BY(lock_);
++
+   // The unique id of the child process. This is created only for tracing and is
+   // expected to be valid only when tracing is enabled.
+   uint64_t tracing_process_id_ = kInvalidTracingProcessId;
+diff --git a/cc/raster/single_thread_task_graph_runner.cc b/cc/raster/single_thread_task_graph_runner.cc
+index 920ad4a7ca9cb3492de1135fd8d47d71c5c739d8..40c06c5db61dc9098528fbb8babd683c500f722e 100644
+--- a/cc/raster/single_thread_task_graph_runner.cc
++++ b/cc/raster/single_thread_task_graph_runner.cc
+@@ -29,12 +29,23 @@ SingleThreadTaskGraphRunner::~SingleThreadTaskGraphRunner() = default;
+ void SingleThreadTaskGraphRunner::Start(
+     const std::string& thread_name,
+     const base::SimpleThread::Options& thread_options) {
+-  thread_ = std::make_unique<base::DelegateSimpleThread>(this, thread_name,
+-                                                         thread_options);
+-  thread_->StartAsync();
++  base::AutoLock lock(lock_);
++  thread_name_ = thread_name;
++  thread_options_ = thread_options;
++}
++
++void SingleThreadTaskGraphRunner::WakeWorker() {
++  if (!thread_) {
++    thread_ = std::make_unique<base::DelegateSimpleThread>(this, thread_name_,
++                                                           thread_options_);
++    thread_->StartAsync();
++    return;
++  }
++  has_ready_to_run_tasks_cv_.Signal();
+ }
+ 
+ void SingleThreadTaskGraphRunner::Shutdown() {
++  std::unique_ptr<base::SimpleThread> thread;
+   {
+     base::AutoLock lock(lock_);
+ 
+@@ -43,11 +54,15 @@ void SingleThreadTaskGraphRunner::Shutdown() {
+ 
+     DCHECK(!shutdown_);
+     shutdown_ = true;
++    if (!thread_) {
++      return;
++    }
+ 
+     // Wake up the worker so it knows it should exit.
+     has_ready_to_run_tasks_cv_.Signal();
++    thread = std::move(thread_);
+   }
+-  thread_->Join();
++  thread->Join();
+ }
+ 
+ NamespaceToken SingleThreadTaskGraphRunner::GenerateNamespaceToken() {
+@@ -71,8 +86,9 @@ void SingleThreadTaskGraphRunner::ScheduleTasks(NamespaceToken token,
+     work_queue_.ScheduleTasks(token, graph);
+ 
+     // If there is more work available, wake up the worker thread.
+-    if (work_queue_.HasReadyToRunTasks())
+-      has_ready_to_run_tasks_cv_.Signal();
++    if (work_queue_.HasReadyToRunTasks()) {
++      WakeWorker();
++    }
+   }
+ }
+ 
+@@ -81,7 +97,7 @@ void SingleThreadTaskGraphRunner::ExternalDependencyCompletedForTask(
+     scoped_refptr<Task> task) {
+   base::AutoLock lock(lock_);
+   if (work_queue_.ExternalDependencyCompletedForTask(token, std::move(task))) {
+-    has_ready_to_run_tasks_cv_.Signal();
++    WakeWorker();
+   }
+ }
+ 
+diff --git a/cc/raster/single_thread_task_graph_runner.h b/cc/raster/single_thread_task_graph_runner.h
+index 0a314dc05e394e1cab2313efa2fb07b49d8cbdf2..4c31bb9a4c0a2890da08ae7cd575a1192e238894 100644
+--- a/cc/raster/single_thread_task_graph_runner.h
++++ b/cc/raster/single_thread_task_graph_runner.h
+@@ -49,12 +49,17 @@ class CC_EXPORT SingleThreadTaskGraphRunner
+   // Returns true if there was a task to run.
+   bool RunTaskWithLockAcquired() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+ 
+-  std::unique_ptr<base::SimpleThread> thread_;
+-
+   // Lock to exclusively access all the following members that are used to
+   // implement the TaskRunner interfaces.
+   base::Lock lock_;
+ 
++  // Wakes up the worker thread, which is created when it first has work.
++  void WakeWorker() EXCLUSIVE_LOCKS_REQUIRED(lock_);
++
++  std::unique_ptr<base::SimpleThread> thread_ GUARDED_BY(lock_);
++  std::string thread_name_ GUARDED_BY(lock_);
++  base::SimpleThread::Options thread_options_ GUARDED_BY(lock_);
++
+   // Stores the actual tasks to be run by this runner, sorted by priority.
+   TaskGraphWorkQueue work_queue_ GUARDED_BY(lock_);
+ 
+diff --git a/content/browser/renderer_host/media/in_process_video_capture_provider.cc b/content/browser/renderer_host/media/in_process_video_capture_provider.cc
+index bfd5f8e9f30db3e3591e316cfbfc45023247a672..ebddf8e4979c21033545e41ef42b55ebda5282fa 100644
+--- a/content/browser/renderer_host/media/in_process_video_capture_provider.cc
++++ b/content/browser/renderer_host/media/in_process_video_capture_provider.cc
+@@ -18,6 +18,11 @@ InProcessVideoCaptureProvider::InProcessVideoCaptureProvider(
+       device_task_runner_(std::move(device_task_runner)) {}
+ 
+ InProcessVideoCaptureProvider::~InProcessVideoCaptureProvider() {
++  // The thread may not exist, so do not use it for nothing.
++  if (!native_screen_capture_picker_) {
++    return;
++  }
++
+   // Destroy `native_screen_capture_picker_` on `device_task_runner_`, where
+   // all its methods run. The tasks bound with `base::Unretained()` in this
+   // file rely on this: they are posted to the same runner before this task,
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index 77937ba8fa61dc08e5beab482ce28f688074793f..3a87d0fd0226cad6fec32b4297ab5f05575d524d 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -24,6 +24,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
++#include "base/synchronization/lock.h"
+ #include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -1504,6 +1505,86 @@ MediaStreamManager* MediaStreamManager::GetInstance() {
+   return media_stream_manager;
+ }
+ 
++// A thread with a task runner that starts it with the first task: most apps never
++// capture a screen. The task runner may outlive the thread.
++class MediaStreamManager::VideoCaptureThread {
++ public:
++  explicit VideoCaptureThread(base::Thread::Options options)
++      : task_runner_(base::MakeRefCounted<TaskRunner>(std::move(options))) {}
++  VideoCaptureThread(const VideoCaptureThread&) = delete;
++  VideoCaptureThread& operator=(const VideoCaptureThread&) = delete;
++  ~VideoCaptureThread() { task_runner_->Stop(); }
++
++  scoped_refptr<base::SingleThreadTaskRunner> task_runner() const {
++    return task_runner_;
++  }
++
++ private:
++  class TaskRunner : public base::SingleThreadTaskRunner {
++   public:
++    explicit TaskRunner(base::Thread::Options options)
++        : options_(std::move(options)),
++          thread_(std::make_unique<base::Thread>("VideoCaptureThread")) {
++#if BUILDFLAG(IS_WIN)
++      // Use an STA Video Capture Thread to try to avoid crashes on enumeration
++      // of buggy third party Direct Show modules, http://crbug.com/428958.
++      thread_->init_com_with_mta(false);
++#endif
++    }
++
++    // Runs the remaining tasks and ends the thread.
++    void Stop() {
++      std::unique_ptr<base::Thread> thread;
++      {
++        base::AutoLock lock(lock_);
++        thread = std::move(thread_);
++      }
++      thread->Stop();
++    }
++
++    bool PostDelayedTask(const base::Location& from_here,
++                         base::OnceClosure task,
++                         base::TimeDelta delay) override {
++      auto runner = GetOrStart();
++      return runner && runner->PostDelayedTask(from_here, std::move(task), delay);
++    }
++
++    bool PostNonNestableDelayedTask(const base::Location& from_here,
++                                    base::OnceClosure task,
++                                    base::TimeDelta delay) override {
++      auto runner = GetOrStart();
++      return runner && runner->PostNonNestableDelayedTask(
++                           from_here, std::move(task), delay);
++    }
++
++    bool RunsTasksInCurrentSequence() const override {
++      base::AutoLock lock(lock_);
++      return runner_ && runner_->RunsTasksInCurrentSequence();
++    }
++
++   private:
++    ~TaskRunner() override = default;
++
++    scoped_refptr<base::SingleThreadTaskRunner> GetOrStart() {
++      base::AutoLock lock(lock_);
++      if (!runner_ && thread_) {
++        CHECK(thread_->StartWithOptions(std::move(options_)));
++        runner_ = thread_->task_runner();
++        // Any thread may post the first task, the UI thread stops it.
++        thread_->DetachFromSequence();
++      }
++      return runner_;
++    }
++
++    mutable base::Lock lock_;
++    base::Thread::Options options_ GUARDED_BY(lock_);
++    std::unique_ptr<base::Thread> thread_ GUARDED_BY(lock_);
++    scoped_refptr<base::SingleThreadTaskRunner> runner_ GUARDED_BY(lock_);
++  };
++
++  scoped_refptr<TaskRunner> task_runner_;
++};
++
+ MediaStreamManager::MediaStreamManager(media::AudioSystem* audio_system)
+     : MediaStreamManager(audio_system, nullptr) {}
+ 
+@@ -1556,18 +1637,15 @@ MediaStreamManager::MediaStreamManager(
+     device_task_runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+ #else  // !BUILDFLAG(IS_MAC)
+     // For all platforms other than MacOS start a new thread.
+-    video_capture_thread_.emplace("VideoCaptureThread");
+     base::Thread::Options thread_options;
+ #if BUILDFLAG(IS_WIN)
+-    // Use an STA Video Capture Thread to try to avoid crashes on enumeration
+-    // of buggy third party Direct Show modules, http://crbug.com/428958.
+-    video_capture_thread_->init_com_with_mta(false);
+     thread_options.message_pump_type = base::MessagePumpType::UI;
+ #elif BUILDFLAG(IS_FUCHSIA)
+     // On Fuchsia IO thread is required for FIDL connections.
+     thread_options.message_pump_type = base::MessagePumpType::IO;
+ #endif
+-    CHECK(video_capture_thread_->StartWithOptions(std::move(thread_options)));
++    video_capture_thread_ =
++        std::make_unique<VideoCaptureThread>(std::move(thread_options));
+     device_task_runner = video_capture_thread_->task_runner();
+ #endif
+ 
+diff --git a/content/browser/renderer_host/media/media_stream_manager.h b/content/browser/renderer_host/media/media_stream_manager.h
+index 90881ddf4d9a184b11c0026758232d86fd8386fb..d30c222a44c5ea8088e7b69e1d276b935eb174d5 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.h
++++ b/content/browser/renderer_host/media/media_stream_manager.h
+@@ -912,7 +912,9 @@ class CONTENT_EXPORT MediaStreamManager
+   scoped_refptr<AudioInputDeviceManager> audio_input_device_manager_;
+   scoped_refptr<VideoCaptureManager> video_capture_manager_;
+ 
+-  std::optional<base::Thread> video_capture_thread_;
++  // Runs when it is first given a task.
++  class VideoCaptureThread;
++  std::unique_ptr<VideoCaptureThread> video_capture_thread_;
+ 
+   std::unique_ptr<MediaDevicesManager> media_devices_manager_;
+ 
+diff --git a/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc b/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc
+index c973855a7d3307cd2d72748ebd69db504ec0f7d8..221ee03d40ac49726a2f8c93b91d696f9a0866fa 100644
+--- a/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc
++++ b/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc
+@@ -5,6 +5,7 @@
+ #include "services/tracing/public/cpp/perfetto/perfetto_traced_process.h"
+ 
+ #include "base/command_line.h"
++#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
+@@ -14,6 +15,7 @@
+ #include "base/process/process_handle.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/task/thread_pool/thread_pool_instance.h"
+ #include "base/threading/thread.h"
+ #include "base/trace_event/trace_config.h"
+ #include "base/tracing/perfetto_platform.h"
+@@ -202,15 +204,38 @@ bool PerfettoTracedProcess::HasInstance() {
+   return g_instance != nullptr;
+ }
+ 
++namespace {
++
++// Share a thread for blocking background work until somebody traces.
++BASE_FEATURE(kPerfettoInThreadPool, base::FEATURE_ENABLED_BY_DEFAULT);
++
++bool CanUseThreadPool() {
++#if BUILDFLAG(IS_WIN)
++  // The pool may not run tasks yet, which matters if tracing starts right now.
++  return base::ThreadPoolInstance::Get() &&
++         !TraceStartupConfig::GetInstance().IsEnabled() &&
++         base::FeatureList::IsEnabled(kPerfettoInThreadPool);
++#else
++  return false;
++#endif
++}
++
++}  // namespace
++
+ PerfettoTracedProcess::PerfettoTracedProcess(bool will_trace_thread_restart)
+     : tracing_backend_(std::make_unique<PerfettoTracingBackend>()),
+-      trace_process_thread_(
+-          std::make_unique<base::Thread>("PerfettoTrace",
+-                                         base::Thread::Restartable{})),
+       will_trace_thread_restart_(will_trace_thread_restart) {
+-  if (trace_process_thread_->StartWithOptions(
+-          base::Thread::Options(base::MessagePumpType::IO, 0))) {
+-    task_runner_ = trace_process_thread_->task_runner();
++  if (CanUseThreadPool() && !will_trace_thread_restart) {
++    // On one thread, because Perfetto checks that in debug builds.
++    task_runner_ = base::ThreadPool::CreateSingleThreadTaskRunner(
++        {base::MayBlock(), base::TaskPriority::BEST_EFFORT});
++  } else {
++    trace_process_thread_ = std::make_unique<base::Thread>(
++        "PerfettoTrace", base::Thread::Restartable{});
++    if (trace_process_thread_->StartWithOptions(
++            base::Thread::Options(base::MessagePumpType::IO, 0))) {
++      task_runner_ = trace_process_thread_->task_runner();
++    }
+   }
+ 
+   base::ProcessId real_pid = base::GetUniqueIdForProcess().GetUnsafeValue();

@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: start and end platform workers on demand
+
+The same for the threads that run tasks of V8. The thread for delayed tasks starts
+with the first of them.
+
+The cost: the first background task after a pause waits some hundred microseconds
+for a thread to start. NumberOfWorkerThreads() reports the maximum.
+
+Environment: UV_THREADPOOL_IDLE_TIMEOUT in milliseconds, 0 for never.
+
+diff --git a/src/node_platform.cc b/src/node_platform.cc
+index cec98dbe17c1bb82e3b90ace725402bd6afb4a89..4ebae66733efd71450c51ee84a2c05fab634a850 100644
+--- a/src/node_platform.cc
++++ b/src/node_platform.cc
+@@ -17,15 +17,6 @@ using v8::TaskPriority;
+ 
+ namespace {
+ 
+-struct PlatformWorkerData {
+-  TaskQueue<TaskQueueEntry>* task_queue;
+-  Mutex* platform_workers_mutex;
+-  ConditionVariable* platform_workers_ready;
+-  int* pending_platform_workers;
+-  int id;
+-  PlatformDebugLogLevel debug_log_level;
+-};
+-
+ const char* GetTaskPriorityName(TaskPriority priority) {
+   switch (priority) {
+     case TaskPriority::kUserBlocking:
+@@ -48,43 +39,6 @@ static void PrintSourceLocation(const v8::SourceLocation& location) {
+   }
+ }
+ 
+-static void PlatformWorkerThread(void* data) {
+-  uv_thread_setname("node-V8Worker");
+-  std::unique_ptr<PlatformWorkerData>
+-      worker_data(static_cast<PlatformWorkerData*>(data));
+-
+-  TaskQueue<TaskQueueEntry>* pending_worker_tasks = worker_data->task_queue;
+-  TRACE_EVENT_METADATA1("__metadata", "thread_name", "name",
+-                        "PlatformWorkerThread");
+-
+-  // Notify the main thread that the platform worker is ready.
+-  {
+-    Mutex::ScopedLock lock(*worker_data->platform_workers_mutex);
+-    (*worker_data->pending_platform_workers)--;
+-    worker_data->platform_workers_ready->Signal(lock);
+-  }
+-
+-  bool debug_log_enabled =
+-      worker_data->debug_log_level != PlatformDebugLogLevel::kNone;
+-  int id = worker_data->id;
+-  while (std::unique_ptr<TaskQueueEntry> entry =
+-             pending_worker_tasks->Lock().BlockingPop()) {
+-    if (debug_log_enabled) {
+-      fprintf(stderr,
+-              "\nPlatformWorkerThread %d running task %p %s\n",
+-              id,
+-              entry->task.get(),
+-              GetTaskPriorityName(entry->priority));
+-      fflush(stderr);
+-    }
+-    entry->task->Run();
+-    // See NodePlatform::DrainTasks().
+-    if (entry->is_outstanding()) {
+-      pending_worker_tasks->Lock().NotifyOfOutstandingCompletion();
+-    }
+-  }
+-}
+-
+ static int GetActualThreadPoolSize(int thread_pool_size) {
+   if (thread_pool_size < 1) {
+     thread_pool_size = uv_available_parallelism() - 1;
+@@ -96,8 +50,8 @@ static int GetActualThreadPoolSize(int thread_pool_size) {
+ 
+ class WorkerThreadsTaskRunner::DelayedTaskScheduler {
+  public:
+-  explicit DelayedTaskScheduler(TaskQueue<TaskQueueEntry>* tasks)
+-      : pending_worker_tasks_(tasks) {}
++  explicit DelayedTaskScheduler(WorkerThreadsTaskRunner* runner)
++      : runner_(runner) {}
+ 
+   std::unique_ptr<uv_thread_t> Start() {
+     auto start_thread = [](void* data) {
+@@ -224,9 +178,8 @@ class WorkerThreadsTaskRunner::DelayedTaskScheduler {
+     DelayedTaskScheduler* scheduler =
+         ContainerOf(&DelayedTaskScheduler::loop_, timer->loop);
+     auto entry = scheduler->TakeTimerTask(timer);
+-    bool is_outstanding = entry->is_outstanding();
+-    scheduler->pending_worker_tasks_->Lock().Push(std::move(entry),
+-                                                  is_outstanding);
++    scheduler->runner_->PostTask(
++        entry->priority, std::move(entry->task), v8::SourceLocation());
+   }
+ 
+   std::unique_ptr<TaskQueueEntry> TakeTimerTask(uv_timer_t* timer) {
+@@ -241,9 +194,8 @@ class WorkerThreadsTaskRunner::DelayedTaskScheduler {
+   }
+ 
+   uv_sem_t ready_;
+-  // Task queue in the worker thread task runner, we push the delayed task back
+-  // to it when the timer expires.
+-  TaskQueue<TaskQueueEntry>* pending_worker_tasks_;
++  // Gets the delayed task back when the timer expires.
++  WorkerThreadsTaskRunner* runner_;
+ 
+   // Locally scheduled tasks to be popped into the worker task runner queue.
+   // It is flushed whenever the next closest timer expires.
+@@ -258,38 +210,76 @@ class WorkerThreadsTaskRunner::DelayedTaskScheduler {
+ 
+ WorkerThreadsTaskRunner::WorkerThreadsTaskRunner(
+     int thread_pool_size, PlatformDebugLogLevel debug_log_level)
+-    : debug_log_level_(debug_log_level) {
+-  Mutex platform_workers_mutex;
+-  ConditionVariable platform_workers_ready;
+-
+-  Mutex::ScopedLock lock(platform_workers_mutex);
+-  int pending_platform_workers = thread_pool_size;
+-
+-  delayed_task_scheduler_ = std::make_unique<DelayedTaskScheduler>(
+-      &pending_worker_tasks_);
+-  threads_.push_back(delayed_task_scheduler_->Start());
+-
+-  for (int i = 0; i < thread_pool_size; i++) {
+-    auto worker_data = std::make_unique<PlatformWorkerData>(
+-        PlatformWorkerData{&pending_worker_tasks_,
+-                           &platform_workers_mutex,
+-                           &platform_workers_ready,
+-                           &pending_platform_workers,
+-                           i,
+-                           debug_log_level_});
+-    std::unique_ptr<uv_thread_t> t { new uv_thread_t() };
+-    if (uv_thread_create(t.get(), PlatformWorkerThread, worker_data.get()) !=
+-        0) {
+-      break;
++    : thread_pool_size_(thread_pool_size), debug_log_level_(debug_log_level) {
++  // In milliseconds, 0 for never. The thread pool of libuv does the same.
++  int timeout = 10000;
++  char buffer[16];
++  size_t size = sizeof(buffer);
++  if (uv_os_getenv("UV_THREADPOOL_IDLE_TIMEOUT", buffer, &size) == 0) {
++    timeout = std::max(atoi(buffer), 0);
++  }
++  idle_timeout_ns_ = uint64_t{1000000} * timeout;
++}
++
++// static
++void WorkerThreadsTaskRunner::WorkerMain(void* data) {
++  uv_thread_setname("node-V8Worker");
++  Worker* worker = static_cast<Worker*>(data);
++  WorkerThreadsTaskRunner* runner = worker->runner;
++  TaskQueue<TaskQueueEntry>* pending_worker_tasks =
++      &runner->pending_worker_tasks_;
++  TRACE_EVENT_METADATA1("__metadata", "thread_name", "name",
++                        "PlatformWorkerThread");
++
++  bool debug_log_enabled =
++      runner->debug_log_level_ != PlatformDebugLogLevel::kNone;
++  while (std::unique_ptr<TaskQueueEntry> entry =
++             pending_worker_tasks->Lock().BlockingPopOrRetire(
++                 runner->idle_timeout_ns_)) {
++    if (debug_log_enabled) {
++      fprintf(stderr,
++              "\nPlatformWorkerThread %d running task %p %s\n",
++              worker->id,
++              entry->task.get(),
++              GetTaskPriorityName(entry->priority));
++      fflush(stderr);
++    }
++    entry->task->Run();
++    // See NodePlatform::DrainTasks().
++    if (entry->is_outstanding()) {
++      pending_worker_tasks->Lock().NotifyOfOutstandingCompletion();
+     }
+-    worker_data.release();
+-    threads_.push_back(std::move(t));
+   }
++  // StartWorker() or Shutdown() joins this thread, which is about to end.
++  worker->is_finished = true;
++}
++
++void WorkerThreadsTaskRunner::StartWorker() {
++  std::vector<std::unique_ptr<Worker>> finished;
++  {
++    Mutex::ScopedLock lock(threads_mutex_);
++    if (has_shut_down_) return;
+ 
+-  // Wait for platform workers to initialize before continuing with the
+-  // bootstrap.
+-  while (pending_platform_workers > 0) {
+-    platform_workers_ready.Wait(lock);
++    std::vector<std::unique_ptr<Worker>> workers;
++    for (std::unique_ptr<Worker>& worker : workers_) {
++      (worker->is_finished ? finished : workers).push_back(std::move(worker));
++    }
++    workers_ = std::move(workers);
++
++    auto worker = std::make_unique<Worker>();
++    worker->runner = this;
++    worker->id = static_cast<int>(workers_.size());
++    if (uv_thread_create(&worker->thread, WorkerMain, worker.get()) == 0) {
++      workers_.push_back(std::move(worker));
++    } else {
++      auto locked = pending_worker_tasks_.Lock();
++      locked.RemoveConsumer();
++      // Without any, the tasks would wait forever.
++      CHECK_GT(locked.consumers(), 0);
++    }
++  }
++  for (std::unique_ptr<Worker>& worker : finished) {
++    CHECK_EQ(0, uv_thread_join(&worker->thread));
+   }
+ }
+ 
+@@ -298,7 +288,13 @@ void WorkerThreadsTaskRunner::PostTask(v8::TaskPriority priority,
+                                        const v8::SourceLocation& location) {
+   auto entry = std::make_unique<TaskQueueEntry>(std::move(task), priority);
+   bool is_outstanding = entry->is_outstanding();
+-  pending_worker_tasks_.Lock().Push(std::move(entry), is_outstanding);
++  bool needs_worker;
++  {
++    auto locked = pending_worker_tasks_.Lock();
++    locked.Push(std::move(entry), is_outstanding);
++    needs_worker = locked.AddConsumer(thread_pool_size_);
++  }
++  if (needs_worker) StartWorker();
+ }
+ 
+ void WorkerThreadsTaskRunner::PostDelayedTask(
+@@ -306,6 +302,12 @@ void WorkerThreadsTaskRunner::PostDelayedTask(
+     std::unique_ptr<v8::Task> task,
+     const v8::SourceLocation& location,
+     double delay_in_seconds) {
++  Mutex::ScopedLock lock(threads_mutex_);
++  if (has_shut_down_) return;
++  if (!delayed_task_scheduler_) {
++    delayed_task_scheduler_ = std::make_unique<DelayedTaskScheduler>(this);
++    delayed_task_scheduler_thread_ = delayed_task_scheduler_->Start();
++  }
+   delayed_task_scheduler_->PostDelayedTask(
+       priority, std::move(task), delay_in_seconds);
+ }
+@@ -316,14 +318,25 @@ void WorkerThreadsTaskRunner::BlockingDrain() {
+ 
+ void WorkerThreadsTaskRunner::Shutdown() {
+   pending_worker_tasks_.Lock().Stop();
+-  delayed_task_scheduler_->Stop();
+-  for (size_t i = 0; i < threads_.size(); i++) {
+-    CHECK_EQ(0, uv_thread_join(threads_[i].get()));
++  std::vector<std::unique_ptr<Worker>> workers;
++  {
++    Mutex::ScopedLock lock(threads_mutex_);
++    has_shut_down_ = true;
++    workers = std::move(workers_);
++  }
++  // Tasks that still run may post others, which has no effect any more.
++  if (delayed_task_scheduler_) {
++    delayed_task_scheduler_->Stop();
++    CHECK_EQ(0, uv_thread_join(delayed_task_scheduler_thread_.get()));
++  }
++  for (std::unique_ptr<Worker>& worker : workers) {
++    CHECK_EQ(0, uv_thread_join(&worker->thread));
+   }
+ }
+ 
+ int WorkerThreadsTaskRunner::NumberOfWorkerThreads() const {
+-  return threads_.size();
++  // As if they were all running, including the one for delayed tasks.
++  return thread_pool_size_ + 1;
+ }
+ 
+ PerIsolatePlatformData::PerIsolatePlatformData(
+@@ -848,6 +861,39 @@ std::unique_ptr<T> TaskQueue<T>::Locked::BlockingPop() {
+   return queue_->PopTask();
+ }
+ 
++template <class T>
++std::unique_ptr<T> TaskQueue<T>::Locked::BlockingPopOrRetire(
++    uint64_t timeout_ns) {
++  bool timed_out = false;
++  while (queue_->task_queue_.empty() && !queue_->stopped_ && !timed_out) {
++    queue_->waiting_consumers_++;
++    if (timeout_ns == 0) {
++      queue_->tasks_available_.Wait(lock_);
++    } else {
++      timed_out =
++          queue_->tasks_available_.TimedWait(lock_, timeout_ns) != 0;
++    }
++    queue_->waiting_consumers_--;
++  }
++  if (queue_->stopped_ || queue_->task_queue_.empty()) {
++    queue_->consumers_--;
++    return std::unique_ptr<T>(nullptr);
++  }
++  return queue_->PopTask();
++}
++
++template <class T>
++bool TaskQueue<T>::Locked::AddConsumer(int max) {
++  // A consumer that was signalled counts as waiting until it runs.
++  if (queue_->stopped_ || queue_->consumers_ >= max ||
++      queue_->task_queue_.size() <=
++          static_cast<size_t>(queue_->waiting_consumers_)) {
++    return false;
++  }
++  queue_->consumers_++;
++  return true;
++}
++
+ template <class T>
+ void TaskQueue<T>::Locked::NotifyOfOutstandingCompletion() {
+   if (--queue_->outstanding_tasks_ == 0) {
+diff --git a/src/node_platform.h b/src/node_platform.h
+index 60e2f36e1d910641368da98f4a79a59a16973a99..3548d1e79e8fb638af2d9909c33696d717c55ac2 100644
+--- a/src/node_platform.h
++++ b/src/node_platform.h
+@@ -3,6 +3,7 @@
+ 
+ #if defined(NODE_WANT_INTERNALS) && NODE_WANT_INTERNALS
+ 
++#include <atomic>
+ #include <concepts>
+ #include <functional>
+ #include <queue>
+@@ -32,6 +33,15 @@ class TaskQueue {
+     void Push(std::unique_ptr<T> task, bool outstanding = false);
+     std::unique_ptr<T> Pop();
+     std::unique_ptr<T> BlockingPop();
++    // Like BlockingPop(), for a consumer that AddConsumer() counted: after
++    // waiting for |timeout_ns|, it is no longer counted, and must not use the
++    // queue again if this returns nullptr. 0 waits for as long as it takes.
++    std::unique_ptr<T> BlockingPopOrRetire(uint64_t timeout_ns);
++    // Counts another consumer if there are more tasks than consumers that wait
++    // for one, and less than |max| consumers. The caller has to start it.
++    bool AddConsumer(int max);
++    void RemoveConsumer() { queue_->consumers_--; }
++    int consumers() const { return queue_->consumers_; }
+     void NotifyOfOutstandingCompletion();
+     void BlockingDrain();
+     void Stop();
+@@ -80,6 +90,8 @@ class TaskQueue {
+   ConditionVariable outstanding_tasks_drained_;
+   int outstanding_tasks_;
+   bool stopped_;
++  int consumers_ = 0;
++  int waiting_consumers_ = 0;
+   uint64_t next_sequence_ = 0;
+   PriorityQueue task_queue_;
+ };
+@@ -217,10 +229,28 @@ class WorkerThreadsTaskRunner {
+   // queue when the timer expires.
+   TaskQueue<TaskQueueEntry> pending_worker_tasks_;
+ 
++  // Threads are started when there is work for them. A worker that had none for
++  // a while ends, since each costs about 50 KB.
++  struct Worker {
++    uv_thread_t thread;
++    WorkerThreadsTaskRunner* runner;
++    int id;
++    std::atomic<bool> is_finished{false};
++  };
++  static void WorkerMain(void* data);
++  void StartWorker();
++
+   class DelayedTaskScheduler;
++
++  // Not held while a task runs or a thread is joined.
++  Mutex threads_mutex_;
+   std::unique_ptr<DelayedTaskScheduler> delayed_task_scheduler_;
++  std::unique_ptr<uv_thread_t> delayed_task_scheduler_thread_;
++  std::vector<std::unique_ptr<Worker>> workers_;
++  bool has_shut_down_ = false;
+ 
+-  std::vector<std::unique_ptr<uv_thread_t>> threads_;
++  const int thread_pool_size_;
++  uint64_t idle_timeout_ns_;
+   PlatformDebugLogLevel debug_log_level_ = PlatformDebugLogLevel::kNone;
+ };
+ 

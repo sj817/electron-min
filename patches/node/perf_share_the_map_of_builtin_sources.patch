@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: share the map of builtin sources
+
+The maps of Node's and of the embedder's sources and the merged one in every
+loader were separate copies of about 70 KiB.
+
+diff --git a/src/node_builtins.cc b/src/node_builtins.cc
+index 7ea6b4c5ca0fc63cd70045b575b7905f70a0e4a6..7c32f6a0a3dff3e7bc61d86651fe29f30f64f958 100644
+--- a/src/node_builtins.cc
++++ b/src/node_builtins.cc
+@@ -100,8 +100,15 @@ void BuiltinLoader::SetHarvestCodeCache(bool on) {
+ 
+ BuiltinLoader::BuiltinLoader()
+     : config_(GetConfig()), code_cache_(std::make_shared<BuiltinCodeCache>()) {
+-  LoadJavaScriptSource();
+-  LoadEmbedderJavaScriptSource();
++  // WebView3: the two generated maps and the merged one in each loader were
++  // separate copies, about 70 KiB each. All loaders share one now; source_ is
++  // copied on write if a loader adds something.
++  static const ThreadsafeCopyOnWrite<BuiltinSourceMap> all_sources = [this] {
++    LoadJavaScriptSource();
++    LoadEmbedderJavaScriptSource();
++    return ThreadsafeCopyOnWrite<BuiltinSourceMap>(std::as_const(source_));
++  }();
++  source_ = all_sources;
+   // Electron: seed with the embedder's process-wide build-time cache, if any.
+   if (g_process_default_code_cache != nullptr &&
+       !g_process_default_code_cache->empty()) {
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+index 6a381e6ce2fe55aa3421e485231fe7feee0f5c95..7dc9aad7d0af4bf1119356422af76a76a0d613c5 100644
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -191,20 +191,11 @@ namespace node {
+ namespace builtins {
+ 
+ %.*s
+-namespace {
+-const ThreadsafeCopyOnWrite<BuiltinSourceMap> global_source_map {
+-  BuiltinSourceMap {
+-%.*s
+-  }  // BuiltinSourceMap
+-};  // ThreadsafeCopyOnWrite
+-}  // anonymous namespace
+-
++// Runs once per process, see BuiltinLoader::BuiltinLoader().
+ void BuiltinLoader::LoadJavaScriptSource() {
+-  BuiltinSourceMap map = *source_.read();
+-  BuiltinSourceMap new_map = *global_source_map.read();
+-
+-  map.merge(new_map);
+-  source_ = ThreadsafeCopyOnWrite<BuiltinSourceMap>(map);
++  source_.write()->merge(BuiltinSourceMap {
++%.*s
++  });  // BuiltinSourceMap
+ }
+ 
+ void RegisterExternalReferencesForInternalizedBuiltinCode(
+@@ -233,21 +224,10 @@ namespace node {
+ namespace builtins {
+ 
+ %.*s
+-namespace {
+-const ThreadsafeCopyOnWrite<BuiltinSourceMap> global_source_map {
+-  BuiltinSourceMap {
+-%.*s
+-  }  // BuiltinSourceMap
+-
+-};  // ThreadsafeCopyOnWrite
+-}  // anonymous namespace
+-
+ void BuiltinLoader::LoadEmbedderJavaScriptSource() {
+-  BuiltinSourceMap map = *source_.read();
+-  BuiltinSourceMap new_map = *global_source_map.read();
+-
+-  map.merge(new_map);
+-  source_ = ThreadsafeCopyOnWrite<BuiltinSourceMap>(map);
++  source_.write()->merge(BuiltinSourceMap {
++%.*s
++  });  // BuiltinSourceMap
+ }
+ 
+ void EmbedderRegisterExternalReferencesForInternalizedBuiltinCode(

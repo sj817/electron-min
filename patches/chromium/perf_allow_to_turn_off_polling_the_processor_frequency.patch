@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 02:00:00 +0000
+Subject: perf: allow to turn off the polling of the processor frequency
+
+The browser process asks Windows for the frequency of all processors once per
+second, for as long as it runs. That keeps it from ever being idle: each time,
+a thread of the pool wakes up, impersonates itself and changes privileges.
+
+`--disable-features=PollSpeedLimit` turns it off. Then powerMonitor does not
+emit 'speed-limit-change', and WebRTC does not log the speed limit.
+
+diff --git a/base/power_monitor/power_monitor_device_source_win.cc b/base/power_monitor/power_monitor_device_source_win.cc
+index bde840b6a6a34a3c4a91ead71cce5f745eefccb1..dfb9b9f0d34f236ccc310138de3f086b9354e1ea 100644
+--- a/base/power_monitor/power_monitor_device_source_win.cc
++++ b/base/power_monitor/power_monitor_device_source_win.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <string>
+ 
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/power_monitor/power_monitor.h"
+ #include "base/power_monitor/power_monitor_source.h"
+@@ -55,6 +56,10 @@ void ProcessWmPowerBroadcastMessage(WPARAM event_id) {
+   ProcessPowerEventHelper(power_event);
+ }
+ 
++// WebView3: asks for the frequency of the processors once per second, for as
++// long as the process runs. Without it, only OnSpeedLimitChange() is missing.
++BASE_FEATURE(kPollSpeedLimit, FEATURE_ENABLED_BY_DEFAULT);
++
+ }  // namespace
+ 
+ void PowerMonitorDeviceSource::PlatformInit() {
+@@ -62,6 +67,9 @@ void PowerMonitorDeviceSource::PlatformInit() {
+   if (!CurrentUIThread::IsSet()) {
+     return;
+   }
++  if (!FeatureList::IsEnabled(kPollSpeedLimit)) {
++    return;
++  }
+   speed_limit_observer_.emplace(
+       base::ThreadPool::CreateSequencedTaskRunner({}),
+       BindRepeating(&PowerMonitorSource::ProcessSpeedLimitEvent));
