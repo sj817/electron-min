@@ -1,5 +1,6 @@
 // Test entry point in a private copy. The application and its unpacked
 // native module retain their original bytes, with a different archive name.
+require('./loopback.cjs');
 const { app, ipcMain, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict');
 const { setTimeout: wait } = require('node:timers/promises');
@@ -172,6 +173,19 @@ const done = (payload, exitCode) => {
         v8.writeHeapSnapshot(path.join(dir, 'main.heapsnapshot'));
       }, (e) => fs.writeFileSync(path.join(dir, 'v8-renderer.json'), JSON.stringify({ error: String(e) })));
     }
+    // WV3_HOLD_OFFSCREEN: really show the window, but beside all screens. A window
+    // that was never shown paints without its frames ever being presented.
+    if (process.env.WV3_HOLD_OFFSCREEN) {
+      const win = BrowserWindow.getAllWindows()[0];
+      win.setSkipTaskbar(true);
+      win.setPosition(-20000, -20000);
+      win.showInactive();
+      win.hide();
+      win.showInactive();
+      win.setPosition(-20000, -20000);
+      assert.equal(win.isVisible(), true);
+      win.webContents.backgroundThrottling = true;
+    }
     // WV3_HOLD_HIDE (ms): hide the window at that time, as closing to the tray
     // does. WV3_HOLD_SHOW (ms): show it again and time the way back.
     if (process.env.WV3_HOLD_HIDE) {
@@ -205,32 +219,83 @@ const done = (payload, exitCode) => {
         }, Number(process.env.WV3_HOLD_SHOW));
       }
     }
-    // WV3_HOLD_ACT (ms): use the app for a few seconds at that time (type in the
-    // editor, scroll, search, HTTP API), then write the marker file.
+    // Uses the app for a few seconds: types in the editor, scrolls, searches and
+    // calls the HTTP API.
+    const act = async () => {
+      const wc = BrowserWindow.getAllWindows()[0]?.webContents;
+      const result = await wc?.executeJavaScript(`(async () => {
+        const cm = document.querySelector('[data-editor-mount] .CodeMirror').CodeMirror;
+        const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        // The change and its layout; the window is hidden, so frames are
+        // throttled. The first ones have to compile what was dropped while
+        // the app was idle.
+        const stamp = ' ' + Date.now().toString(36) + ' ';
+        // The very first change pays for waking up, so it is the first entry.
+        const woken = performance.now();
+        cm.replaceRange('soak' + stamp, { line: cm.lineCount(), ch: 0 }, undefined, '+input');
+        cm.getWrapperElement().getBoundingClientRect();
+        const keys = [+(performance.now() - woken).toFixed(1)];
+        const key = (i) => {
+          const start = performance.now();
+          cm.replaceRange('abcdefgh'[i % 8], { line: cm.lineCount(), ch: 0 }, undefined, '+input');
+          cm.getWrapperElement().getBoundingClientRect();
+          keys.push(+(performance.now() - start).toFixed(1));
+        };
+        cm.focus();
+        for (let i = 0; i < 20; i++) { key(i); await pause(50); }
+        for (let i = 0; i < 150; i++) {
+          cm.replaceRange(i % 15 ? 'abcdefgh'[i % 8] : '\\n', { line: cm.lineCount(), ch: 0 }, undefined, '+input');
+          await pause(16);
+        }
+        for (let i = 0; i < 40; i++) { cm.scrollTo(0, i * 20 % 400); await pause(16); }
+        // Searching selects another snippet.
+        const found = cm.getValue().split('soak' + stamp).length - 1;
+        const input = document.querySelector('input[placeholder*="search" i]');
+        for (const text of ['a', 'ab', '']) {
+          input.value = text; input.dispatchEvent(new Event('input', { bubbles: true })); await pause(400);
+        }
+        return { length: cm.getValue().length, keys, typed: 1, found };
+      })()`).catch((e) => String(e));
+      let requests = 0;
+      const requestMs = [];
+      try {
+        for (; requests < 60; requests++) {
+          const start = performance.now();
+          await request('?search=x' + requests);
+          requestMs.push(+(performance.now() - start).toFixed(1));
+        }
+      } catch (e) { requests = String(e); }
+      return { result, requests, requestMs: requestMs.slice(0, 8), requestP50: [...requestMs].sort((a, b) => a - b)[requestMs.length >> 1] };
+    };
+    // WV3_HOLD_ACT (ms): do that once at that time, then write the marker file.
     if (process.env.WV3_HOLD_ACT) {
-      setTimeout(async () => {
-        const wc = BrowserWindow.getAllWindows()[0]?.webContents;
-        const result = await wc?.executeJavaScript(`(async () => {
-          const cm = document.querySelector('[data-editor-mount] .CodeMirror').CodeMirror;
-          const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-          cm.focus();
-          for (let i = 0; i < 150; i++) {
-            cm.replaceRange(i % 15 ? 'abcdefgh'[i % 8] : '\\n', { line: cm.lineCount(), ch: 0 }, undefined, '+input');
-            await pause(16);
-          }
-          for (let i = 0; i < 40; i++) { cm.scrollTo(0, i * 20 % 400); await pause(16); }
-          const input = document.querySelector('input[placeholder*="search" i]');
-          for (const text of ['a', 'ab', '']) {
-            input.value = text; input.dispatchEvent(new Event('input', { bubbles: true })); await pause(400);
-          }
-          return cm.getValue().length;
-        })()`).catch((e) => String(e));
-        let requests = 0;
-        try {
-          for (; requests < 60; requests++) await request('?search=x' + requests);
-        } catch (e) { requests = String(e); }
-        fs.writeFileSync(process.env.WV3_HOLD_ACT_OUT, JSON.stringify({ result, requests }));
-      }, Number(process.env.WV3_HOLD_ACT));
+      setTimeout(async () => fs.writeFileSync(process.env.WV3_HOLD_ACT_OUT, JSON.stringify(await act())), Number(process.env.WV3_HOLD_ACT));
+    }
+    // WV3_HOLD_SOAK (file): do that again and again after 12 to 70 idle seconds,
+    // check that the editor contains what was typed, and append a line per round.
+    if (process.env.WV3_HOLD_SOAK) {
+      (async () => {
+        // WV3_HOLD_SOAK_ROUNDS: leave the app alone afterwards.
+        for (let round = 1; round <= Number(process.env.WV3_HOLD_SOAK_ROUNDS || Infinity); round++) {
+          const idle = process.env.WV3_HOLD_SOAK_ROUNDS ? 12000 : 12000 + Math.random() ** 2 * 58000;
+          await wait(idle);
+          const wc = BrowserWindow.getAllWindows()[0]?.webContents;
+          const start = performance.now();
+          const { result, requests, requestMs } = await act();
+          const highlighted = await wc?.executeJavaScript("document.querySelectorAll('.CodeMirror-line span[class*=cm-]').length").catch((e) => String(e));
+          const ok = result?.length > 0 && result.typed === result.found && requests === 60 && highlighted > 0;
+          fs.appendFileSync(process.env.WV3_HOLD_SOAK, `${ok ? 'ok' : 'BAD'} ${round} idle ${(idle / 1000).toFixed(0)} s, ${(performance.now() - start).toFixed(0)} ms, first keys ${result?.keys?.slice(0, 3)} ms, first requests ${requestMs.slice(0, 2)} ms${ok ? '' : ' ' + JSON.stringify({ result, requests, highlighted })}
+`);
+        }
+        // WV3_HOLD_SNAPSHOT (file): what the page holds on to after that.
+        if (process.env.WV3_HOLD_SNAPSHOT) {
+          await wait(45000);
+          const wc = BrowserWindow.getAllWindows()[0].webContents;
+          const elements = await wc.executeJavaScript("document.getElementsByTagName('*').length");
+          await wc.takeHeapSnapshot(process.env.WV3_HOLD_SNAPSHOT);
+          fs.writeFileSync(process.env.WV3_HOLD_SNAPSHOT + '.json', JSON.stringify({ elements }));
+        }
+      })();
     }
     // WV3_HOLD_GC (ms): one full, compacting collection in both processes at
     // that time, to see how much of the settled heap is garbage or slack.

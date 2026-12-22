@@ -57,7 +57,7 @@ function stage (rt, appImage) {
   const app = path.join(resources, 'app');
   fs.mkdirSync(app);
   fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'probe.cjs' }));
-  for (const f of ['probe.cjs', 'memory.cjs', 'perf.cjs']) fs.copyFileSync(path.join(import.meta.dirname, f), path.join(app, f));
+  for (const f of ['probe.cjs', 'memory.cjs', 'perf.cjs', 'loopback.cjs']) fs.copyFileSync(path.join(import.meta.dirname, f), path.join(app, f));
   // Official builds lack WebView3's page-freezing API; the probe checks this.
   const engine = /webview3/.test(fs.readFileSync(path.join(image, 'version'), 'utf8')) ? 'native' : 'stock';
   images.set(key, { image, exe, engine });

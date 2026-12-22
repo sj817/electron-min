@@ -57,7 +57,8 @@ const variants = variantArgs.map((arg, n) => {
     const app = path.join(image, 'resources/app');
     fs.mkdirSync(app);
     fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'loader.cjs' }));
-    fs.writeFileSync(path.join(app, 'loader.cjs'), "require('../masscode.asar/build/main/index.js');\n");
+    fs.writeFileSync(path.join(app, 'loader.cjs'), "require('./loopback.cjs');\nrequire('../masscode.asar/build/main/index.js');\n");
+    fs.copyFileSync(path.join(import.meta.dirname, 'loopback.cjs'), path.join(app, 'loopback.cjs'));
   }
   const exe = fs.readdirSync(image).find((f) => f.endsWith('.exe'));
   fs.renameSync(path.join(image, exe), path.join(image, 'massCode.exe'));

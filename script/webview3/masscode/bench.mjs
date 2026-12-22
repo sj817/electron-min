@@ -48,7 +48,7 @@ for (const key of keys) {
     path.join(app, 'package.json'),
     JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'probe.cjs' })
   );
-  for (const file of ['probe.cjs', 'memory.cjs']) {
+  for (const file of ['probe.cjs', 'memory.cjs', 'loopback.cjs']) {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(app, file));
   }
 }

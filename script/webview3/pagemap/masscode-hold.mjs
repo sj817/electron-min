@@ -48,7 +48,7 @@ fs.cpSync(path.join(source, 'resources/app.asar.unpacked'), path.join(resources,
 const app = path.join(resources, 'app');
 fs.mkdirSync(app);
 fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'probe.cjs' }));
-for (const file of ['probe.cjs', 'memory.cjs']) {
+for (const file of ['probe.cjs', 'memory.cjs', 'loopback.cjs']) {
   fs.copyFileSync(path.join(repo, 'script/webview3/masscode', file), path.join(app, file));
 }
 
@@ -67,7 +67,7 @@ fs.writeFileSync(path.join(profile, 'v2/preferences.json'), JSON.stringify({
 }));
 
 function launch(phase, hold) {
-  const env = { ...process.env, WV3_PHASE: phase, WV3_ENGINE: 'native', NODE_ENV: 'production' };
+  const env = { ...process.env, WV3_PHASE: phase, WV3_ENGINE: process.env.WV3_ENGINE || 'native', NODE_ENV: 'production' };
   delete env.ELECTRON_RUN_AS_NODE;
   if (hold) {
     env.WV3_HOLD = '1';

@@ -3,6 +3,7 @@
 // user, and reports everything it saw. Nothing here knows whether the archive
 // was rewritten.
 'use strict';
+require('./loopback.cjs');
 const { app, ipcMain } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');

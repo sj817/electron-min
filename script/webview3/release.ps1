@@ -73,6 +73,29 @@ foreach ($name in 'electron.exe','version','LICENSE','LICENSES.chromium.html','r
   }
 }
 if ((Get-Item "$runtime/LICENSES.chromium.html").Length -lt 1000000) { throw 'Missing Chromium credits' }
+
+# Run the final binaries once to record the read-only heaps of the main process
+# and of renderers, which every process then maps instead of building its own.
+$dump = Join-Path $Out 'read-only-heap'
+$null = New-Item -ItemType Directory -Path $dump
+$env:WEBVIEW3_DUMP_READ_ONLY_HEAP = $dump
+try {
+  $process = Start-Process -FilePath "$Build/electron.exe" -PassThru -WindowStyle Hidden -ArgumentList @(
+    "`"$PSScriptRoot/read-only-heap`"", '--no-sandbox', "`"--user-data-dir=$dump/profile`"")
+  if (!$process.WaitForExit(60000)) { $process.Kill($true); throw 'Recording the read-only heap timed out' }
+  if ($process.ExitCode) { throw "Recording the read-only heap failed: $($process.ExitCode)" }
+} finally { Remove-Item Env:WEBVIEW3_DUMP_READ_ONLY_HEAP }
+$heaps = @(Get-ChildItem -LiteralPath $dump -Filter '*.bin' | Group-Object { (Get-FileHash -LiteralPath $_.FullName).Hash })
+if ($heaps.Count -ne 2) { throw "Expected two different read-only heaps, got $($heaps.Count)" }
+$file = [IO.File]::Create((Join-Path $runtime 'v8_read_only_heap.bin'))
+try {
+  foreach ($heap in $heaps) {
+    $bytes = [IO.File]::ReadAllBytes($heap.Group[0].FullName)
+    $file.Write($bytes, 0, $bytes.Length)
+  }
+} finally { $file.Dispose() }
+Remove-Item -LiteralPath $dump -Recurse -Force
+
 $checks = & $Python "$PSScriptRoot/check-release.py" $Build $runtime
 if ($LASTEXITCODE) { throw 'Release checks failed' }
 $engine = Write-VerifiedArchive $runtime "electron-v$version-win32-x64.zip"

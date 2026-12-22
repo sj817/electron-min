@@ -2,6 +2,7 @@
 // comes from what the app loads at startup. Applies lazy-app.patch semantics:
 //   - grammars and the onigasm regex engine load when a snippet first needs them
 //   - onigasm starts with 16 MiB of WebAssembly memory instead of 150 (it grows)
+// and keeps the API server on the loopback interface.
 //
 //   git -C dist/webview3/masscode-src apply ../../../script/webview3/masscode/lazy-app.patch
 //   node lazy-app.mjs
@@ -23,6 +24,14 @@ fs.rmSync(out, { recursive: true, force: true });
 const app = path.join(out, 'app');
 fs.mkdirSync(path.join(out, 'resources'), { recursive: true });
 run(asar, 'extract', stock, app);
+// Only the renderer is built from source, so this is corrected in the packaged
+// main script: the option is called hostname, and with `host` the API server
+// listens on all interfaces, which makes Windows Firewall ask for permission.
+const api = path.join(app, 'build/main/api/index.js');
+const server = fs.readFileSync(api, 'utf8');
+const listen = ".listen({ port, host: '127.0.0.1' })";
+assert.equal(server.split(listen).length, 2);
+fs.writeFileSync(api, server.replace(listen, listen.replace('host:', 'hostname:')));
 const renderer = path.join(app, 'build/renderer');
 fs.rmSync(renderer, { recursive: true });
 run(path.join(src, 'node_modules/vite/bin/vite.js'), 'build', '--outDir', renderer);

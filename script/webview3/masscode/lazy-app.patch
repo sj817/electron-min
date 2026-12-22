@@ -1,3 +1,18 @@
+diff --git a/src/main/api/index.ts b/src/main/api/index.ts
+index a4d4cd8..3bb642c 100644
+--- a/src/main/api/index.ts
++++ b/src/main/api/index.ts
+@@ -33,7 +33,9 @@ export async function initApi() {
+     .use(folders)
+     .use(system)
+     .use(tags)
+-    .listen(port)
++    // Only for this machine. Listening on all interfaces makes Windows Firewall
++    // ask for permission.
++    .listen({ port, hostname: '127.0.0.1' })
+ 
+   // eslint-disable-next-line no-console
+   console.log(`\nAPI started on port ${port}\n`)
 diff --git a/src/renderer/App.vue b/src/renderer/App.vue
 index 051ec34..cfea049 100644
 --- a/src/renderer/App.vue

@@ -7,7 +7,7 @@
 //
 // APP_IMAGE holds resources/app.asar (default: the stock massCode image). Flags
 // split on spaces outside double quotes.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -23,6 +23,10 @@ const measure = `
 import json, sys, psutil
 out = []
 root = psutil.Process(int(sys.argv[1]))
+try:
+  code = root.wait(timeout=float(sys.argv[2]))
+  raise SystemExit(f'the app ended by itself with exit code {code} ({code & 0xffffffff:#x})')
+except psutil.TimeoutExpired: pass
 for p in [root] + root.children(recursive=True):
   try:
     c = p.cmdline(); t = next((a[7:] for a in c if a.startswith('--type=')), 'browser')
@@ -40,8 +44,15 @@ for (let r = 0; r < Number(runs); r++) {
       ...(v.image ? [v.image] : []), '--', ...v.flags], { encoding: 'utf8' });
     const { pids, data } = JSON.parse(out.trim().split('\n').pop());
     const root = String(pids.Browser);
-    await sleep(Number(settle) * 1000);
-    const procs = JSON.parse(execFileSync('python', ['-c', measure, root], { encoding: 'utf8' }));
+    // Waits for the time to settle, and notices if the app ends meanwhile.
+    const started = Date.now();
+    const measured = spawnSync('python', ['-c', measure, root, settle], { encoding: 'utf8' });
+    if (measured.status !== 0) {
+      console.log(v.label, r, `FAILED after ${((Date.now() - started) / 1000).toFixed(0)} s:`, measured.stderr.trim().slice(-200));
+      process.exitCode = 1;
+      continue;
+    }
+    const procs = JSON.parse(measured.stdout);
     execFileSync('taskkill', ['/F', '/T', '/PID', root], { stdio: 'ignore' });
     await sleep(1500);
     const sum = (k) => procs.reduce((a, p) => a + p[k], 0);
@@ -53,7 +64,7 @@ for (let r = 0; r < Number(runs); r++) {
     if (r === 0) console.log('   ', data.highlight?.slice(0, 160));
   }
 }
-console.table(Object.fromEntries(variants.map((v) => [v.label, {
+console.table(Object.fromEntries(variants.filter((v) => all[v.label].length).map((v) => [v.label, {
   'uss MiB': +med(all[v.label].map((x) => x.uss)).toFixed(1),
   'commit MiB': +med(all[v.label].map((x) => x.commit)).toFixed(0),
   'peak commit MiB': +med(all[v.label].map((x) => x.peak)).toFixed(0)

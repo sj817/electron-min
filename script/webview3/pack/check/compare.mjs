@@ -57,6 +57,7 @@ async function run(image, n) {
     JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'scenario.cjs' })
   );
   fs.copyFileSync(path.join(here, 'scenario.cjs'), path.join(wrapper, 'scenario.cjs'));
+  fs.copyFileSync(path.join(here, '../../masscode/loopback.cjs'), path.join(wrapper, 'loopback.cjs'));
   const profile = path.join(dir, 'profile');
   const storagePath = path.join(profile, 'storage');
   fs.mkdirSync(storagePath, { recursive: true });
