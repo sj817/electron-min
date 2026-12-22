@@ -15,6 +15,7 @@
 
 #include "chrome/browser/browser_process.h"
 #include "components/embedder_support/origin_trials/origin_trials_settings_storage.h"
+#include "electron/buildflags/buildflags.h"
 #include "printing/buildflags/buildflags.h"
 #include "services/network/public/cpp/network_quality_tracker.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
@@ -101,10 +102,14 @@ class BrowserProcessImpl : public BrowserProcess {
   printing::BackgroundPrintingManager* background_printing_manager() override;
   activity_reporter::ActivityReporter* activity_reporter() override;
   IntranetRedirectDetector* intranet_redirect_detector() override;
+#if BUILDFLAG(ENABLE_SUPERVISED_USERS)
   supervised_user::DeviceParentalControls& device_parental_controls() override;
+#endif
   DownloadStatusUpdater* download_status_updater() override;
   DownloadRequestLimiter* download_request_limiter() override;
+#if BUILDFLAG(ENABLE_BACKGROUND_MODE)
   BackgroundModeManager* background_mode_manager() override;
+#endif
   StatusTray* status_tray() override;
   safe_browsing::SafeBrowsingService* safe_browsing_service() override;
   subresource_filter::RulesetService* subresource_filter_ruleset_service()
@@ -131,8 +136,10 @@ class BrowserProcessImpl : public BrowserProcess {
       std::unique_ptr<os_crypt_async::KeyProvider> provider) override;
   void CreateDevToolsProtocolHandler() override {}
   void CreateDevToolsAutoOpener() override {}
+#if BUILDFLAG(ENABLE_BACKGROUND_MODE)
   void set_background_mode_manager_for_test(
       std::unique_ptr<BackgroundModeManager> manager) override {}
+#endif
 #if (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX))
   void StartAutoupdateTimer() override {}
 #endif
@@ -146,10 +153,10 @@ class BrowserProcessImpl : public BrowserProcess {
   }
 
  private:
-  void CreateNetworkQualityObserver();
   void CreateOSCryptAsync();
+#if !BUILDFLAG(WEBVIEW3_CORE)
   void CreateMetricsServiceClient();
-  network::NetworkQualityTracker* GetNetworkQualityTracker();
+#endif
 
 #if BUILDFLAG(ENABLE_PRINTING)
   std::unique_ptr<printing::PrintJobManager> print_job_manager_;
@@ -164,13 +171,13 @@ class BrowserProcessImpl : public BrowserProcess {
 
   scoped_refptr<ValueMapPrefStore> in_memory_pref_store_;
   scoped_refptr<electron::ResolveProxyHelper> resolve_proxy_helper_;
-  std::unique_ptr<network::NetworkQualityTracker> network_quality_tracker_;
-  std::unique_ptr<
-      network::NetworkQualityTracker::RTTAndThroughputEstimatesObserver>
-      network_quality_observer_;
+#if BUILDFLAG(ENABLE_SUPERVISED_USERS)
   std::unique_ptr<supervised_user::DeviceParentalControls>
       device_parental_controls_;
+#endif
+#if !BUILDFLAG(WEBVIEW3_CORE)
   std::unique_ptr<metrics::MetricsServiceClient> metrics_service_client_;
+#endif
 
   std::unique_ptr<os_crypt_async::OSCryptAsync> os_crypt_async_;
 };

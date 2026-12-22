@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: make Skottie and WebDriver BiDi optional for embedders
+
+Windows WebView3 runtime source slice.
+
+diff --git a/skia/features.gni b/skia/features.gni
+--- a/skia/features.gni
++++ b/skia/features.gni
+@@ -31,7 +31,9 @@
+ 
+ # Skottie is not used on Android or CastOS. To keep binary size small the
+ # skottie library is excluded from the binary.
+-skia_support_skottie = !is_android && !is_castos
++declare_args() {
++  skia_support_skottie = !is_android && !is_castos
++}
+ 
+ # Skia needs XMP support for gainmap HDR image decoding in blink.
+ skia_support_xmp = use_blink
+diff --git a/components/bidi_mapper/buildflags.gni b/components/bidi_mapper/buildflags.gni
+--- a/components/bidi_mapper/buildflags.gni
++++ b/components/bidi_mapper/buildflags.gni
+@@ -2,7 +2,9 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-# Enables the bundled WebDriver BiDi mapper and its host. Derived from the
+-# target OS (not overridable) so BUILDFLAG(ENABLE_BIDI_MAPPER) stays aligned
++# Enables the bundled WebDriver BiDi mapper and its host. Defaults to the
++# target OS so BUILDFLAG(ENABLE_BIDI_MAPPER) stays aligned
+ # with desktop platform lists (e.g. extension feature definitions).
+-enable_bidi_mapper = !is_android && !is_ios && !is_fuchsia
++declare_args() {
++  enable_bidi_mapper = !is_android && !is_ios && !is_fuchsia
++}

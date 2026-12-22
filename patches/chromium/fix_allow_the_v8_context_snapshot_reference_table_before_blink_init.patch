@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: fix: allow the v8 context snapshot reference table before Blink init
+
+With --single-process an embedder whose browser process creates a V8
+isolate first (Electron) must create it from the v8 context snapshot with
+Blink's external reference table: V8 keeps one read-only heap per process
+and the first isolate builds it. That happens before Blink is initialized,
+so GetReferenceTable() must not need Platform::Current() or Partitions.
+
+diff --git a/third_party/blink/renderer/bindings/modules/v8/v8_context_snapshot_impl.cc b/third_party/blink/renderer/bindings/modules/v8/v8_context_snapshot_impl.cc
+index 48f805f2bd..ec269909ca 100644
+--- a/third_party/blink/renderer/bindings/modules/v8/v8_context_snapshot_impl.cc
++++ b/third_party/blink/renderer/bindings/modules/v8/v8_context_snapshot_impl.cc
+@@ -36,7 +36,10 @@ namespace {
+ 
+ bool IsUsingContextSnapshot() {
+ #if BUILDFLAG(USE_V8_CONTEXT_SNAPSHOT)
+-  if (Platform::Current()->IsTakingV8ContextSnapshot() ||
++  // Platform may not exist yet: an embedder running the renderer in its own
++  // process (--single-process) asks for the reference table before Blink is
++  // initialized.
++  if ((Platform::Current() && Platform::Current()->IsTakingV8ContextSnapshot()) ||
+       gin::GetLoadedSnapshotFileType() ==
+           gin::V8SnapshotFileType::kWithAdditionalContext) {
+     return true;
+@@ -451,7 +454,6 @@ v8::StartupData V8ContextSnapshotImpl::TakeSnapshot(v8::Isolate* isolate) {
+ }
+ 
+ const intptr_t* V8ContextSnapshotImpl::GetReferenceTable() {
+-  DCHECK(IsMainThread());
+ 
+   if (!IsUsingContextSnapshot()) {
+     return nullptr;
+@@ -481,8 +483,9 @@ const intptr_t* V8ContextSnapshotImpl::GetReferenceTable() {
+   for (const auto& table : tables) {
+     size_bytes += table.size_bytes();
+   }
+-  intptr_t* unified_table = static_cast<intptr_t*>(Partitions::FastMalloc(
+-      size_bytes, "V8ContextSnapshotImpl::GetReferenceTable"));
++  // Not Partitions::FastMalloc(): this may run before Blink is initialized.
++  // Allocated once and never freed, like the static it is cached in.
++  intptr_t* unified_table = new intptr_t[size_bytes / sizeof(intptr_t)];
+   // SAFETY: `Partitions::FastMalloc` ensures `unified_table` points to
+   // `size_bytes` bytes. We divide by the sizeof `intptr_t` to get the
+   // number of elements.

@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: pack cold Node builtin sources in Windows WebView3
+
+Use Brotli for a small set of cold modules. Preserve external reference
+identity. The code units are unpacked on demand and may be dropped while idle.
+
+diff --git a/src/node_packed_builtin.h b/src/node_packed_builtin.h
+new file mode 100644
+--- /dev/null
++++ b/src/node_packed_builtin.h
+@@ -0,0 +1,102 @@
++// WebView3 Windows: unpack cold Node sources on demand, once across all V8
++// isolates, and drop them again while the process is idle.
++#ifndef SRC_NODE_PACKED_BUILTIN_H_
++#define SRC_NODE_PACKED_BUILTIN_H_
++
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <type_traits>
++#include <utility>
++#include "brotli/decode.h"
++#include "node.h"
++
++namespace node::builtins {
++
++// Intrusive list of the packed sources, all of which are static objects.
++class PackedBuiltinBase {
++ public:
++  static void EvictAll() {
++    for (PackedBuiltinBase* p = head_; p != nullptr; p = p->next_) p->Evict();
++  }
++
++ protected:
++  PackedBuiltinBase() : next_(head_) { head_ = this; }
++  virtual ~PackedBuiltinBase() = default;
++  virtual void Evict() = 0;
++
++ private:
++  static inline PackedBuiltinBase* head_ = nullptr;
++  PackedBuiltinBase* const next_;
++};
++
++// V8 snapshots register the resource object, not a temporary byte buffer, so
++// the object keeps its address, character width and lifetime. The bytes do not:
++// the resource is not cacheable, which makes V8 ask for data() on every use and
++// hold Lock() while it needs a stable pointer (as Blink's parkable strings do).
++template <class Base>
++class PackedBuiltin final : public Base, public PackedBuiltinBase {
++  using Pointer = decltype(std::declval<const Base&>().data());
++  using Char = std::remove_cv_t<std::remove_pointer_t<Pointer>>;
++
++ public:
++  PackedBuiltin(const uint8_t* packed, size_t packed_size, size_t count)
++      : Base(nullptr, count, nullptr),
++        packed_(packed),
++        packed_size_(packed_size) {}
++
++  bool IsCacheable() const override { return false; }
++
++  void Lock() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    ++locks_;
++  }
++
++  void Unlock() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    --locks_;
++  }
++
++  Pointer data() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    if (!data_) {
++      // Handed out recently enough to still be here.
++      data_ = std::move(retired_);
++    }
++    if (!data_) {
++      const size_t count = this->length();
++      const size_t bytes = count * sizeof(Char);
++      auto buffer = std::make_unique_for_overwrite<Char[]>(count);
++      size_t written = bytes;
++      if (BrotliDecoderDecompress(packed_size_,
++                                  packed_,
++                                  &written,
++                                  reinterpret_cast<uint8_t*>(buffer.get())) !=
++              BROTLI_DECODER_RESULT_SUCCESS ||
++          written != bytes) {
++        std::abort();
++      }
++      data_ = std::move(buffer);
++    }
++    return data_.get();
++  }
++
++ private:
++  // Two steps, so that a worker thread that read data() without Lock() for a
++  // short copy has a full idle interval to finish.
++  void Evict() override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    if (locks_ != 0) return;
++    retired_ = std::move(data_);
++  }
++
++  const uint8_t* const packed_;
++  const size_t packed_size_;
++  mutable std::mutex mutex_;
++  mutable int locks_ = 0;
++  mutable std::unique_ptr<Char[]> data_;
++  mutable std::unique_ptr<Char[]> retired_;
++};
++
++}  // namespace node::builtins
++#endif  // SRC_NODE_PACKED_BUILTIN_H_
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -9,6 +9,9 @@
+ #include <string>
+ #include <string_view>
+ #include <vector>
++#if defined(WEBVIEW3_COMPRESS_BUILTINS)
++#include "brotli/encode.h"
++#endif
+ #include "builtin_info.h"
+ #include "embedded_data.h"
+ #include "executable_wrapper.h"
+@@ -172,7 +175,11 @@
+   return buf;
+ }
+ 
+-const char* kTemplate = R"(
++const char* kTemplate =
++#if defined(WEBVIEW3_COMPRESS_BUILTINS)
++    "#include \"node_packed_builtin.h\"\n"
++#endif
++    R"(
+ #include "env-inl.h"
+ #include "node_builtins.h"
+ #include "node_external_reference.h"
+@@ -491,6 +498,57 @@
+   kLatin1,  // Code points are all within 0-255
+   kTwoByte,
+ };
++#if defined(WEBVIEW3_COMPRESS_BUILTINS)
++// Preserve the exact js2c representation, including Latin-1 and UTF-16.
++// Keep the bootstrap set and Electron's own --only-js bundles directly mapped.
++bool CompressBuiltin(std::string_view name) {
++  return !only_js &&
++         (name == "internal_deps_amaro_dist_internal" ||
++          name == "internal_deps_acorn_acorn_dist_acorn" ||
++          name == "internal_deps_minimatch_index" ||
++          name == "internal_deps_undici_undici" ||
++          name == "internal_http2_core" ||
++          name == "internal_quic_quic" ||
++          name == "internal_webstreams_readablestream");
++}
++
++template <typename T>
++Fragment PackedDefinition(const std::vector<char>& code,
++                          const std::string& var,
++                          size_t count,
++                          const char* resource_type) {
++  std::vector<char16_t> utf16;
++  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(code.data());
++  if constexpr (sizeof(T) == 2) {
++    utf16.resize(count);
++    if (simdutf::convert_utf8_to_utf16(code.data(), code.size(), utf16.data()) !=
++        count) {
++      return {};
++    }
++    bytes = reinterpret_cast<const uint8_t*>(utf16.data());
++  }
++  const size_t size = count * sizeof(T);
++  size_t packed_size = BrotliEncoderMaxCompressedSize(size);
++  std::vector<uint8_t> packed(packed_size);
++  if (!BrotliEncoderCompress(6, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC,
++                             size, bytes, &packed_size, packed.data()) ||
++      packed_size + 1024 >= size) {
++    return {};
++  }
++  std::string out = "static const uint8_t " + var + "_br[] = {\n";
++  out.reserve(packed_size * 4 + 512);
++  for (size_t i = 0; i < packed_size; ++i) {
++    out.append(GetCode(packed[i]));
++    if (i % 32 == 31) out.push_back('\n');
++  }
++  out += "\n};\nstatic PackedBuiltin<";
++  out += resource_type;
++  out += "> " + var + "_resource(" + var + "_br, sizeof(" + var +
++         "_br), " + std::to_string(count) + ");\n";
++  return Fragment(out.begin(), out.end());
++}
++#endif
++
+ template <typename T>
+ Fragment GetDefinitionImpl(const std::vector<char>& code,
+                            const std::string& var,
+@@ -505,6 +563,13 @@
+   constexpr const char* resource_type = is_two_byte
+                                             ? "StaticExternalTwoByteResource"
+                                             : "StaticExternalOneByteResource";
++
++#if defined(WEBVIEW3_COMPRESS_BUILTINS)
++  if (CompressBuiltin(var)) {
++    auto packed = PackedDefinition<T>(code, var, count, resource_type);
++    if (!packed.empty()) return packed;
++  }
++#endif
+ 
+ #ifdef NODE_JS2C_USE_STRING_LITERALS
+   const char* literal_def_template = string_literal_def_template;
+diff --git a/unofficial.gni b/unofficial.gni
+--- a/unofficial.gni
++++ b/unofficial.gni
+@@ -3,6 +3,7 @@
+ # Please take a look at node.gyp if you are making changes to build system.
+ 
+ import("node.gni")
++import("//electron/buildflags/buildflags.gni")
+ import("$node_v8_path/gni/snapshot_toolchain.gni")
+ import("$node_v8_path/gni/v8.gni")
+ 
+@@ -567,6 +568,11 @@
+     ]
+     configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+ 
++    if (is_win && webview3_core) {
++      defines += [ "WEBVIEW3_COMPRESS_BUILTINS" ]
++      deps += [ "//third_party/brotli:enc" ]
++    }
++
+     if (!is_win) {
+       defines += [ "NODE_JS2C_USE_STRING_LITERALS" ]
+     }

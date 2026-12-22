@@ -1,0 +1,660 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: content: drop background, MIDI, gamepad and recognizer implementations
+
+Windows WebView3 runtime source slice.
+
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -22,15 +22,12 @@
+ #include "components/optimization_guide/public/mojom/model_broker.mojom.h"
+ #include "components/viz/host/gpu_client.h"
+ #include "components/vrp_flags/buildflags.h"
+-#include "content/browser/background_fetch/background_fetch_service_impl.h"
+ #include "content/browser/bad_message.h"
+ #include "content/browser/bluetooth/web_bluetooth_service_impl.h"
+ #include "content/browser/browser_context_impl.h"
+ #include "content/browser/browser_main_loop.h"
+ #include "content/browser/connection_allowlist_utils.h"
+ #include "content/browser/contacts/contacts_manager_impl.h"
+-#include "content/browser/content_index/content_index_service_impl.h"
+-#include "content/browser/cookie_store/cookie_store_manager.h"
+ #include "content/browser/cross_origin_storage/cross_origin_storage_manager_impl.h"
+ #include "content/browser/declarative_performance_observer/declarative_performance_observer.h"
+ #include "content/browser/device_posture/device_posture_provider_impl.h"
+@@ -51,7 +48,6 @@
+ #include "content/browser/keyboard_lock/keyboard_lock_service_impl.h"
+ #include "content/browser/loader/content_security_notifier.h"
+ #include "content/browser/media/media_web_contents_observer.h"
+-#include "content/browser/media/midi_host.h"
+ #include "content/browser/media/session/media_session_service_impl.h"
+ #include "content/browser/network/reporting_service_proxy.h"
+ #include "content/browser/picture_in_picture/picture_in_picture_service_impl.h"
+@@ -69,7 +65,6 @@
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+ #include "content/browser/service_worker/service_worker_context_core.h"
+ #include "content/browser/service_worker/service_worker_host.h"
+-#include "content/browser/speech/speech_recognition_dispatcher_host.h"
+ #include "content/browser/storage_access/storage_access_handle.h"
+ #include "content/browser/wake_lock/wake_lock_service_impl.h"
+ #include "content/browser/web_contents/file_chooser_impl.h"
+@@ -99,14 +94,12 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/url_constants.h"
+-#include "device/gamepad/gamepad_haptics_manager.h"
+-#include "device/gamepad/gamepad_monitor.h"
+ #include "device/gamepad/public/mojom/gamepad.mojom.h"
+ #include "device/vr/buildflags/buildflags.h"
+ #include "device/vr/public/mojom/vr_service.mojom.h"
+ #include "media/capture/mojom/image_capture.mojom.h"
+ #include "media/capture/mojom/video_capture.mojom.h"
+-#include "media/midi/midi_service.h"
++#include "media/midi/midi_service.mojom.h"
+ #include "media/mojo/mojom/interface_factory.mojom.h"
+ #include "media/mojo/mojom/key_system_support.mojom.h"
+ #include "media/mojo/mojom/media_metrics_provider.mojom.h"
+@@ -1049,60 +1042,6 @@
+   (RenderFrameHostImpl::From(host)->*Method)(std::move(receiver));
+ }
+ 
+-void BindMidiSessionProvider(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<midi::mojom::MidiSessionProvider> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-
+-  if (!host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kMidiFeature)) {
+-    if (base::FeatureList::IsEnabled(
+-            features::kMidiPermissionsPolicyBadMessage)) {
+-      bad_message::ReceivedBadMessage(
+-          host->GetProcess(),
+-          bad_message::BadMessageReason::
+-              BIBI_BIND_MIDI_SESSION_PROVIDER_BLOCKED_BY_PERMISSIONS_POLICY);
+-    }
+-    return;
+-  }
+-
+-  BrowserContext* browser_context = host->GetBrowserContext();
+-  PermissionController* permission_controller =
+-      browser_context->GetPermissionController();
+-
+-  auto midi_descriptor =
+-      PermissionDescriptorUtil::CreatePermissionDescriptorForPermissionType(
+-          blink::PermissionType::MIDI);
+-  const blink::mojom::PermissionStatus midi_status =
+-      permission_controller->GetPermissionStatusForCurrentDocument(
+-          midi_descriptor, host);
+-  if (midi_status == blink::mojom::PermissionStatus::GRANTED) {
+-    ChildProcessSecurityPolicyImpl::GetInstance()->GrantSendMidiMessage(
+-        host->GetProcess()->GetID().GetUnsafeValue());
+-  }
+-
+-  auto midi_sysex_descriptor =
+-      PermissionDescriptorUtil::CreatePermissionDescriptorForPermissionType(
+-          blink::PermissionType::MIDI_SYSEX);
+-  const blink::mojom::PermissionStatus midi_sysex_status =
+-      permission_controller->GetPermissionStatusForCurrentDocument(
+-          midi_sysex_descriptor, host);
+-  if (midi_sysex_status == blink::mojom::PermissionStatus::GRANTED) {
+-    ChildProcessSecurityPolicyImpl::GetInstance()->GrantSendMidiSysExMessage(
+-        host->GetProcess()->GetID().GetUnsafeValue());
+-  }
+-
+-  if (BrowserMainLoop::GetInstance()) {
+-    GetIOThreadTaskRunner({})->PostTask(
+-        FROM_HERE,
+-        base::BindOnce(&MidiHost::BindReceiver, host->GetProcess()->GetID(),
+-                       host->GetWeakDocumentPtr(), midi_status,
+-                       midi_sysex_status,
+-                       BrowserMainLoop::GetInstance()->midi_service(),
+-                       std::move(receiver)));
+-  }
+-}
+-
+ }  // namespace
+ 
+ // Documents/frames
+@@ -1214,22 +1153,8 @@
+         &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetFontAccessManager>);
+   }
+ 
+-  map->Add<device::mojom::GamepadHapticsManager>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<device::mojom::GamepadHapticsManager> receiver) {
+-        if (!host->IsFeatureEnabled(
+-                network::mojom::PermissionsPolicyFeature::kGamepad)) {
+-          if (base::FeatureList::IsEnabled(
+-                  features::kEnforceGamepadPermissionsPolicy)) {
+-            bad_message::ReceivedBadMessage(
+-                host->GetProcess(),
+-                bad_message::BadMessageReason::
+-                    BIBI_BIND_GAMEPAD_HAPTICS_MANAGER_BLOCKED_BY_PERMISSIONS_POLICY);
+-            return;
+-          }
+-        }
+-        device::GamepadHapticsManager::Create(host, std::move(receiver));
+-      }));
++  map->Add<device::mojom::GamepadHapticsManager>(
++      &EmptyBinderForFrame<device::mojom::GamepadHapticsManager>);
+ 
+   map->Add<blink::mojom::GeolocationService>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetGeolocationService>);
+@@ -1242,11 +1167,8 @@
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::CreateMdnsResponder>);
+ #endif  // BUILDFLAG(ENABLE_MDNS)
+ 
+-  // BrowserMainLoop::GetInstance() may be null on unit tests.
+-  if (BrowserMainLoop::GetInstance()) {
+-    map->Add<midi::mojom::MidiSessionProvider>(
+-        base::BindRepeating(&BindMidiSessionProvider));
+-  }
++  map->Add<midi::mojom::MidiSessionProvider>(
++      &EmptyBinderForFrame<midi::mojom::MidiSessionProvider>);
+ 
+   map->Add<media::mojom::MediaPlayerObserverClient>(
+       &BindMediaPlayerObserverClientHandler);
+@@ -1281,9 +1203,7 @@
+   map->Add<blink::mojom::SharedWorkerConnector>(&BindSharedWorkerConnector);
+ 
+   map->Add<media::mojom::SpeechRecognizer>(
+-      base::BindRepeating(&SpeechRecognitionDispatcherHost::Create,
+-                          host->GetGlobalId()),
+-      GetIOThreadTaskRunner({}));
++      &EmptyBinderForFrame<media::mojom::SpeechRecognizer>);
+ 
+   map->Add<blink::mojom::SpeechSynthesis>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetSpeechSynthesis>);
+@@ -1319,28 +1239,14 @@
+       base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+ 
+-  map->Add<device::mojom::GamepadMonitor>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<device::mojom::GamepadMonitor> receiver) {
+-        if (!host->IsFeatureEnabled(
+-                network::mojom::PermissionsPolicyFeature::kGamepad)) {
+-          if (base::FeatureList::IsEnabled(
+-                  features::kEnforceGamepadPermissionsPolicy)) {
+-            bad_message::ReceivedBadMessage(
+-                host->GetProcess(),
+-                bad_message::BadMessageReason::
+-                    BIBI_BIND_GAMEPAD_MONITOR_BLOCKED_BY_PERMISSIONS_POLICY);
+-            return;
+-          }
+-        }
+-        device::GamepadMonitor::Create(host, std::move(receiver));
+-      }));
++  map->Add<device::mojom::GamepadMonitor>(
++      &EmptyBinderForFrame<device::mojom::GamepadMonitor>);
+ 
+   map->Add<blink::mojom::WebSensorProvider>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetSensorProvider>);
+ 
+   map->Add<payments::mojom::PaymentManager>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::CreatePaymentManager>);
++      &EmptyBinderForFrame<payments::mojom::PaymentManager>);
+ 
+   map->Add<handwriting::mojom::HandwritingRecognitionService>(
+       &CreateHandwritingRecognitionService);
+@@ -1357,7 +1263,7 @@
+       &WebBluetoothServiceImpl::BindIfAllowed);
+ 
+   map->Add<blink::mojom::PushMessaging>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetPushMessaging>);
++      &EmptyBinderForFrame<blink::mojom::PushMessaging>);
+ 
+   map->Add<blink::mojom::WebTransportConnector>(
+       &BindRenderFrameHostImpl<
+@@ -1445,21 +1351,11 @@
+           &RenderFrameHostImpl::BindMediaRemoterFactoryReceiver>);
+ #endif
+ 
+-  map->Add<blink::mojom::OneShotBackgroundSyncService>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
+-             receiver) {
+-        host->GetProcess()->CreateOneShotSyncService(host->GetStorageKey(),
+-                                                     std::move(receiver));
+-      }));
+-
+-  map->Add<blink::mojom::PeriodicBackgroundSyncService>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
+-             receiver) {
+-        host->GetProcess()->CreatePeriodicSyncService(host->GetStorageKey(),
+-                                                      std::move(receiver));
+-      }));
++  map->Add<blink::mojom::OneShotBackgroundSyncService>(
++      &EmptyBinderForFrame<blink::mojom::OneShotBackgroundSyncService>);
++
++  map->Add<blink::mojom::PeriodicBackgroundSyncService>(
++      &EmptyBinderForFrame<blink::mojom::PeriodicBackgroundSyncService>);
+ 
+   map->Add<media::mojom::VideoDecodePerfHistory>(base::BindRepeating(
+       [](RenderFrameHost* host,
+@@ -1569,15 +1465,15 @@
+       &BindLanguageDetectionDriverForFrame);
+ 
+   map->Add<blink::mojom::BackgroundFetchService>(
+-      &BackgroundFetchServiceImpl::CreateForFrame);
++      &EmptyBinderForFrame<blink::mojom::BackgroundFetchService>);
+   map->Add<device::mojom::BatteryMonitor>(&BindBatteryMonitor);
+   map->Add<blink::mojom::ColorChooserFactory>(&BindColorChooserFactoryForFrame);
+   map->Add<blink::mojom::EyeDropperChooser>(&EyeDropperChooserImpl::Create);
+   map->Add<device::mojom::HapticsService>(&HapticsServiceImpl::Create);
+   map->Add<blink::mojom::CookieStore>(
+-      &CookieStoreManager::BindReceiverForFrame);
++      &EmptyBinderForFrame<blink::mojom::CookieStore>);
+   map->Add<blink::mojom::ContentIndexService>(
+-      &ContentIndexServiceImpl::CreateForFrame);
++      &EmptyBinderForFrame<blink::mojom::ContentIndexService>);
+   map->Add<blink::mojom::KeyboardLockService>(
+       &KeyboardLockServiceImpl::CreateMojoService);
+   map->Add<blink::mojom::MediaSessionService>(&MediaSessionServiceImpl::Create);
+@@ -1803,11 +1699,9 @@
+       base::FeatureList::IsEnabled(
+           blink::features::kServiceWorkerBackgroundSyncInDedicatedWorker)) {
+     map->Add<blink::mojom::OneShotBackgroundSyncService>(
+-        BindWorkerReceiverForStorageKey(
+-            &RenderProcessHostImpl::CreateOneShotSyncService, host));
++        +[](mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>) {});
+     map->Add<blink::mojom::PeriodicBackgroundSyncService>(
+-        BindWorkerReceiverForStorageKey(
+-            &RenderProcessHostImpl::CreatePeriodicSyncService, host));
++        +[](mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>) {});
+   }
+   map->Add<blink::mojom::NotificationService>(BindNotificationService(
+       host->GetAncestorRenderFrameHostId(),
+@@ -1831,8 +1725,8 @@
+     DedicatedWorkerHost* host,
+     mojo::BinderMapWithContext<const url::Origin&>* map) {
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(BindWorkerReceiverForOrigin(
+-      &RenderProcessHostImpl::CreatePaymentManagerForOrigin, host));
++  map->Add<payments::mojom::PaymentManager>(
++      +[](const url::Origin&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+   map->Add<blink::mojom::FileBackedBlobFactory>(BindWorkerReceiverForOrigin(
+@@ -1968,8 +1862,8 @@
+     SharedWorkerHost* host,
+     mojo::BinderMapWithContext<const url::Origin&>* map) {
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(BindWorkerReceiverForOrigin(
+-      &RenderProcessHostImpl::CreatePaymentManagerForOrigin, host));
++  map->Add<payments::mojom::PaymentManager>(
++      +[](const url::Origin&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+   map->Add<blink::mojom::FileBackedBlobFactory>(BindWorkerReceiverForOrigin(
+@@ -2083,32 +1977,26 @@
+     mojo::BinderMapWithContext<const ServiceWorkerVersionBaseInfo&>* map) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+ 
+-  // static binders
+-  // Use a task runner if ServiceWorkerHost lives on the IO thread, as
+-  // CreateForWorker() needs to be called on the UI thread.
+   map->Add<blink::mojom::BackgroundFetchService>(
+-      base::BindRepeating(&BackgroundFetchServiceImpl::CreateForWorker,
+-                          host->GetNetworkIsolationKey()));
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::BackgroundFetchService>) {});
+   map->Add<blink::mojom::ContentIndexService>(
+-      &ContentIndexServiceImpl::CreateForWorker);
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::ContentIndexService>) {});
+   map->Add<blink::mojom::CookieStore>(
+-      &CookieStoreManager::BindReceiverForWorker);
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::CookieStore>) {});
+ 
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(BindServiceWorkerReceiverForOrigin(
+-      &RenderProcessHostImpl::CreatePaymentManagerForOrigin, host));
++  map->Add<payments::mojom::PaymentManager>(
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindServiceWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+ 
+   // RenderProcessHost binders taking a storage key
+   map->Add<blink::mojom::OneShotBackgroundSyncService>(
+-      BindServiceWorkerReceiverForStorageKey(
+-          &RenderProcessHostImpl::CreateOneShotSyncService, host));
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>) {});
+   map->Add<blink::mojom::PeriodicBackgroundSyncService>(
+-      BindServiceWorkerReceiverForStorageKey(
+-          &RenderProcessHostImpl::CreatePeriodicSyncService, host));
+-  map->Add<blink::mojom::PushMessaging>(BindServiceWorkerReceiverForStorageKey(
+-      &RenderProcessHostImpl::BindPushMessaging, host));
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>) {});
++  map->Add<blink::mojom::PushMessaging>(
++      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::PushMessaging>) {});
+   map->Add<blink::mojom::IDBFactory>(
+       BindServiceWorkerReceiverForStorageKeyAndBucketContext(
+           &RenderProcessHostImpl::BindIndexedDB, host));
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -107,7 +107,6 @@
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+ #include "content/browser/service_host/utility_process_host.h"
+ #include "content/browser/sms/sms_provider.h"
+-#include "content/browser/speech/speech_recognition_manager_impl.h"
+ #include "content/browser/speech/tts_controller_impl.h"
+ #include "content/browser/startup_data_impl.h"
+ #include "content/browser/startup_task_runner.h"
+@@ -142,12 +141,10 @@
+ #include "content/public/common/zygote/zygote_buildflags.h"
+ #include "crypto/crypto_buildflags.h"
+ #include "device/fido/hid/fido_hid_discovery.h"
+-#include "device/gamepad/gamepad_service.h"
+ #include "media/audio/audio_manager.h"
+ #include "media/audio/audio_system.h"
+ #include "media/audio/audio_thread_impl.h"
+ #include "media/media_buildflags.h"
+-#include "media/midi/midi_service.h"
+ #include "media/mojo/buildflags.h"
+ #include "mojo/core/embedder/embedder.h"
+ #include "mojo/core/embedder/scoped_ipc_support.h"
+@@ -1315,19 +1312,6 @@
+     parts_->PostMainMessageLoopRun();
+   }
+ 
+-  // Request shutdown to clean up allocated resources on the IO thread.
+-  if (midi_service_) {
+-    TRACE_EVENT0("shutdown", "BrowserMainLoop::Subsystem:MidiService");
+-    midi_service_->Shutdown();
+-  }
+-
+-  {
+-    TRACE_EVENT0("shutdown",
+-                 "BrowserMainLoop::Subsystem:SpeechRecognitionManager");
+-    io_thread_->task_runner()->DeleteSoon(
+-        FROM_HERE, speech_recognition_manager_.release());
+-  }
+-
+   TtsControllerImpl::GetInstance()->Shutdown();
+ 
+   memory_pressure_monitor_.reset();
+@@ -1421,13 +1405,6 @@
+     if (BrowserGpuChannelHostFactory::instance()) {
+       BrowserGpuChannelHostFactory::Terminate();
+     }
+-  }
+-
+-  // Must happen after the I/O thread is shutdown since this class lives on the
+-  // I/O thread and isn't threadsafe.
+-  {
+-    TRACE_EVENT0("shutdown", "BrowserMainLoop::Subsystem:GamepadService");
+-    device::GamepadService::GetInstance()->Terminate();
+   }
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -1566,14 +1543,7 @@
+   }
+ 
+   {
+-    TRACE_EVENT0("startup", "PostCreateThreads::Subsystem:MidiService");
+-    midi_service_ = std::make_unique<midi::MidiService>();
+-  }
+-
+-  {
+     TRACE_EVENT0("startup", "PostCreateThreads::Subsystem:Devices");
+-    device::GamepadService::GetInstance()->StartUp(
+-        base::BindRepeating(&BindHidManager));
+ #if !BUILDFLAG(IS_ANDROID)
+     device::FidoHidDiscovery::SetHidManagerBinder(
+         base::BindRepeating(&BindHidManager));
+@@ -1603,13 +1573,6 @@
+ 
+     media_stream_manager_ =
+         std::make_unique<MediaStreamManager>(audio_system_.get());
+-  }
+-
+-  {
+-    TRACE_EVENT0("startup",
+-                 "BrowserMainLoop::PostCreateThreads:InitSpeechRecognition");
+-    speech_recognition_manager_.reset(new SpeechRecognitionManagerImpl(
+-        audio_system_.get(), media_stream_manager_.get()));
+   }
+ 
+   {
+diff --git a/content/browser/browser_main_loop.h b/content/browser/browser_main_loop.h
+--- a/content/browser/browser_main_loop.h
++++ b/content/browser/browser_main_loop.h
+@@ -62,10 +62,6 @@
+ class MultiSourceMemoryPressureMonitor;
+ }
+ 
+-namespace midi {
+-class MidiService;
+-}  // namespace midi
+-
+ namespace mojo {
+ namespace core {
+ class ScopedIPCSupport;
+@@ -91,7 +87,6 @@
+ class SaveFileManager;
+ class ScreenlockMonitor;
+ class SmsProvider;
+-class SpeechRecognitionManagerImpl;
+ class StartupTaskRunner;
+ class BackgroundTracingManagerImpl;
+ class TracingControllerImpl;
+@@ -194,8 +189,6 @@
+     return network_change_notifier_.get();
+   }
+ #endif
+-
+-  midi::MidiService* midi_service() const { return midi_service_.get(); }
+ 
+   // Returns the task runner for tasks that are critical to producing a new
+   // CompositorFrame on resize. On Mac this will be the task runner provided by
+@@ -366,11 +359,6 @@
+ 
+   std::unique_ptr<media::AudioSystem> audio_system_;
+ 
+-  std::unique_ptr<midi::MidiService> midi_service_;
+-
+-  // Must be deleted on the IO thread.
+-  std::unique_ptr<SpeechRecognitionManagerImpl> speech_recognition_manager_;
+-
+ #if BUILDFLAG(IS_WIN)
+   std::unique_ptr<media::SystemMessageWindowWin> system_message_window_;
+ #elif (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && defined(USE_UDEV)
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -184,7 +184,6 @@
+     "//components/network_session_configurator/browser",
+     "//components/offline_pages/buildflags",
+     "//components/offline_pages/core/request_header",
+-    "//components/optimization_guide/core",
+     "//components/optimization_guide/public/mojom",
+     "//components/payments/content/icon",
+     "//components/payments/mojom",
+@@ -253,7 +252,7 @@
+     "//device/bluetooth",
+     "//device/bluetooth/public/cpp",
+     "//device/fido",
+-    "//device/gamepad",
++    "//device/gamepad/public/mojom",
+     "//device/vr/public/mojom:isolated_xr_service",
+     "//google_apis",
+     "//gpu/command_buffer/client:gles2_implementation",
+@@ -265,7 +264,6 @@
+     "//media:media_buildflags",
+     "//media/capture",
+     "//media/capture:capture_switches",
+-    "//media/midi",
+     "//media/midi:mojo",
+     "//media/mojo:buildflags",
+     "//media/mojo/clients",
+@@ -514,63 +512,34 @@
+     "ai/echo_ai_writer.cc",
+     "ai/echo_ai_writer.h",
+     "audio/audio_service.cc",
+-    "background_fetch/background_fetch_context.cc",
+     "background_fetch/background_fetch_context.h",
+-    "background_fetch/background_fetch_cross_origin_filter.cc",
+     "background_fetch/background_fetch_cross_origin_filter.h",
+-    "background_fetch/background_fetch_data_manager.cc",
+     "background_fetch/background_fetch_data_manager.h",
+-    "background_fetch/background_fetch_delegate_proxy.cc",
+     "background_fetch/background_fetch_delegate_proxy.h",
+-    "background_fetch/background_fetch_event_dispatcher.cc",
+     "background_fetch/background_fetch_event_dispatcher.h",
+-    "background_fetch/background_fetch_job_controller.cc",
+     "background_fetch/background_fetch_job_controller.h",
+-    "background_fetch/background_fetch_metrics.cc",
+     "background_fetch/background_fetch_metrics.h",
+-    "background_fetch/background_fetch_registration_id.cc",
+     "background_fetch/background_fetch_registration_id.h",
+-    "background_fetch/background_fetch_registration_notifier.cc",
+     "background_fetch/background_fetch_registration_notifier.h",
+-    "background_fetch/background_fetch_registration_service_impl.cc",
+     "background_fetch/background_fetch_registration_service_impl.h",
+-    "background_fetch/background_fetch_request_info.cc",
+     "background_fetch/background_fetch_request_info.h",
+-    "background_fetch/background_fetch_request_match_params.cc",
+     "background_fetch/background_fetch_request_match_params.h",
+-    "background_fetch/background_fetch_scheduler.cc",
+     "background_fetch/background_fetch_scheduler.h",
+-    "background_fetch/background_fetch_service_impl.cc",
+     "background_fetch/background_fetch_service_impl.h",
+-    "background_fetch/storage/cleanup_task.cc",
+     "background_fetch/storage/cleanup_task.h",
+-    "background_fetch/storage/create_metadata_task.cc",
+     "background_fetch/storage/create_metadata_task.h",
+-    "background_fetch/storage/database_helpers.cc",
+     "background_fetch/storage/database_helpers.h",
+-    "background_fetch/storage/database_task.cc",
+     "background_fetch/storage/database_task.h",
+-    "background_fetch/storage/delete_registration_task.cc",
+     "background_fetch/storage/delete_registration_task.h",
+-    "background_fetch/storage/get_developer_ids_task.cc",
+     "background_fetch/storage/get_developer_ids_task.h",
+-    "background_fetch/storage/get_initialization_data_task.cc",
+     "background_fetch/storage/get_initialization_data_task.h",
+-    "background_fetch/storage/get_metadata_task.cc",
+     "background_fetch/storage/get_metadata_task.h",
+-    "background_fetch/storage/get_registration_task.cc",
+     "background_fetch/storage/get_registration_task.h",
+-    "background_fetch/storage/get_request_body_task.cc",
+     "background_fetch/storage/get_request_body_task.h",
+-    "background_fetch/storage/image_helpers.cc",
+     "background_fetch/storage/image_helpers.h",
+-    "background_fetch/storage/mark_registration_for_deletion_task.cc",
+     "background_fetch/storage/mark_registration_for_deletion_task.h",
+-    "background_fetch/storage/mark_request_complete_task.cc",
+     "background_fetch/storage/mark_request_complete_task.h",
+-    "background_fetch/storage/match_requests_task.cc",
+     "background_fetch/storage/match_requests_task.h",
+-    "background_fetch/storage/start_next_pending_request_task.cc",
+     "background_fetch/storage/start_next_pending_request_task.h",
+     "background_sync/background_sync_context_impl.cc",
+     "background_sync/background_sync_context_impl.h",
+@@ -770,17 +739,11 @@
+     "contacts/contacts_manager_impl.cc",
+     "contacts/contacts_manager_impl.h",
+     "contacts/contacts_provider.h",
+-    "content_index/content_index_context_impl.cc",
+     "content_index/content_index_context_impl.h",
+-    "content_index/content_index_database.cc",
+     "content_index/content_index_database.h",
+-    "content_index/content_index_service_impl.cc",
+     "content_index/content_index_service_impl.h",
+-    "cookie_store/cookie_change_subscription.cc",
+     "cookie_store/cookie_change_subscription.h",
+-    "cookie_store/cookie_store_host.cc",
+     "cookie_store/cookie_store_host.h",
+-    "cookie_store/cookie_store_manager.cc",
+     "cookie_store/cookie_store_manager.h",
+     "cpu_performance/cpu_performance.cc",
+     "cpu_performance/cpu_performance.h",
+@@ -863,7 +826,6 @@
+     "devtools/network_service_devtools_observer.h",
+     "devtools/protocol/audits_handler.cc",
+     "devtools/protocol/audits_handler.h",
+-    "devtools/protocol/background_service_handler.cc",
+     "devtools/protocol/background_service_handler.h",
+     "devtools/protocol/browser_handler.cc",
+     "devtools/protocol/browser_handler.h",
+@@ -1304,8 +1266,6 @@
+     "media/media_stream_web_contents_observer.h",
+     "media/media_web_contents_observer.cc",
+     "media/media_web_contents_observer.h",
+-    "media/midi_host.cc",
+-    "media/midi_host.h",
+     "media/session/audio_focus_delegate.h",
+     "media/session/media_metadata_sanitizer.cc",
+     "media/session/media_metadata_sanitizer.h",
+@@ -1631,9 +1591,7 @@
+     "process_lock_shim.h",
+     "process_reuse_policy.h",
+     "process_visibility_util.cc",
+-    "push_messaging/push_messaging_context.cc",
+     "push_messaging/push_messaging_context.h",
+-    "push_messaging/push_messaging_manager.cc",
+     "push_messaging/push_messaging_manager.h",
+     "push_messaging/push_messaging_router.cc",
+     "push_messaging/push_messaging_router.h",
+@@ -2150,14 +2108,6 @@
+     "sms/user_consent_handler.h",
+     "sms/webotp_service.cc",
+     "sms/webotp_service.h",
+-    "speech/speech_recognition_dispatcher_host.cc",
+-    "speech/speech_recognition_dispatcher_host.h",
+-    "speech/speech_recognition_manager_impl.cc",
+-    "speech/speech_recognition_manager_impl.h",
+-    "speech/speech_recognition_session.cc",
+-    "speech/speech_recognition_session.h",
+-    "speech/speech_recognizer.cc",
+-    "speech/speech_recognizer.h",
+     "speech/speech_synthesis_impl.cc",
+     "speech/speech_synthesis_impl.h",
+     "speech/tts_controller_impl.cc",
+@@ -3362,8 +3312,6 @@
+       "screen_orientation/screen_orientation_delegate_android.h",
+       "sms/sms_provider_gms.cc",
+       "sms/sms_provider_gms.h",
+-      "speech/speech_recognizer_impl_android.cc",
+-      "speech/speech_recognizer_impl_android.h",
+       "speech/tts_android.cc",
+       "speech/tts_android.h",
+       "speech/tts_environment_android_impl.cc",
+@@ -3432,12 +3380,6 @@
+       "network_sandbox.h",
+ 
+       # Most speech code is non-Android.
+-      "speech/network_speech_recognition_engine_impl.cc",
+-      "speech/network_speech_recognition_engine_impl.h",
+-      "speech/speech_recognition_engine.cc",
+-      "speech/speech_recognition_engine.h",
+-      "speech/speech_recognizer_impl.cc",
+-      "speech/speech_recognizer_impl.h",
+       "tracing/tracing_ui.cc",
+       "tracing/tracing_ui.h",
+ 
+@@ -3470,23 +3412,11 @@
+     ]
+ 
+     if (!is_fuchsia) {
+-      sources += [
+-        "speech/on_device_speech_recognition_engine_impl.cc",
+-        "speech/on_device_speech_recognition_engine_impl.h",
+-        "speech/soda_speech_recognition_engine_impl.cc",
+-        "speech/soda_speech_recognition_engine_impl.h",
+-      ]
+-
+       deps += [ "//media/mojo/mojom:web_speech_recognition" ]
+     }
+ 
+     deps += [
+       "//components/device_event_log",
+-      "//components/password_manager/core/common",
+-      "//components/soda",
+-      "//components/soda:constants",
+-      "//components/soda:utils",
+-      "//components/speech",
+       "//components/vector_icons",
+       "//components/webauthn/json",
+       "//content/browser/tracing:resources",

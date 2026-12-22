@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: perf: discard bytecode of evaluated module top-level code
+
+A module's top-level code is a generator that runs exactly once, and
+bytecode flushing skips resumable functions, so an evaluated module kept
+its top-level bytecode and constant pool for its whole lifetime. Bundled
+front ends inline large literals there (JSON.parse("...") grammars in
+massCode: 3.6 MiB). Discard it like the flusher would when the module
+reaches kEvaluated, unless flushing is disabled or a debugger is active.
+
+diff --git a/src/objects/source-text-module.cc b/src/objects/source-text-module.cc
+index ceaa56a8..46fbe836 100644
+--- a/src/objects/source-text-module.cc
++++ b/src/objects/source-text-module.cc
+@@ -8,6 +8,8 @@
+ #include "src/ast/modules.h"
+ #include "src/builtins/accessors.h"
+ #include "src/common/assert-scope.h"
++#include "src/debug/debug.h"
++#include "src/objects/js-function-inl.h"
+ #include "src/objects/js-generator-inl.h"
+ #include "src/objects/module-inl.h"
+ #include "src/objects/objects-inl.h"
+@@ -671,6 +673,29 @@ bool SourceTextModule::TransitionComponentToLinked(
+   return true;
+ }
+ 
++
++// A module's top-level code is a generator that runs exactly once. Bytecode
++// flushing never collects it (resumable functions are excluded), so after
++// evaluation its bytecode and constant pool -- often large literals such as
++// JSON.parse("...") payloads in bundled code -- would stay alive as long as
++// the module. Discard it as the flusher would once the module is evaluated.
++// static
++void SourceTextModule::DiscardEvaluatedCode(
++    Isolate* isolate, DirectHandle<SourceTextModule> module) {
++  if (!v8_flags.flush_bytecode || isolate->disable_bytecode_flushing() ||
++      isolate->debug()->is_active()) {
++    return;
++  }
++  Tagged<Object> code = module->code();
++  if (!IsJSGeneratorObject(code)) return;
++  DirectHandle<JSFunction> function(Cast<JSGeneratorObject>(code)->function(),
++                                    isolate);
++  DirectHandle<SharedFunctionInfo> shared(function->shared(), isolate);
++  if (!shared->CanDiscardCompiled() || shared->HasDebugInfo(isolate)) return;
++  SharedFunctionInfo::DiscardCompiled(isolate, shared);
++  function->ResetIfCodeFlushed(isolate);
++}
++
+ // https://tc39.es/ecma262/#sec-innermoduleevaluation
+ void SourceTextModule::TransitionComponentAfterEvaluation(
+     DirectHandle<InState<kEvaluating>> module,
+@@ -691,7 +716,8 @@ void SourceTextModule::TransitionComponentAfterEvaluation(
+         if (ancestor->HasAsyncEvaluationOrdinal()) {
+           TransitionStatus<kEvaluatingAsync>(ancestor);
+         } else {
+-          TransitionStatus<kEvaluated>(ancestor);
++          DiscardEvaluatedCode(Isolate::Current(),
++                               TransitionStatus<kEvaluated>(ancestor));
+         }
+       });
+ }
+@@ -992,6 +1018,7 @@ SourceTextModule::TransitionAsyncToEvaluated(
+   module->set_async_evaluation_ordinal(kAsyncEvaluateDidFinish);
+   // 6. (12.c.iii.2.) Set module.[[Status]] to EVALUATED.
+   Handle<InState<kEvaluated>> evaluated = TransitionStatus<kEvaluated>(module);
++  DiscardEvaluatedCode(isolate, evaluated);
+   // 7. (12.c.iii.3.) If module.[[TopLevelCapability]] is not EMPTY, then
+   if (!IsUndefined(evaluated->top_level_capability())) {
+     // a. Assert: module.[[CycleRoot]] and module are the same Module Record.
+diff --git a/src/objects/source-text-module.h b/src/objects/source-text-module.h
+index 0c9d8b30..8f871a05 100644
+--- a/src/objects/source-text-module.h
++++ b/src/objects/source-text-module.h
+@@ -229,6 +229,10 @@ V8_OBJECT class SourceTextModule : public Module {
+   static V8_WARN_UNUSED_RESULT bool TransitionComponentToLinked(
+       Isolate* isolate, DirectHandle<InState<kLinking>> module,
+       ZoneForwardList<Handle<InState<kLinking>>>* stack);
++  // Drops the bytecode of an evaluated module's top-level code (see .cc).
++  static void DiscardEvaluatedCode(Isolate* isolate,
++                                   DirectHandle<SourceTextModule> module);
++
+   static void TransitionComponentAfterEvaluation(
+       DirectHandle<InState<kEvaluating>> module,
+       ZoneForwardList<Handle<InState<kEvaluating>>>* stack);

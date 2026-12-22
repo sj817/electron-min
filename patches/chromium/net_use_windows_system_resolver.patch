@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: net: use the Windows resolver without Chromium DNS transports
+
+Keep system resolution, host caches and network change invalidation. Do not
+create a DoH timer or try to configure a DnsClient that was not built.
+Reject private resolver overrides instead of silently changing their policy.
+
+diff --git a/net/features.gni b/net/features.gni
+--- a/net/features.gni
++++ b/net/features.gni
+@@ -8,6 +8,9 @@
+ import("//extensions/buildflags/buildflags.gni")
+ 
+ declare_args() {
++  # Embedders using only the platform resolver have no built-in DNS client.
++  net_system_dns_only = false
++
+   # Disables support for file URLs.  File URL support requires use of icu.
+   # Cronet does not support file URLs.
+   disable_file_support = is_cronet_build
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -36,7 +36,7 @@
+   import("//build/rust/rust_api_from_cpp.gni")
+ }
+ 
+-enable_built_in_dns = use_blink
++enable_built_in_dns = use_blink && !net_system_dns_only
+ 
+ # TODO(droger): Support client auth on iOS. See http://crbug.com/145954).
+ #
+@@ -81,6 +81,7 @@
+   header = "net_buildflags.h"
+   flags = [
+     "DISABLE_FILE_SUPPORT=$disable_file_support",
++    "NET_SYSTEM_DNS_ONLY=$net_system_dns_only",
+     "ENABLE_MDNS=$enable_mdns",
+     "ENABLE_REPORTING=$enable_reporting",
+     "ENABLE_WEBSOCKETS=$enable_websockets",
+diff --git a/net/dns/BUILD.gn b/net/dns/BUILD.gn
+--- a/net/dns/BUILD.gn
++++ b/net/dns/BUILD.gn
+@@ -6,7 +6,7 @@
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//third_party/protobuf/proto_library.gni")
+ 
+-enable_built_in_dns = use_blink
++enable_built_in_dns = use_blink && !net_system_dns_only
+ 
+ source_set("dns") {
+   # Due to circular dependencies, should only be depended on through //net.
+@@ -183,6 +183,17 @@
+     ]
+   }
+ 
++  if (net_system_dns_only) {
++    assert(is_win && !enable_mdns)
++    sources -= [
++      "address_sorter_win.cc",
++      "dns_http_attempt.cc",
++      "dns_tcp_attempt.cc",
++      "dns_transaction.cc",
++      "dns_udp_attempt.cc",
++    ]
++  }
++
+   if (enable_built_in_dns) {
+     sources += [ "dns_client.cc" ]
+ 
+diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
+--- a/net/dns/host_resolver_manager.cc
++++ b/net/dns/host_resolver_manager.cc
+@@ -1960,8 +1960,7 @@
+     *out_client = mdns_client_.get();
+   return rv;
+ #else
+-  // Should not request MDNS resoltuion unless MDNS is enabled.
+-  NOTREACHED();
++  return ERR_NOT_IMPLEMENTED;
+ #endif
+ }
+ 
+diff --git a/services/network/network_service.cc b/services/network/network_service.cc
+--- a/services/network/network_service.cc
++++ b/services/network/network_service.cc
+@@ -334,6 +334,7 @@
+ 
+ }  // namespace
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+ // Handler of delaying calls to NetworkContext::ActivateDohProbes() until after
+ // an initial service startup delay.
+ class NetworkService::DelayedDohProbeActivator {
+@@ -388,6 +389,7 @@
+   // probes may be started at any time.
+   base::OneShotTimer doh_probes_timer_;
+ };
++#endif
+ 
+ NetworkService::NetworkService(
+     std::unique_ptr<service_manager::BinderRegistry> registry,
+@@ -498,7 +500,9 @@
+   dns_config_change_manager_ = std::make_unique<DnsConfigChangeManager>();
+ 
+   net::HostResolver::ManagerOptions host_resolver_options;
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   host_resolver_options.insecure_dns_mode = params->initial_insecure_dns_mode;
++#endif
+   host_resolver_manager_ = std::make_unique<net::HostResolverManager>(
+       std::move(host_resolver_options),
+       net::NetworkChangeNotifier::GetSystemDnsConfigNotifier(), net_log_);
+@@ -506,7 +510,9 @@
+ 
+   http_auth_cache_proxy_copier_ = std::make_unique<HttpAuthCacheProxyCopier>();
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   doh_probe_activator_ = std::make_unique<DelayedDohProbeActivator>(this);
++#endif
+ 
+   trust_token_key_commitments_ = std::make_unique<TrustTokenKeyCommitments>();
+ 
+@@ -529,7 +535,9 @@
+   ContentDecodingInterceptor::SetIsNetworkServiceRunningInTheCurrentProcess(
+       false, {});
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   doh_probe_activator_.reset();
++#endif
+ 
+   g_network_service = nullptr;
+   // Destroy owned network contexts.
+@@ -582,6 +590,7 @@
+ void NetworkService::SetTestDohConfigForTesting(
+     net::SecureDnsMode secure_dns_mode,
+     const net::DnsOverHttpsConfig& doh_config) {
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   DCHECK_EQ(dns_config_overrides_set_by_, FunctionTag::None);
+   dns_config_overrides_set_by_ = FunctionTag::SetTestDohConfigForTesting;
+ 
+@@ -594,6 +603,7 @@
+   // Force-disable the system resolver so that HostResolverManager will actually
+   // query the test DoH server.
+   host_resolver_manager_->DisableSystemResolverForTesting();  // IN-TEST
++#endif
+ }
+ 
+ std::unique_ptr<NetworkService> NetworkService::Create(
+@@ -633,9 +643,11 @@
+         http_auth_dynamic_network_service_params_.get());
+   }
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   if (doh_probe_activator_) {
+     doh_probe_activator_->MaybeActivateDohProbes(network_context);
+   }
++#endif
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   network_context->url_request_context()
+@@ -780,6 +792,7 @@
+     const net::DnsOverHttpsConfig& dns_over_https_config,
+     bool additional_dns_types_enabled,
+     const std::vector<net::IPEndPoint>& fallback_doh_nameservers) {
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   // Enable or disable the insecure part of DnsClient. "DnsClient" is the class
+   // that implements the stub resolver.
+   host_resolver_manager_->SetInsecureDnsClientEnabled(
+@@ -797,6 +810,7 @@
+       base::FeatureList::IsEnabled(features::kDnsOverHttpsUpgrade);
+   overrides.fallback_doh_nameservers = fallback_doh_nameservers;
+   host_resolver_manager_->SetDnsConfigOverrides(overrides);
++#endif
+ 
+   const bool happy_eyeballs_v3_changed =
+       happy_eyeballs_v3_enabled !=
+diff --git a/services/network/network_service.h b/services/network/network_service.h
+--- a/services/network/network_service.h
++++ b/services/network/network_service.h
+@@ -477,7 +477,9 @@
+ 
+   std::unique_ptr<RestrictedCookieManager::UmaMetricsUpdater> metrics_updater_;
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   FunctionTag dns_config_overrides_set_by_ = FunctionTag::None;
++#endif
+ 
+   raw_ptr<net::NetLog> net_log_;
+ 
+@@ -599,7 +601,9 @@
+   // provided to NetworkContexts via the getter.
+   std::unique_ptr<TrustTokenKeyCommitments> trust_token_key_commitments_;
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   std::unique_ptr<DelayedDohProbeActivator> doh_probe_activator_;
++#endif
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   std::unique_ptr<SCTAuditingCache> sct_auditing_cache_;
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -1347,10 +1347,12 @@
+ void NetworkContext::ActivateDohProbes() {
+   DCHECK(url_request_context_->host_resolver());
+ 
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   doh_probes_request_.reset();
+   doh_probes_request_ =
+       url_request_context_->host_resolver()->CreateDohProbeRequest();
+   doh_probes_request_->Start();
++#endif
+ }
+ 
+ void NetworkContext::SetClient(
+@@ -2993,6 +2995,7 @@
+ 
+   if (config_overrides &&
+       config_overrides.value() != net::DnsConfigOverrides()) {
++#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+     // If custom configuration is needed, create a separate internal resolver
+     // with the specified configuration overrides. Because we are using a non-
+     // standard resolver, disable the cache.
+@@ -3013,6 +3016,10 @@
+             /* enable_stale */ false);
+     private_internal_resolver->SetRequestContext(url_request_context_);
+     internal_resolver = private_internal_resolver.get();
++#else
++    // A private resolver must not fall back to system DNS.
++    return;
++#endif
+   }
+ 
+   host_resolvers_.emplace(std::make_unique<HostResolver>(

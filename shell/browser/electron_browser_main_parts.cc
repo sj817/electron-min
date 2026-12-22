@@ -46,11 +46,15 @@
 #include "shell/browser/browser_process_impl.h"
 #include "shell/browser/electron_browser_client.h"
 #include "shell/browser/electron_browser_context.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/electron_web_ui_controller_factory.h"
+#endif
 #include "shell/browser/feature_list.h"
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/media/media_capture_devices_dispatcher.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/ui/devtools_manager_delegate.h"
+#endif
 #include "shell/browser/ui/menu_highlight_colors.h"
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/application_info.h"
@@ -113,6 +117,9 @@
 #include "shell/browser/ui/cocoa/views_delegate_mac.h"
 #else
 #include "shell/browser/ui/views/electron_views_delegate.h"
+#if BUILDFLAG(IS_WIN)
+#include "shell/browser/webview3_working_set_trimmer.h"
+#endif
 #endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
@@ -503,9 +510,11 @@ int ElectronBrowserMainParts::PreCreateThreads() {
 }
 
 int ElectronBrowserMainParts::PostCreateThreads() {
+#if !BUILDFLAG(WEBVIEW3_CORE)
   content::GetIOThreadTaskRunner({})->PostTask(
       FROM_HERE,
       base::BindOnce(&tracing::TracingSamplerProfiler::CreateOnChildThread));
+#endif
 #if BUILDFLAG(ENABLE_PLUGINS)
   // PluginService can only be used on the UI thread
   // and ContentClient::AddPlugins gets called for both browser and render
@@ -610,8 +619,10 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   SpellcheckServiceFactory::GetInstance();
 #endif
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   content::WebUIControllerFactory::RegisterFactory(
       ElectronWebUIControllerFactory::GetInstance());
+#endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS) || BUILDFLAG(IS_LINUX)
   auto* command_line = base::CommandLine::ForCurrentProcess();
@@ -655,6 +666,7 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
 #if BUILDFLAG(IS_WIN)
   select_file_dialog_factory_ =
       std::make_unique<ChromeSelectFileDialogFactory>();
+  working_set_trimmer_ = WorkingSetTrimmer::MaybeCreate();
 #endif
 
   return GetExitCode();
@@ -714,6 +726,9 @@ void ElectronBrowserMainParts::PostCreateMainMessageLoop() {
 }
 
 void ElectronBrowserMainParts::PostMainMessageLoopRun() {
+#if BUILDFLAG(IS_WIN)
+  working_set_trimmer_.reset();
+#endif
 #if BUILDFLAG(IS_MAC)
   FreeAppDelegate();
 #endif
@@ -750,8 +765,10 @@ void ElectronBrowserMainParts::PostMainMessageLoopRun() {
   ElectronBrowserContext::DestroyAllContexts();
 
   fake_browser_process_->PostMainMessageLoopRun();
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   content::DevToolsAgentHost::StopRemoteDebuggingPipeHandler();
   content::DevToolsAgentHost::StopRemoteDebuggingServer();
+#endif
 
 #if BUILDFLAG(IS_LINUX)
   ui::OzonePlatform::GetInstance()->PostMainMessageLoopRun();

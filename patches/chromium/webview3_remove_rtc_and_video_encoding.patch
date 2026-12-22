@@ -1,0 +1,2665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: webview3: remove peer transport and video encoding from Windows runtime
+
+Windows WebView3 runtime source slice.
+
+diff --git a/media/gpu/BUILD.gn b/media/gpu/BUILD.gn
+--- a/media/gpu/BUILD.gn
++++ b/media/gpu/BUILD.gn
+@@ -199,8 +199,6 @@
+   if (is_win) {
+     sources += [
+       "windows/av1_guids.h",
+-      "windows/av1_video_rate_control_wrapper.cc",
+-      "windows/av1_video_rate_control_wrapper.h",
+       "windows/d3d11_copying_texture_wrapper.cc",
+       "windows/d3d11_copying_texture_wrapper.h",
+       "windows/d3d11_texture_selector.cc",
+@@ -223,22 +221,10 @@
+       "windows/d3d12_fence.h",
+       "windows/d3d12_helpers.cc",
+       "windows/d3d12_helpers.h",
+-      "windows/d3d12_software_rate_controller.cc",
+-      "windows/d3d12_software_rate_controller.h",
+       "windows/d3d12_video_decode_task.cc",
+       "windows/d3d12_video_decode_task.h",
+       "windows/d3d12_video_decoder_wrapper.cc",
+       "windows/d3d12_video_decoder_wrapper.h",
+-      "windows/d3d12_video_encode_accelerator.cc",
+-      "windows/d3d12_video_encode_accelerator.h",
+-      "windows/d3d12_video_encode_av1_delegate.cc",
+-      "windows/d3d12_video_encode_av1_delegate.h",
+-      "windows/d3d12_video_encode_delegate.cc",
+-      "windows/d3d12_video_encode_delegate.h",
+-      "windows/d3d12_video_encode_h264_delegate.cc",
+-      "windows/d3d12_video_encode_h264_delegate.h",
+-      "windows/d3d12_video_encoder_wrapper.cc",
+-      "windows/d3d12_video_encoder_wrapper.h",
+       "windows/d3d12_video_helpers.cc",
+       "windows/d3d12_video_helpers.h",
+       "windows/d3d12_video_processor_wrapper.cc",
+@@ -267,11 +253,7 @@
+       "windows/d3d_vp9_accelerator.h",
+       "windows/format_utils.cc",
+       "windows/format_utils.h",
+-      "windows/h264_video_rate_control_wrapper.cc",
+-      "windows/h264_video_rate_control_wrapper.h",
+       "windows/init_guid.cc",
+-      "windows/media_foundation_video_encode_accelerator_win.cc",
+-      "windows/media_foundation_video_encode_accelerator_win.h",
+       "windows/mf_audio_encoder.cc",
+       "windows/mf_audio_encoder.h",
+       "windows/mf_video_encoder_shared_state.cc",
+@@ -288,15 +270,9 @@
+       "windows/scoped_d3d_buffers.h",
+       "windows/supported_profile_helpers.cc",
+       "windows/supported_profile_helpers.h",
+-      "windows/video_rate_control_wrapper.cc",
+-      "windows/video_rate_control_wrapper.h",
+-      "windows/vp9_video_rate_control_wrapper.cc",
+-      "windows/vp9_video_rate_control_wrapper.h",
+     ]
+     if (enable_hevc_parser_and_hw_decoder) {
+       sources += [
+-        "windows/d3d12_video_encode_h265_delegate.cc",
+-        "windows/d3d12_video_encode_h265_delegate.h",
+         "windows/d3d_h265_accelerator.cc",
+         "windows/d3d_h265_accelerator.h",
+       ]
+@@ -305,8 +281,6 @@
+       "//gpu/ipc/common",
+       "//media/base/win:color_space_util_win",
+       "//third_party/angle:includes",
+-      "//third_party/libaom:libaomrc",
+-      "//third_party/libvpx:libvpxrc",
+       "//ui/display",
+     ]
+     libs += [
+diff --git a/media/gpu/gpu_video_encode_accelerator_factory.cc b/media/gpu/gpu_video_encode_accelerator_factory.cc
+--- a/media/gpu/gpu_video_encode_accelerator_factory.cc
++++ b/media/gpu/gpu_video_encode_accelerator_factory.cc
+@@ -113,66 +113,6 @@
+ }
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN)
+-std::unique_ptr<VideoEncodeAccelerator> CreateMediaFoundationVEA(
+-    const gpu::GpuPreferences& gpu_preferences,
+-    const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
+-    const gpu::GPUInfo::GPUDevice& gpu_device,
+-    gpu::Scheduler*) {
+-  if (!base::FeatureList::IsEnabled(kMediaFoundationVideoEncodeAccelerator)) {
+-    return nullptr;
+-  }
+-  return base::WrapUnique<VideoEncodeAccelerator>(
+-      new MediaFoundationVideoEncodeAccelerator(
+-          gpu_preferences, gpu_workarounds, gpu_device.luid));
+-}
+-
+-Microsoft::WRL::ComPtr<IDXGIAdapter> GetDxgiAdapterByLuid(CHROME_LUID luid) {
+-  Microsoft::WRL::ComPtr<IDXGIFactory4> dxgi_factory4;
+-  if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory4)))) {
+-    LOG(ERROR) << "Failed to create DXGI factory";
+-    return nullptr;
+-  }
+-  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+-  if (FAILED(dxgi_factory4->EnumAdapterByLuid(
+-          {.LowPart = luid.LowPart, .HighPart = luid.HighPart},
+-          IID_PPV_ARGS(&adapter)))) {
+-    LOG(ERROR) << "Failed to enum adapter by LUID";
+-    return nullptr;
+-  }
+-  return adapter;
+-}
+-
+-std::unique_ptr<VideoEncodeAccelerator> CreateD3D12VEA(
+-    const gpu::GpuPreferences&,
+-    const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
+-    const gpu::GPUInfo::GPUDevice& gpu_device,
+-    gpu::Scheduler*) {
+-  if (gpu_workarounds.disable_d3d12_video_encoder) {
+-    return nullptr;
+-  }
+-  if (!base::FeatureList::IsEnabled(kD3D12VideoEncodeAccelerator)) {
+-    return nullptr;
+-  }
+-  // TODO(crbug.com/40275246): Consider use secondary adapter in case the
+-  // default one does not support the desired codec but others do.
+-  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter =
+-      GetDxgiAdapterByLuid(gpu_device.luid);
+-  if (!adapter) {
+-    LOG(ERROR) << "Failed to get an adapter by LUID";
+-    return nullptr;
+-  }
+-  ComD3D12Device d3d12_device = CreateD3D12Device(adapter.Get());
+-  if (!d3d12_device) {
+-    LOG(ERROR) << "Failed to create D3D12 device";
+-    return nullptr;
+-  }
+-  return base::WrapUnique<VideoEncodeAccelerator>(
+-      new D3D12VideoEncodeAccelerator(std::move(d3d12_device),
+-                                      gpu_workarounds));
+-}
+-#endif
+-
+ #if BUILDFLAG(IS_FUCHSIA)
+ std::unique_ptr<VideoEncodeAccelerator> CreateFuchsiaVEA(
+     const gpu::GpuPreferences&,
+@@ -227,11 +167,7 @@
+   static constexpr VEAFactoryFunction kFactories[] = {&CreateVTVEA};
+   return kFactories;
+ #elif BUILDFLAG(IS_WIN)
+-  static constexpr VEAFactoryFunction kFactories[] = {
+-      &CreateD3D12VEA,
+-      &CreateMediaFoundationVEA,
+-  };
+-  return kFactories;
++  return {};
+ #elif BUILDFLAG(IS_FUCHSIA)
+   static constexpr VEAFactoryFunction kFactories[] = {&CreateFuchsiaVEA};
+   return kFactories;
+diff --git a/media/video/BUILD.gn b/media/video/BUILD.gn
+--- a/media/video/BUILD.gn
++++ b/media/video/BUILD.gn
+@@ -61,13 +61,6 @@
+     public_deps += [ "//third_party/libaom" ]
+   }
+ 
+-  if (media_use_libvpx) {
+-    sources += [
+-      "vpx_video_encoder.cc",
+-      "vpx_video_encoder.h",
+-    ]
+-    deps += [ "//third_party/libvpx" ]
+-  }
+ 
+   if (proprietary_codecs && media_use_openh264) {
+     sources += [
+diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
+--- a/services/network/public/cpp/BUILD.gn
++++ b/services/network/public/cpp/BUILD.gn
+@@ -767,7 +767,7 @@
+   }
+ }
+ 
+-if (is_p2p_enabled) {
++if (is_p2p_enabled || use_blink) {
+   component("cpp_p2p") {
+     output_name = "network_cpp_p2p"
+ 
+diff --git a/services/network/public/mojom/BUILD.gn b/services/network/public/mojom/BUILD.gn
+--- a/services/network/public/mojom/BUILD.gn
++++ b/services/network/public/mojom/BUILD.gn
+@@ -1968,6 +1968,9 @@
+ 
+   if (is_p2p_enabled) {
+     enabled_features += [ "is_p2p_enabled" ]
++  }
++  # Blink still consumes the socket types without the network service endpoint.
++  if (is_p2p_enabled || use_blink) {
+     sources += [
+       "p2p.mojom",
+       "p2p_trusted.mojom",
+@@ -2007,7 +2010,7 @@
+   # Typemaps which apply to both Blink and non-Blink bindings.
+   shared_cpp_typemaps = []
+ 
+-  if (is_p2p_enabled) {
++  if (is_p2p_enabled || use_blink) {
+     shared_cpp_typemaps += [
+       {
+         types = [
+diff --git a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+--- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
++++ b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
+@@ -942,11 +942,6 @@
+ 
+       return promise;
+     }
+-    // TODO(crbug.com/1187565): This should not happen unless we're out of
+-    // memory or something similar. Add UMA metric to count how often it
+-    // happens.
+-    DCHECK(false);
+-    DVLOG(2) << __func__ << " Could not get DecodingInfoHandler.";
+     MediaCapabilitiesDecodingInfo* info = CreateDecodingInfoWith(false);
+     resolver->Resolve(info);
+     return promise;
+@@ -1179,11 +1174,6 @@
+ 
+       return promise;
+     }
+-    // TODO(crbug.com/1187565): This should not happen unless we're out of
+-    // memory or something similar. Add UMA metric to count how often it
+-    // happens.
+-    DCHECK(false);
+-    DVLOG(2) << __func__ << " Could not get EncodingInfoHandler.";
+     MediaCapabilitiesInfo* info = CreateEncodingInfoWith(false);
+     resolver->Resolve(info);
+     return promise;
+diff --git a/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc b/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
+--- a/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.cc
+@@ -135,10 +135,7 @@
+ }
+ 
+ bool CanSupportVideoType(const String& type) {
+-  return EqualIgnoringAsciiCase(type, "video/webm") ||
+-         EqualIgnoringAsciiCase(type, "video/x-matroska") ||
+-         EqualIgnoringAsciiCase(type, "video/matroska") ||
+-         EqualStringView(type, "video/mp4");
++  return false;
+ }
+ 
+ bool CanSupportAudioType(const String& type) {
+@@ -217,8 +214,7 @@
+     scoped_refptr<base::SingleThreadTaskRunner> main_thread_task_runner,
+     KeyFrameRequestProcessor::Configuration key_frame_config,
+     bool cross_origin_isolated_capability)
+-    : key_frame_config_(key_frame_config),
+-      cross_origin_isolated_capability_(cross_origin_isolated_capability),
++    : cross_origin_isolated_capability_(cross_origin_isolated_capability),
+       should_use_dedicated_media_clamper_(base::FeatureList::IsEnabled(
+           kMediaRecorderDedicatedMediaTimestampClamper)),
+       main_thread_task_runner_(std::move(main_thread_task_runner)),
+@@ -463,9 +459,9 @@
+     const String& codecs,
+     AudioTrackRecorder::BitrateMode audio_bitrate_mode) {
+   DCHECK(main_thread_task_runner_->RunsTasksInCurrentSequence());
+-  // Save histogram data so we can see how much MediaStream Recorder is used.
+-  // The histogram counts the number of calls to the JS API.
+-  UpdateWebRTCMethodCount(RTCAPIName::kMediaStreamRecorder);
++  if (!media_stream->VideoComponents().empty()) {
++    return false;
++  }
+ 
+   type_ = type;
+ 
+@@ -479,15 +475,6 @@
+ 
+   // Once established that we support the codec(s), hunt then individually.
+   video_codec_profile_ = VideoStringToCodecProfile(codecs);
+-  if (video_codec_profile_.codec == media::VideoCodec::kUnknown) {
+-    MediaTrackContainerType container_type =
+-        GetMediaContainerTypeFromString(type_);
+-    video_codec_profile_.codec =
+-        VideoTrackRecorderImpl::GetPreferredCodec(container_type);
+-    DVLOG(1) << "Falling back to preferred video codec "
+-             << static_cast<int>(video_codec_profile_.codec);
+-  }
+-
+   add_parameter_sets_in_bitstream_ = ShouldAddParameterSetsToBitstream(codecs);
+ 
+   // Do the same for the audio codec(s).
+@@ -530,8 +517,8 @@
+   video_tracks_ = media_stream_->VideoComponents();
+   audio_tracks_ = media_stream_->AudioComponents();
+ 
+-  if (video_tracks_.empty() && audio_tracks_.empty()) {
+-    LOG(WARNING) << __func__ << ": no media tracks.";
++  if (!video_tracks_.empty() || audio_tracks_.empty()) {
++    LOG(WARNING) << "Only audio recording is available.";
+     Stop();
+     return false;
+   }
+@@ -627,35 +614,6 @@
+   }
+   muxer_adapter_ = std::make_unique<media::MuxerTimestampAdapter>(
+       std::move(muxer), use_video_tracks, use_audio_tracks);
+-
+-  if (use_video_tracks) {
+-    // TODO(mcasas): The muxer API supports only one video track. Extend it to
+-    // several video tracks, see http://crbug.com/528523.
+-    LOG_IF(WARNING, video_tracks_.size() > 1u)
+-        << "Recording multiple video tracks is not implemented. "
+-        << "Only recording first video track.";
+-    CHECK(video_tracks_[0]);
+-    UpdateTrackLiveAndEnabled(*video_tracks_[0], /*is_video=*/true);
+-
+-    MediaStreamVideoTrack* const video_track =
+-        static_cast<MediaStreamVideoTrack*>(
+-            video_tracks_[0]->GetPlatformTrack());
+-    const bool use_encoded_source_output =
+-        video_track->source() != nullptr &&
+-        video_track->source()->SupportsEncodedOutput();
+-    if (passthrough_enabled_ && use_encoded_source_output) {
+-      video_recorders_.emplace_back(
+-          std::make_unique<VideoTrackRecorderPassthrough>(
+-              main_thread_task_runner_, video_tracks_[0],
+-              weak_video_factory_.GetWeakCell(), key_frame_config_,
+-              cross_origin_isolated_capability_));
+-    } else {
+-      video_recorders_.emplace_back(std::make_unique<VideoTrackRecorderImpl>(
+-          main_thread_task_runner_, video_codec_profile_, video_tracks_[0],
+-          weak_video_factory_.GetWeakCell(), video_bits_per_second_,
+-          key_frame_config_, cross_origin_isolated_capability_));
+-    }
+-  }
+ 
+   if (use_audio_tracks) {
+     // TODO(ajose): The muxer API supports only one audio track. Extend it to
+diff --git a/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.h b/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.h
+--- a/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.h
++++ b/third_party/blink/renderer/modules/mediarecorder/media_recorder_handler.h
+@@ -221,9 +221,6 @@
+ 
+   void OnStarted();
+ 
+-  // Variant holding configured keyframe intervals.
+-  const KeyFrameRequestProcessor::Configuration key_frame_config_;
+-
+   // Selects the resolution keyframe request timestamps are coarsened to.
+   const bool cross_origin_isolated_capability_;
+ 
+diff --git a/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc b/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+--- a/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
++++ b/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+@@ -249,22 +249,7 @@
+ // Returns the default codec profile for |codec_id|.
+ std::optional<media::VideoCodecProfile> GetMediaVideoCodecProfileForSwEncoder(
+     media::VideoCodec codec) {
+-  switch (codec) {
+-    case media::VideoCodec::kH264:
+-      return media::IsOpenH264SoftwareEncoderEnabled()
+-                 ? std::optional(media::H264PROFILE_BASELINE)
+-                 : std::nullopt;
+-    case media::VideoCodec::kVP8:
+-      return media::VP8PROFILE_ANY;
+-    case media::VideoCodec::kVP9:
+-      return media::VP9PROFILE_MIN;
+-#if BUILDFLAG(ENABLE_LIBAOM)
+-    case media::VideoCodec::kAV1:
+-      return media::AV1PROFILE_MIN;
+-#endif  // BUILDFLAG(ENABLE_LIBAOM)
+-    default:
+-      return std::nullopt;
+-  }
++  return std::nullopt;
+ }
+ 
+ bool IsSoftwareEncoderAvailable(media::VideoCodec codec) {
+@@ -275,79 +260,9 @@
+     VideoTrackRecorder::CodecProfile codec_profile,
+     const gfx::Size& input_size,
+     bool allow_vea_encoder) {
+-  const bool can_use_vea = VideoTrackRecorderImpl::CanUseAcceleratedEncoder(
+-      codec_profile, input_size.width(), input_size.height());
+-  if (can_use_vea && allow_vea_encoder) {
+-    // Hardware encoder will be used.
+-    // If |codec_profile.profile| is specified by a client, then the returned
+-    // profile is the same as it.
+-    // Otherwise, CanUseAcceleratedEncoder() fills the codec profile available
+-    // with a hardware encoder.
+-    CHECK(codec_profile.profile.has_value());
+-    return codec_profile.profile;
+-  } else if (!IsSoftwareEncoderAvailable(codec_profile.codec)) {
+-    LOG(ERROR) << "Can't use VEA, but must be able to use VEA, codec="
+-               << static_cast<int>(codec_profile.codec);
+-    return std::nullopt;
+-  }
+-  // Software encoder will be used.
+-  return codec_profile.profile.value_or(
+-      GetMediaVideoCodecProfileForSwEncoder(codec_profile.codec).value());
+-}
+-
+-MediaRecorderEncoderWrapper::CreateEncoderCB
+-GetCreateHardwareVideoEncoderCallback(
+-    media::VideoCodec codec,
+-    media::GpuVideoAcceleratorFactories* gpu_factories) {
+-  CHECK(gpu_factories);
+-  auto required_encoder_type =
+-      media::MayHaveAndAllowSelectOSSoftwareEncoder(codec)
+-          ? media::VideoEncodeAccelerator::Config::EncoderType::kNoPreference
+-          : media::VideoEncodeAccelerator::Config::EncoderType::kHardware;
+-  return CrossThreadBindRepeating(
+-      [](media::VideoEncodeAccelerator::Config::EncoderType
+-             required_encoder_type,
+-         media::GpuVideoAcceleratorFactories* gpu_factories)
+-          -> std::unique_ptr<media::VideoEncoder> {
+-        return std::make_unique<media::AsyncDestroyVideoEncoder<
+-            media::VideoEncodeAcceleratorAdapter>>(
+-            std::make_unique<media::VideoEncodeAcceleratorAdapter>(
+-                gpu_factories, std::make_unique<media::NullMediaLog>(),
+-                base::SequencedTaskRunner::GetCurrentDefault(),
+-                required_encoder_type));
+-      },
+-      required_encoder_type, CrossThreadUnretained(gpu_factories));
+-}
+-
+-MediaRecorderEncoderWrapper::CreateEncoderCB
+-GetCreateSoftwareVideoEncoderCallback(media::VideoCodec codec) {
+-  switch (codec) {
+-#if BUILDFLAG(ENABLE_OPENH264)
+-    case media::VideoCodec::kH264:
+-      return CrossThreadBindRepeating(
+-          []() -> std::unique_ptr<media::VideoEncoder> {
+-            return media::CreateOpenH264VideoEncoder();
+-          });
+-#endif  // BUILDFLAG(ENABLE_OPENH264)
+-#if BUILDFLAG(ENABLE_LIBVPX)
+-    case media::VideoCodec::kVP8:
+-    case media::VideoCodec::kVP9:
+-      return CrossThreadBindRepeating(
+-          []() -> std::unique_ptr<media::VideoEncoder> {
+-            return std::make_unique<media::VpxVideoEncoder>();
+-          });
+-#endif
+-#if BUILDFLAG(ENABLE_LIBAOM)
+-    case media::VideoCodec::kAV1:
+-      return CrossThreadBindRepeating(
+-          []() -> std::unique_ptr<media::VideoEncoder> {
+-            return std::make_unique<media::Av1VideoEncoder>();
+-          });
+-#endif  // BUILDFLAG(ENABLE_LIBAOM)
+-    default:
+-      NOTREACHED() << "Unsupported codec=" << static_cast<int>(codec);
+-  }
+-}
++  return std::nullopt;
++}
++
+ }  // anonymous namespace
+ 
+ // static
+@@ -919,40 +834,8 @@
+     CodecProfile codec_profile,
+     bool is_screencast,
+     bool create_vea_encoder) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(main_sequence_checker_);
+-  CHECK(codec_profile.profile.has_value());
+-
+-  MediaRecorderEncoderWrapper::OnErrorCB on_error_cb;
+-  if (create_vea_encoder) {
+-    // If |on_error_cb| is called, then MediaRecorderEncoderWrapper with a
+-    // software encoder will be created.
+-    // TODO(crbug.com/1441395): This should be handled by using
+-    // media::VideoEncoderFallback. This should be achieved after refactoring
+-    // VideoTrackRecorder to call media::VideoEncoder directly.
+-    on_error_cb = BindPostTask(
+-        main_thread_task_runner_,
+-        CrossThreadBindOnce(&VideoTrackRecorderImpl::OnHardwareEncoderError,
+-                            weak_factory_.GetWeakPtr()));
+-  } else {
+-    on_error_cb = BindPostTask(
+-        main_thread_task_runner_,
+-        CrossThreadBindOnce(
+-            &CallbackInterface::OnVideoEncodingError,
+-            MakeUnwrappingCrossThreadHandle(callback_interface())));
+-  }
+-
+-  encoder_ = SequenceBound<MediaRecorderEncoderWrapper>(
+-      encoding_task_runner, encoding_task_runner, *codec_profile.profile,
+-      bits_per_second_, is_screencast, create_vea_encoder,
+-      create_vea_encoder
+-          ? GetCreateHardwareVideoEncoderCallback(
+-                codec_profile.codec, Platform::Current()->GetGpuFactories())
+-          : GetCreateSoftwareVideoEncoderCallback(codec_profile.codec),
+-      BindPostTask(main_thread_task_runner_,
+-                   CrossThreadBindRepeating(
+-                       &CallbackInterface::OnEncodedVideo,
+-                       MakeUnwrappingCrossThreadHandle(callback_interface()))),
+-      std::move(on_error_cb));
++  // Video recording is rejected before a recorder is allocated.
++  NOTREACHED();
+ }
+ 
+ void VideoTrackRecorderImpl::InitializeEncoder(
+diff --git a/third_party/blink/renderer/modules/modules_initializer.cc b/third_party/blink/renderer/modules/modules_initializer.cc
+--- a/third_party/blink/renderer/modules/modules_initializer.cc
++++ b/third_party/blink/renderer/modules/modules_initializer.cc
+@@ -81,7 +81,6 @@
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+-#include "third_party/webrtc_overrides/init_webrtc.h"
+ #include "ui/accessibility/accessibility_features.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -186,8 +185,6 @@
+ 
+   V8PerIsolateData::SetTaskAttributionTrackerFactory(
+       &scheduler::TaskAttributionTrackerImpl::Create);
+-
+-  ::InitializeWebRtcModule();
+ }
+ 
+ void ModulesInitializer::InitLocalFrame(LocalFrame& frame) const {
+diff --git a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
+--- a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
++++ b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
+@@ -140,561 +140,6 @@
+ 
+ using PassKey = base::PassKey<PeerConnectionDependencyFactory>;
+ 
+-bool IsValidPortRange(uint16_t min_port, uint16_t max_port) {
+-  DCHECK(min_port <= max_port);
+-  return min_port != 0 && max_port != 0;
+-}
+-
+-scoped_refptr<media::MojoVideoEncoderMetricsProviderFactory>
+-CreateMojoVideoEncoderMetricsProviderFactory(LocalFrame* local_frame) {
+-  CHECK(local_frame);
+-  mojo::PendingRemote<media::mojom::VideoEncoderMetricsProvider>
+-      video_encoder_metrics_provider;
+-  local_frame->GetBrowserInterfaceBroker().GetInterface(
+-      video_encoder_metrics_provider.InitWithNewPipeAndPassReceiver());
+-  return base::MakeRefCounted<media::MojoVideoEncoderMetricsProviderFactory>(
+-      media::mojom::VideoEncoderUseCase::kWebRTC,
+-      std::move(video_encoder_metrics_provider));
+-}
+-
+-network::mojom::IPAddressSpace FromSocketAddress(
+-    const webrtc::SocketAddress socket_address) {
+-  switch (socket_address.GetIPAddressType()) {
+-    // Sending to the unspecified address (0.0.0.0 or ::) reaches the local
+-    // host on some platforms, so classify it as loopback, like
+-    // services/network/public/cpp/ip_address_space_util.cc does.
+-    case webrtc::IPAddressType::kAny:
+-    case webrtc::IPAddressType::kLoopback:
+-      return network::mojom::IPAddressSpace::kLoopback;
+-    case webrtc::IPAddressType::kPrivate:
+-      return network::mojom::IPAddressSpace::kLocal;
+-    case webrtc::IPAddressType::kPublic:
+-      return network::mojom::IPAddressSpace::kPublic;
+-    case webrtc::IPAddressType::kUnknown:
+-      return network::mojom::IPAddressSpace::kUnknown;
+-  }
+-}
+-
+-// PeerConnectionDependencies wants to own the factory, so we provide a simple
+-// object that delegates calls to the IpcPacketSocketFactory.
+-// TODO(zstein): Move the creation logic from IpcPacketSocketFactory in to this
+-// class.
+-class ProxyAsyncDnsResolverFactory final
+-    : public webrtc::AsyncDnsResolverFactoryInterface {
+- public:
+-  explicit ProxyAsyncDnsResolverFactory(IpcPacketSocketFactory* ipc_psf)
+-      : ipc_psf_(ipc_psf) {
+-    DCHECK(ipc_psf);
+-  }
+-
+-  std::unique_ptr<webrtc::AsyncDnsResolverInterface> Create() override {
+-    return ipc_psf_->CreateAsyncDnsResolver();
+-  }
+-  std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAndResolve(
+-      const webrtc::SocketAddress& addr,
+-      absl::AnyInvocable<void()> callback) override {
+-    auto temp = Create();
+-    temp->Start(addr, std::move(callback));
+-    return temp;
+-  }
+-  std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAndResolve(
+-      const webrtc::SocketAddress& addr,
+-      int family,
+-      absl::AnyInvocable<void()> callback) override {
+-    auto temp = Create();
+-    temp->Start(addr, family, std::move(callback));
+-    return temp;
+-  }
+-
+- private:
+-  raw_ptr<IpcPacketSocketFactory, DanglingUntriaged> ipc_psf_;
+-};
+-
+-LocalNetworkAccessRequestType GetLocalNetworkAccessRequestType(
+-    network::mojom::IPAddressSpace originator,
+-    network::mojom::IPAddressSpace target) {
+-  if (originator == network::mojom::IPAddressSpace::kUnknown ||
+-      target == network::mojom::IPAddressSpace::kUnknown) {
+-    return LocalNetworkAccessRequestType::kUnknown;
+-  }
+-
+-  switch (originator) {
+-    case network::mojom::IPAddressSpace::kLoopback:
+-      switch (target) {
+-        case network::mojom::IPAddressSpace::kLoopback:
+-          return LocalNetworkAccessRequestType::kLoopbackToLoopback;
+-        case network::mojom::IPAddressSpace::kLocal:
+-          return LocalNetworkAccessRequestType::kLoopbackToLocal;
+-        case network::mojom::IPAddressSpace::kPublic:
+-          return LocalNetworkAccessRequestType::kLoopbackToPublic;
+-        case network::mojom::IPAddressSpace::kUnknown:
+-          NOTREACHED();
+-      }
+-      break;
+-    case network::mojom::IPAddressSpace::kLocal:
+-      switch (target) {
+-        case network::mojom::IPAddressSpace::kLoopback:
+-          return LocalNetworkAccessRequestType::kLocalToLoopback;
+-        case network::mojom::IPAddressSpace::kLocal:
+-          return LocalNetworkAccessRequestType::kLocalToLocal;
+-        case network::mojom::IPAddressSpace::kPublic:
+-          return LocalNetworkAccessRequestType::kLocalToPublic;
+-        case network::mojom::IPAddressSpace::kUnknown:
+-          NOTREACHED();
+-      }
+-      break;
+-    case network::mojom::IPAddressSpace::kPublic:
+-      switch (target) {
+-        case network::mojom::IPAddressSpace::kLoopback:
+-          return LocalNetworkAccessRequestType::kPublicToLoopback;
+-        case network::mojom::IPAddressSpace::kLocal:
+-          return LocalNetworkAccessRequestType::kPublicToLocal;
+-        case network::mojom::IPAddressSpace::kPublic:
+-          return LocalNetworkAccessRequestType::kPublicToPublic;
+-        case network::mojom::IPAddressSpace::kUnknown:
+-          NOTREACHED();
+-      }
+-      break;
+-    case network::mojom::IPAddressSpace::kUnknown:
+-      NOTREACHED();
+-  }
+-  NOTREACHED();
+-}
+-
+-class LocalNetworkAccessPermission final
+-    : public webrtc::LocalNetworkAccessPermissionInterface {
+- public:
+-  explicit LocalNetworkAccessPermission(
+-      network::mojom::IPAddressSpace originator_address_space,
+-      mojo::Remote<mojom::blink::PermissionService> permission_service,
+-      blink::CrossThreadRepeatingFunction<void(LocalNetworkAccessRequestType)>
+-          count_callback,
+-      bool is_opted_out)
+-      : originator_address_space_(originator_address_space),
+-        permission_service_(std::move(permission_service)),
+-        count_callback_(std::move(count_callback)),
+-        is_opted_out_(is_opted_out) {}
+-
+-  ~LocalNetworkAccessPermission() override {
+-    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  }
+-
+-  bool ShouldRequestPermission(
+-      const webrtc::SocketAddress& candidate_address) override {
+-    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-
+-    const auto target_address_space = FromSocketAddress(candidate_address);
+-    auto request_type = GetLocalNetworkAccessRequestType(
+-        originator_address_space_, target_address_space);
+-    base::UmaHistogramEnumeration(
+-        "WebRTC.PeerConnection.LocalNetworkAccess.RequestType", request_type);
+-    count_callback_.Run(request_type);
+-
+-    if (is_opted_out_ ||
+-        !RuntimeEnabledFeatures::LocalNetworkAccessWebRTCEnabled()) {
+-      return false;
+-    }
+-
+-    const bool is_less_public = network::IsLessPublicAddressSpace(
+-        target_address_space, originator_address_space_);
+-
+-    if (network::features::kLocalNetworkAccessChecksWebRTCLoopbackOnly.Get()) {
+-      // Unlike IsLoopbackIP(), the address space covers the unspecified
+-      // address.
+-      return target_address_space ==
+-                 network::mojom::IPAddressSpace::kLoopback &&
+-             is_less_public;
+-    }
+-
+-    return is_less_public;
+-  }
+-
+-  void RequestPermission(
+-      const webrtc::SocketAddress& candidate_address,
+-      absl::AnyInvocable<void(webrtc::LocalNetworkAccessPermissionStatus)>
+-          callback) override {
+-    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-    CHECK(RuntimeEnabledFeatures::LocalNetworkAccessWebRTCEnabled());
+-
+-    mojom::blink::PermissionName permission_name;
+-    network::mojom::IPAddressSpace target_address_space =
+-        FromSocketAddress(candidate_address);
+-    if (target_address_space == network::mojom::IPAddressSpace::kLoopback) {
+-      permission_name = mojom::blink::PermissionName::LOOPBACK_NETWORK;
+-    } else {
+-      permission_name = mojom::blink::PermissionName::LOCAL_NETWORK;
+-    }
+-
+-    callback_ = std::move(callback);
+-    permission_service_->RequestPermission(
+-        CreatePermissionDescriptor(permission_name),
+-        BindRepeating(
+-            &LocalNetworkAccessPermission::OnPermissionRequested,
+-            // This is safe because this class owns `permission_service_` which
+-            // won't call its callback after its destroyed.
+-            base::Unretained(this)));
+-  }
+-
+-  void OnPermissionRequested(
+-      mojom::blink::PermissionStatusWithDetailsPtr status) {
+-    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-
+-    switch (status->status) {
+-      case mojom::blink::PermissionStatus::GRANTED:
+-        callback_(webrtc::LocalNetworkAccessPermissionStatus::kGranted);
+-        break;
+-      case mojom::blink::PermissionStatus::ASK:
+-      // Treat ASK i.e. the user closing the prompt, as denied.
+-      case mojom::blink::PermissionStatus::DENIED:
+-        callback_(webrtc::LocalNetworkAccessPermissionStatus::kDenied);
+-        break;
+-    }
+-  }
+-
+-  absl::AnyInvocable<void(webrtc::LocalNetworkAccessPermissionStatus)>
+-      callback_;
+-  const network::mojom::IPAddressSpace originator_address_space_;
+-  mojo::Remote<mojom::blink::PermissionService> permission_service_;
+-  blink::CrossThreadRepeatingFunction<void(LocalNetworkAccessRequestType)>
+-      count_callback_;
+-  const bool is_opted_out_;
+-
+-  THREAD_CHECKER(thread_checker_);
+-
+-  base::WeakPtrFactory<LocalNetworkAccessPermission> weak_ptr_factory_{this};
+-};
+-
+-class LocalNetworkAccessPermissionFactory final
+-    : public webrtc::LocalNetworkAccessPermissionFactoryInterface {
+- public:
+-  explicit LocalNetworkAccessPermissionFactory(
+-      PeerConnectionDependencyFactory* factory)
+-      : factory_(factory),
+-        originator_address_space_(factory->DomWindow()
+-                                      ->GetPolicyContainer()
+-                                      ->GetPolicies()
+-                                      .ip_address_space),
+-        is_opted_out_(
+-            RuntimeEnabledFeatures::LocalNetworkAccessForWebRTCOptOutEnabled(
+-                factory->DomWindow())),
+-        main_thread_task_runner_(
+-            factory->DomWindow()->GetTaskRunner(TaskType::kNetworking)) {
+-    if (is_opted_out_) {
+-      UseCounter::Count(
+-          factory->DomWindow(),
+-          mojom::blink::WebFeature::kLocalNetworkAccessForWebRTCOptOut);
+-    }
+-  }
+-
+-  std::unique_ptr<webrtc::LocalNetworkAccessPermissionInterface> Create()
+-      override {
+-    mojo::Remote<mojom::blink::PermissionService> permission_service;
+-    PostCrossThreadTask(
+-        *main_thread_task_runner_, FROM_HERE,
+-        CrossThreadBindOnce(
+-            &PeerConnectionDependencyFactory::BindPermissionService,
+-            MakeUnwrappingCrossThreadWeakHandle(factory_),
+-            permission_service.BindNewPipeAndPassReceiver()));
+-
+-    return std::make_unique<LocalNetworkAccessPermission>(
+-        originator_address_space_, std::move(permission_service),
+-        BindPostTask(
+-            main_thread_task_runner_,
+-            CrossThreadBindRepeating(
+-                &PeerConnectionDependencyFactory::CountLocalNetworkAccess,
+-                MakeUnwrappingCrossThreadWeakHandle(factory_))),
+-        is_opted_out_);
+-  }
+-
+- private:
+-  // Use a WeakHandle to allow the factory to be garbage collected.
+-  //
+-  // Binding BindPermissionService with a CrossThreadHandle, would cause
+-  // PeerConnectionDependencyFactory to not be garbage-collected and leak, so
+-  // we use a CrossThreadWeakHandle instead.
+-  CrossThreadWeakHandle<PeerConnectionDependencyFactory> factory_;
+-  network::mojom::IPAddressSpace originator_address_space_;
+-  const bool is_opted_out_;
+-  scoped_refptr<base::SingleThreadTaskRunner> main_thread_task_runner_;
+-};
+-
+-// Encapsulates process-wide static dependencies used by
+-// `PeerConnectionDependencyFactory`, namely the threads used by WebRTC. This
+-// avoids allocating multiple threads per factory instance, as they are
+-// "heavy-weight" and we don't want to create them per frame.
+-class PeerConnectionStaticDeps {
+- public:
+-  PeerConnectionStaticDeps()
+-      : chrome_signaling_thread_("WebRTC_Signaling"),
+-        chrome_network_thread_("WebRTC_W_and_N") {}
+-
+-  ~PeerConnectionStaticDeps() {
+-    if (chrome_network_thread_.IsRunning()) {
+-      chrome_network_thread_.task_runner()->DeleteSoon(
+-          FROM_HERE, std::move(decode_metronome_source_));
+-
+-      if (encode_metronome_source_) {
+-        chrome_network_thread_.task_runner()->DeleteSoon(
+-            FROM_HERE, std::move(encode_metronome_source_));
+-      }
+-    }
+-  }
+-
+-  std::unique_ptr<webrtc::Metronome> CreateDecodeMetronome() {
+-    CHECK(decode_metronome_source_);
+-    return decode_metronome_source_->CreateWebRtcMetronome();
+-  }
+-
+-  std::unique_ptr<webrtc::Metronome> MaybeCreateEncodeMetronome() {
+-    if (encode_metronome_source_) {
+-      return encode_metronome_source_->CreateWebRtcMetronome();
+-    } else {
+-      return nullptr;
+-    }
+-  }
+-
+-  void EnsureVsyncProvider(ExecutionContext& context) {
+-    if (!vsync_tick_provider_) {
+-      vsync_provider_.emplace(
+-          Platform::Current()->VideoFrameCompositorTaskRunner(),
+-          To<LocalDOMWindow>(context)
+-              .GetFrame()
+-              ->GetPage()
+-              ->GetChromeClient()
+-              .GetFrameSinkId(To<LocalDOMWindow>(context).GetFrame())
+-              .client_id());
+-      vsync_tick_provider_ = VSyncTickProvider::Create(
+-          *vsync_provider_, chrome_network_thread_.task_runner(),
+-          base::MakeRefCounted<TimerBasedTickProvider>(
+-              features::kVSyncDecodingHiddenOccludedTickDuration.Get()));
+-    }
+-  }
+-
+-  void EnsureChromeThreadsStarted(ExecutionContext& context) {
+-    if (!chrome_signaling_thread_.IsRunning()) {
+-      chrome_signaling_thread_.StartWithOptions(
+-          base::Thread::Options(base::ThreadType::kDefault));
+-    }
+-
+-    if (!chrome_network_thread_.IsRunning()) {
+-      chrome_network_thread_.StartWithOptions(
+-          base::Thread::Options(base::ThreadType::kAudioProcessing));
+-    }
+-    // To allow sending to the signaling/network threads.
+-    webrtc::ThreadWrapper::EnsureForCurrentMessageLoop();
+-    webrtc::ThreadWrapper::current()->set_send_allowed(true);
+-    if (!decode_metronome_source_) {
+-      if (base::FeatureList::IsEnabled(features::kVSyncDecoding)) {
+-        EnsureVsyncProvider(context);
+-        decode_metronome_source_ =
+-            std::make_unique<MetronomeSource>(vsync_tick_provider_);
+-      } else {
+-        auto tick_provider = base::MakeRefCounted<TimerBasedTickProvider>(
+-            TimerBasedTickProvider::kDefaultPeriod);
+-        decode_metronome_source_ =
+-            std::make_unique<MetronomeSource>(std::move(tick_provider));
+-      }
+-    }
+-    if (base::FeatureList::IsEnabled(features::kVSyncEncoding) &&
+-        !encode_metronome_source_) {
+-      EnsureVsyncProvider(context);
+-      encode_metronome_source_ =
+-          std::make_unique<MetronomeSource>(vsync_tick_provider_);
+-    }
+-  }
+-
+-  // Kicks off asynchronous initialization of the network thread wrapper. Does
+-  // not wait for completion; subsequent initialization tasks posted to
+-  // `chrome_network_thread_.task_runner()` (such as constructing
+-  // `network_manager_` via `create_network_manager_event.Wait()`) run
+-  // sequentially after this task, providing the necessary synchronization.
+-  void InitializeNetworkThread() {
+-    if (!network_thread_) {
+-      PostCrossThreadTask(
+-          *chrome_network_thread_.task_runner(), FROM_HERE,
+-          CrossThreadBindOnce(
+-              &PeerConnectionStaticDeps::InitializeOnThread,
+-              CrossThreadUnretained(&network_thread_),
+-              ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-                  PeerConnectionStaticDeps::LogTaskLatencyWorker)),
+-              ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-                  PeerConnectionStaticDeps::LogTaskDurationWorker))));
+-    }
+-  }
+-
+-  // Kicks off asynchronous initialization of the signaling thread wrapper.
+-  // Does not wait for completion; subsequent tasks posted to
+-  // `chrome_signaling_thread_.task_runner()` (specifically
+-  // `InitializeSignalingThread` synchronized via
+-  // `start_signaling_event.Wait()`) run sequentially after this task.
+-  void InitializeSignalingThread() {
+-    if (!signaling_thread_) {
+-      PostCrossThreadTask(
+-          *chrome_signaling_thread_.task_runner(), FROM_HERE,
+-          CrossThreadBindOnce(
+-              &PeerConnectionStaticDeps::InitializeOnThread,
+-              CrossThreadUnretained(&signaling_thread_),
+-              ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-                  PeerConnectionStaticDeps::LogTaskLatencySignaling)),
+-              ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-                  PeerConnectionStaticDeps::LogTaskDurationSignaling))));
+-    }
+-  }
+-
+-  webrtc::Thread* GetSignalingThread() { return signaling_thread_; }
+-  webrtc::Thread* GetNetworkThread() { return network_thread_; }
+-  base::Thread& GetChromeSignalingThread() { return chrome_signaling_thread_; }
+-  base::Thread& GetChromeNetworkThread() { return chrome_network_thread_; }
+-
+- private:
+-  // Note: These log to "WebRTC.PeerConnection.*.Worker" for historical reasons
+-  // and dashboard continuity, as this thread originally hosted the worker
+-  // thread before worker and network were merged.
+-  static void LogTaskLatencyWorker(base::TimeDelta sample) {
+-    UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+-        "WebRTC.PeerConnection.Latency.Worker", sample, base::Microseconds(1),
+-        base::Seconds(10), 50);
+-  }
+-  static void LogTaskDurationWorker(base::TimeDelta sample) {
+-    UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+-        "WebRTC.PeerConnection.Duration.Worker", sample, base::Microseconds(1),
+-        base::Seconds(10), 50);
+-  }
+-  static void LogTaskLatencySignaling(base::TimeDelta sample) {
+-    UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+-        "WebRTC.PeerConnection.Latency.Signaling", sample,
+-        base::Microseconds(1), base::Seconds(10), 50);
+-  }
+-  static void LogTaskDurationSignaling(base::TimeDelta sample) {
+-    UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+-        "WebRTC.PeerConnection.Duration.Signaling", sample,
+-        base::Microseconds(1), base::Seconds(10), 50);
+-  }
+-
+-  static void InitializeOnThread(
+-      raw_ptr<webrtc::Thread>* thread,
+-      base::RepeatingCallback<void(base::TimeDelta)> latency_callback,
+-      base::RepeatingCallback<void(base::TimeDelta)> duration_callback) {
+-    webrtc::ThreadWrapper::EnsureForCurrentMessageLoop();
+-    webrtc::ThreadWrapper::current()->set_send_allowed(true);
+-    webrtc::ThreadWrapper::current()->SetLatencyAndTaskDurationCallbacks(
+-        std::move(latency_callback), std::move(duration_callback));
+-    if (!*thread) {
+-      *thread = webrtc::ThreadWrapper::current();
+-    }
+-  }
+-
+-  // PeerConnection threads. signaling_thread_ is created from the "current"
+-  // (main) chrome thread.
+-  raw_ptr<webrtc::Thread> signaling_thread_ = nullptr;
+-  raw_ptr<webrtc::Thread> network_thread_ = nullptr;
+-  base::Thread chrome_signaling_thread_;
+-  base::Thread chrome_network_thread_;
+-
+-  // Metronome source used for driving decoding and encoding, created from
+-  // renderer main thread, always used and destroyed on
+-  // `chrome_network_thread_`.
+-  std::unique_ptr<MetronomeSource> decode_metronome_source_;
+-  std::unique_ptr<MetronomeSource> encode_metronome_source_;
+-
+-  // Generates VSync ticks, these two are always allocated together.
+-  std::optional<VSyncProviderImpl> vsync_provider_;
+-  scoped_refptr<MetronomeSource::TickProvider> vsync_tick_provider_;
+-
+-  THREAD_CHECKER(thread_checker_);
+-};
+-
+-PeerConnectionStaticDeps& StaticDeps() {
+-  static base::NoDestructor<PeerConnectionStaticDeps> instance;
+-  return *instance;
+-}
+-
+-webrtc::Thread* GetSignalingThread() {
+-  return StaticDeps().GetSignalingThread();
+-}
+-webrtc::Thread* GetNetworkThread() {
+-  return StaticDeps().GetNetworkThread();
+-}
+-base::Thread& GetChromeSignalingThread() {
+-  return StaticDeps().GetChromeSignalingThread();
+-}
+-base::Thread& GetChromeNetworkThread() {
+-  return StaticDeps().GetChromeNetworkThread();
+-}
+-
+-// The enum is used for logging. Entries should not be renumbered or reused.
+-// Keep in sync with the corresponding enum in
+-// tools/metrics/histograms/metadata/web_rtc/enums.xml.
+-enum class EncodeScalabilityMode {
+-  NotSupported = 0,
+-  kL1T1 = 1,
+-  kL1T2 = 2,
+-  kL1T3 = 3,
+-  kMaxValue = kL1T3,
+-};
+-
+-struct ScalabilityMap {
+-  std::string scalability_string;
+-  EncodeScalabilityMode scalability_enum;
+-};
+-
+-void ReportUmaEncodeDecodeCapabilities(
+-    media::GpuVideoAcceleratorFactories* gpu_factories) {
+-  const gfx::ColorSpace& render_color_space =
+-      Platform::Current()->GetRenderingColorSpace();
+-
+-  // Create encoder/decoder factories.
+-  std::unique_ptr<webrtc::VideoEncoderFactory> webrtc_encoder_factory =
+-      blink::CreateWebrtcVideoEncoderFactoryForUmaLogging(gpu_factories);
+-  std::unique_ptr<webrtc::VideoDecoderFactory> webrtc_decoder_factory =
+-      blink::CreateWebrtcVideoDecoderFactoryForUmaLogging(gpu_factories,
+-                                                          render_color_space);
+-  if (webrtc_encoder_factory && webrtc_decoder_factory) {
+-    const std::array<webrtc::SdpVideoFormat, 3> kSdpFormats = {
+-        webrtc::SdpVideoFormat{"VP9"}, webrtc::SdpVideoFormat{"AV1"},
+-        webrtc::SdpVideoFormat{"H265"}};
+-    const std::array<ScalabilityMap, 3> kScalabilityModes = {
+-        ScalabilityMap{"L1T1", EncodeScalabilityMode::kL1T1},
+-        ScalabilityMap{"L1T2", EncodeScalabilityMode::kL1T2},
+-        ScalabilityMap{"L1T3", EncodeScalabilityMode::kL1T3}};
+-
+-    for (const auto& sdp_format : kSdpFormats) {
+-      bool decode_support =
+-          webrtc_decoder_factory
+-              ->QueryCodecSupport(sdp_format, /*reference_scaling=*/false,
+-                                  /*resolution=*/std::nullopt)
+-              .is_power_efficient;
+-
+-      EncodeScalabilityMode encode_support =
+-          EncodeScalabilityMode::NotSupported;
+-      for (const auto& mode : kScalabilityModes) {
+-        if (webrtc_encoder_factory
+-                ->QueryCodecSupport(
+-                    sdp_format, /*scalability_mode=*/mode.scalability_string,
+-                    /*resolution=*/std::nullopt)
+-                .is_power_efficient) {
+-          encode_support = mode.scalability_enum;
+-        } else {
+-          break;
+-        }
+-      }
+-
+-      base::UmaHistogramBoolean(
+-          "WebRTC.Video.HwCapabilities.Decode." + sdp_format.name,
+-          decode_support);
+-      base::UmaHistogramEnumeration(
+-          "WebRTC.Video.HwCapabilities.Encode." + sdp_format.name,
+-          encode_support);
+-    }
+-  }
+-}
+-
+-void WaitForEncoderSupportReady(
+-    media::GpuVideoAcceleratorFactories* gpu_factories) {
+-  gpu_factories->NotifyEncoderSupportKnown(
+-      BindOnce(&ReportUmaEncodeDecodeCapabilities, Unretained(gpu_factories)));
+-}
+-
+ }  // namespace
+ 
+ // static
+@@ -719,19 +164,7 @@
+     ExecutionContext& context,
+     PassKey)
+     : Supplement(context),
+-      ExecutionContextLifecycleObserver(&context),
+-      network_manager_(nullptr),
+-      p2p_socket_dispatcher_(P2PSocketDispatcher::From(context)) {
+-  // Initialize mojo pipe for encode/decode performance stats data collection.
+-  mojo::PendingRemote<media::mojom::blink::WebrtcVideoPerfRecorder>
+-      perf_recorder;
+-  context.GetBrowserInterfaceBroker().GetInterface(
+-      perf_recorder.InitWithNewPipeAndPassReceiver());
+-
+-  webrtc_video_perf_reporter_ = MakeGarbageCollected<WebrtcVideoPerfReporter>(
+-      context.GetTaskRunner(TaskType::kInternalMedia), &context,
+-      std::move(perf_recorder));
+-}
++      ExecutionContextLifecycleObserver(&context) {}
+ 
+ PeerConnectionDependencyFactory::PeerConnectionDependencyFactory()
+     : Supplement(nullptr), ExecutionContextLifecycleObserver(nullptr) {}
+@@ -743,231 +176,13 @@
+     RTCPeerConnectionHandlerClient* client,
+     scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+     bool encoded_insertable_streams) {
+-  // Save histogram data so we can see how much PeerConnection is used.
+-  // The histogram counts the number of calls to the JS API
+-  // RTCPeerConnection.
+-  UpdateWebRTCMethodCount(RTCAPIName::kRTCPeerConnection);
+-
+-  return std::make_unique<RTCPeerConnectionHandler>(client, this, task_runner,
+-                                                    encoded_insertable_streams);
++  // RTCPeerConnection maps an absent handler to NotSupportedError.
++  return nullptr;
+ }
+ 
+ const webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>&
+ PeerConnectionDependencyFactory::GetPcFactory() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-
+-  if (!pc_factory_)
+-    CreatePeerConnectionFactory();
+-  CHECK(pc_factory_);
+   return pc_factory_;
+-}
+-
+-void PeerConnectionDependencyFactory::CreatePeerConnectionFactory() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  DCHECK(!pc_factory_.get());
+-  DCHECK(!network_manager_);
+-  DCHECK(!socket_factory_);
+-
+-  DVLOG(1) << "PeerConnectionDependencyFactory::CreatePeerConnectionFactory()";
+-
+-  StaticDeps().EnsureChromeThreadsStarted(
+-      *ExecutionContextLifecycleObserver::GetExecutionContext());
+-  StaticDeps().InitializeNetworkThread();
+-  StaticDeps().InitializeSignalingThread();
+-
+-  if (!::features::IsOpenH264SoftwareEncoderEnabledForWebRTC()) {
+-    // Feature is to be disabled.
+-    webrtc::DisableRtcUseH264();
+-  }
+-
+-  EnsureWebRtcAudioDeviceImpl();
+-
+-  // Init SSL, which will be needed by PeerConnection.
+-  // TODO: https://issues.webrtc.org/issues/339300437 - remove once
+-  // BoringSSL no longer requires this after
+-  // https://bugs.chromium.org/p/boringssl/issues/detail?id=35
+-  if (!webrtc::InitializeSSL()) {
+-    NOTREACHED() << "Failed on InitializeSSL.";
+-  }
+-
+-  base::WaitableEvent create_network_manager_event(
+-      base::WaitableEvent::ResetPolicy::MANUAL,
+-      base::WaitableEvent::InitialState::NOT_SIGNALED);
+-  std::unique_ptr<MdnsResponderAdapter> mdns_responder;
+-#if BUILDFLAG(ENABLE_MDNS)
+-  if (base::FeatureList::IsEnabled(
+-          blink::features::kWebRtcHideLocalIpsWithMdns)) {
+-    // Note that MdnsResponderAdapter is created on the main thread to have
+-    // access to the connector to the service manager.
+-    mdns_responder =
+-        std::make_unique<MdnsResponderAdapter>(*GetSupplementable());
+-  }
+-#endif  // BUILDFLAG(ENABLE_MDNS)
+-  PostCrossThreadTask(
+-      *GetWebRtcNetworkTaskRunner(), FROM_HERE,
+-      CrossThreadBindOnce(&PeerConnectionDependencyFactory::
+-                              CreateIpcNetworkManagerOnNetworkThread,
+-                          WrapCrossThreadPersistent(this),
+-                          CrossThreadUnretained(&create_network_manager_event),
+-                          std::move(mdns_responder)));
+-
+-  create_network_manager_event.Wait();
+-  CHECK(GetNetworkThread());
+-
+-  // Only the JS main thread can establish mojo connection with a browser
+-  // process against RendererFrameHost. RTCVideoEncoderFactory and
+-  // RTCVideoEncoders run in the webrtc encoder thread. Therefore, we create
+-  // MojoVideoEncoderMetricsProviderFactory, establish the mojo connection here
+-  // and pass it to RTCVideoEncoder. VideoEncoderMetricsProviders created by
+-  // MojoVideoEncoderMetricsProviderFactory::CreateVideoEncoderMetricsProvider()
+-  // use the mojo connection. The factory will be destroyed in gpu task runner.
+-  base::WaitableEvent start_signaling_event(
+-      base::WaitableEvent::ResetPolicy::MANUAL,
+-      base::WaitableEvent::InitialState::NOT_SIGNALED);
+-  PostCrossThreadTask(
+-      *GetChromeSignalingThread().task_runner(), FROM_HERE,
+-      CrossThreadBindOnce(
+-          &PeerConnectionDependencyFactory::InitializeSignalingThread,
+-          WrapCrossThreadPersistent(this),
+-          Platform::Current()->GetRenderingColorSpace(),
+-          CrossThreadUnretained(Platform::Current()->GetGpuFactories()),
+-          CreateMojoVideoEncoderMetricsProviderFactory(DomWindow()->GetFrame()),
+-          CrossThreadUnretained(&start_signaling_event)));
+-
+-  {
+-    TRACE_EVENT("latency",
+-                "PeerConnectionDependencyFactory::CreatePeerConnectionFactory "
+-                "- Wait for start signaling");
+-    start_signaling_event.Wait();
+-  }
+-
+-  CHECK(pc_factory_);
+-  CHECK(socket_factory_);
+-  CHECK(GetSignalingThread());
+-}
+-
+-void PeerConnectionDependencyFactory::InitializeSignalingThread(
+-    const gfx::ColorSpace& render_color_space,
+-    media::GpuVideoAcceleratorFactories* gpu_factories,
+-    scoped_refptr<media::MojoVideoEncoderMetricsProviderFactory>
+-        video_encoder_metrics_provider_factory,
+-    base::WaitableEvent* event) {
+-  DCHECK(GetChromeSignalingThread().task_runner()->BelongsToCurrentThread());
+-  DCHECK(GetNetworkThread());
+-  // The task to initialize `signaling_thread_` was posted to the same thread,
+-  // so there is no need to wait on its event.
+-  DCHECK(GetSignalingThread());
+-  DCHECK(p2p_socket_dispatcher_);
+-
+-  net::NetworkTrafficAnnotationTag traffic_annotation =
+-      net::DefineNetworkTrafficAnnotation("webrtc_peer_connection", R"(
+-        semantics {
+-          sender: "WebRTC"
+-          description:
+-            "WebRTC is an API that provides web applications with Real Time "
+-            "Communication (RTC) capabilities. It is used to establish a "
+-            "secure session with a remote peer, transmitting and receiving "
+-            "audio, video and potentially other data."
+-          trigger:
+-            "Application creates an RTCPeerConnection and connects it to a "
+-            "remote peer by exchanging an SDP offer and answer."
+-          data:
+-            "Media encrypted using DTLS-SRTP, and protocol-level messages for "
+-            "the various subprotocols employed by WebRTC (including ICE, DTLS, "
+-            "RTCP, etc.). Note that ICE connectivity checks may leak the "
+-            "user's IP address(es), subject to the restrictions/guidance in "
+-            "https://datatracker.ietf.org/doc/draft-ietf-rtcweb-ip-handling."
+-          destination: OTHER
+-          destination_other:
+-            "A destination determined by the web application that created the "
+-            "connection."
+-        }
+-        policy {
+-          cookies_allowed: NO
+-          setting:
+-            "This feature cannot be disabled in settings, but it won't be used "
+-            "unless the application creates an RTCPeerConnection. Media can "
+-            "only be captured with user's consent, but data may be sent "
+-            "withouth that."
+-          policy_exception_justification:
+-            "Not implemented. 'WebRtcUdpPortRange' policy can limit the range "
+-            "of ports used by WebRTC, but there is no policy to generally "
+-            "block it."
+-        }
+-    )");
+-  // TODO(crbug.com/40265716): remove batch_udp_packets parameter.
+-  socket_factory_ = std::make_unique<IpcPacketSocketFactory>(
+-      p2p_socket_dispatcher_.Get(), traffic_annotation,
+-      /*batch_udp_packets=*/false);
+-
+-  gpu_factories_ = gpu_factories;
+-  // WrapCrossThreadWeakPersistent is safe below, because
+-  // PeerConnectionDependencyFactory (that holds `webrtc_video_perf_reporter_`)
+-  // outlives the encoders and decoders that are using the callback. The
+-  // lifetime of PeerConnectionDependencyFactory is tied to the ExecutionContext
+-  // and the destruction of the encoders and decoders is triggered by a call to
+-  // RTCPeerConnection::ContextDestroyed() which happens just before the
+-  // ExecutionContext is destroyed.
+-  std::unique_ptr<webrtc::VideoEncoderFactory> webrtc_encoder_factory =
+-      blink::CreateWebrtcVideoEncoderFactory(
+-          gpu_factories, std::move(video_encoder_metrics_provider_factory),
+-          ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-              &WebrtcVideoPerfReporter::StoreWebrtcVideoStats,
+-              WrapCrossThreadWeakPersistent(
+-                  webrtc_video_perf_reporter_.Get()))));
+-  std::unique_ptr<webrtc::VideoDecoderFactory> webrtc_decoder_factory =
+-      blink::CreateWebrtcVideoDecoderFactory(
+-          gpu_factories, render_color_space,
+-          ConvertToBaseRepeatingCallback(CrossThreadBindRepeating(
+-              &WebrtcVideoPerfReporter::StoreWebrtcVideoStats,
+-              WrapCrossThreadWeakPersistent(
+-                  webrtc_video_perf_reporter_.Get()))));
+-
+-  if (!encode_decode_capabilities_reported_) {
+-    encode_decode_capabilities_reported_ = true;
+-    if (gpu_factories) {
+-      // Wait until decoder and encoder support are known.
+-      gpu_factories->NotifyDecoderSupportKnown(
+-          BindOnce(&WaitForEncoderSupportReady, Unretained(gpu_factories)));
+-    } else {
+-      ReportUmaEncodeDecodeCapabilities(gpu_factories);
+-    }
+-  }
+-
+-  if (blink::Platform::Current()->UsesFakeCodecForPeerConnection()) {
+-    webrtc_encoder_factory =
+-        std::make_unique<webrtc::FakeVideoEncoderFactory>();
+-    webrtc_decoder_factory =
+-        std::make_unique<webrtc::FakeVideoDecoderFactory>();
+-  }
+-
+-  webrtc::PeerConnectionFactoryDependencies pcf_deps;
+-  // `worker_thread` is left null so WebRTC defaults to `network_thread`.
+-  pcf_deps.signaling_thread = GetSignalingThread();
+-  pcf_deps.network_thread = GetNetworkThread();
+-  pcf_deps.env = WebRtcEnvironment();
+-  pcf_deps.decode_metronome = StaticDeps().CreateDecodeMetronome();
+-  pcf_deps.encode_metronome = StaticDeps().MaybeCreateEncodeMetronome();
+-  pcf_deps.event_log_factory = std::make_unique<webrtc::RtcEventLogFactory>();
+-  pcf_deps.adm = audio_device_.get();
+-  pcf_deps.audio_encoder_factory = blink::CreateWebrtcAudioEncoderFactory();
+-  pcf_deps.audio_decoder_factory = blink::CreateWebrtcAudioDecoderFactory();
+-  pcf_deps.video_encoder_factory = std::move(webrtc_encoder_factory);
+-  pcf_deps.video_decoder_factory = std::move(webrtc_decoder_factory);
+-
+-  // Audio Processing Module (APM) instances are owned and handled by the Blink
+-  // media stream module.
+-  DCHECK_EQ(pcf_deps.audio_processing_builder, nullptr);
+-  webrtc::EnableMedia(pcf_deps);
+-  pc_factory_ = webrtc::CreateModularPeerConnectionFactory(std::move(pcf_deps));
+-  CHECK(pc_factory_.get());
+-
+-  webrtc::PeerConnectionFactoryInterface::Options factory_options;
+-  factory_options.disable_encryption =
+-      !blink::Platform::Current()->IsWebRtcEncryptionEnabled();
+-  pc_factory_->SetOptions(factory_options);
+-
+-  event->Signal();
+ }
+ 
+ bool PeerConnectionDependencyFactory::PeerConnectionFactoryCreated() {
+@@ -981,173 +196,43 @@
+     webrtc::PeerConnectionObserver* observer,
+     std::unique_ptr<webrtc::PeerConnectionTracerInterface> tracer,
+     ExceptionState& exception_state) {
+-  CHECK(observer);
+-  if (!GetPcFactory()) {
+-    return nullptr;
+-  }
+-
+-  webrtc::PeerConnectionDependencies dependencies(observer);
+-  dependencies.tracer = std::move(tracer);
+-  // |web_frame| may be null in tests, e.g. if
+-  // RTCPeerConnectionHandler::InitializeForTest() is used.
+-  if (web_frame) {
+-    dependencies.allocator = CreatePortAllocator(web_frame);
+-  }
+-  dependencies.async_dns_resolver_factory = CreateAsyncDnsResolverFactory();
+-  dependencies.lna_permission_factory =
+-      std::make_unique<LocalNetworkAccessPermissionFactory>(this);
+-  auto pc_or_error = GetPcFactory()->CreatePeerConnectionOrError(
+-      config, std::move(dependencies));
+-  if (pc_or_error.ok()) {
+-    return pc_or_error.value();
+-  } else {
+-    // Convert error
+-    ThrowExceptionFromRTCError(pc_or_error.error(), exception_state);
+-    return nullptr;
+-  }
++  return nullptr;
+ }
+ 
+ std::unique_ptr<webrtc::PortAllocator>
+ PeerConnectionDependencyFactory::CreatePortAllocator(
+     blink::WebLocalFrame* web_frame) {
+-  DCHECK(web_frame);
+-  EnsureInitialized();
+-
+-  // Copy the flag from Preference associated with this WebLocalFrame.
+-  P2PPortAllocator::Config port_config;
+-  uint16_t min_port = 0;
+-  uint16_t max_port = 0;
+-  bool allow_mdns_obfuscation = true;
+-
+-  // |media_permission| will be called to check mic/camera permission. If at
+-  // least one of them is granted, P2PPortAllocator is allowed to gather local
+-  // host IP addresses as ICE candidates. |media_permission| could be nullptr,
+-  // which means the permission will be granted automatically. This could be the
+-  // case when either the experiment is not enabled or the preference is not
+-  // enforced.
+-  //
+-  // Note on |media_permission| lifetime: |media_permission| is owned by a frame
+-  // (RenderFrameImpl). It is also stored as an indirect member of
+-  // RTCPeerConnectionHandler (through PeerConnection/PeerConnectionInterface ->
+-  // P2PPortAllocator -> FilteringNetworkManager -> |media_permission|).
+-  // The RTCPeerConnectionHandler is owned as RTCPeerConnection::m_peerHandler
+-  // in Blink, which will be reset in RTCPeerConnection::stop(). Since
+-  // ActiveDOMObject::stop() is guaranteed to be called before a frame is
+-  // detached, it is impossible for RTCPeerConnectionHandler to outlive the
+-  // frame. Therefore using a raw pointer of |media_permission| is safe here.
+-  media::MediaPermission* media_permission = nullptr;
+-  if (!Platform::Current()->ShouldEnforceWebRTCRoutingPreferences()) {
+-    port_config.enable_multiple_routes = true;
+-    port_config.enable_nonproxied_udp = true;
+-    VLOG(3) << "WebRTC routing preferences will not be enforced";
+-  } else {
+-    if (web_frame && web_frame->View()) {
+-      mojom::blink::WebRtcIpHandlingPolicy webrtc_ip_handling_policy;
+-      Platform::Current()->GetWebRTCRendererPreferences(
+-          web_frame, &webrtc_ip_handling_policy, &min_port, &max_port,
+-          &allow_mdns_obfuscation);
+-      DVLOG(1) << "Active WebRtcIPHandlingPolicy: "
+-               << ToString(webrtc_ip_handling_policy);
+-      // TODO(guoweis): |enable_multiple_routes| should be renamed to
+-      // |request_multiple_routes|. Whether local IP addresses could be
+-      // collected depends on if mic/camera permission is granted for this
+-      // origin.
+-      switch (webrtc_ip_handling_policy) {
+-        // TODO(guoweis): specify the flag of disabling local candidate
+-        // collection when webrtc is updated.
+-        case mojom::blink::WebRtcIpHandlingPolicy::kDefaultPublicInterfaceOnly:
+-        case mojom::blink::WebRtcIpHandlingPolicy::
+-            kDefaultPublicAndPrivateInterfaces:
+-          port_config.enable_multiple_routes = false;
+-          port_config.enable_nonproxied_udp = true;
+-          port_config.enable_default_local_candidate =
+-              (webrtc_ip_handling_policy ==
+-               mojom::blink::WebRtcIpHandlingPolicy::
+-                   kDefaultPublicAndPrivateInterfaces);
+-          break;
+-        case mojom::blink::WebRtcIpHandlingPolicy::kDisableNonProxiedUdp:
+-          port_config.enable_multiple_routes = false;
+-          port_config.enable_nonproxied_udp = false;
+-          break;
+-        case mojom::blink::WebRtcIpHandlingPolicy::kDefault:
+-          port_config.enable_multiple_routes = true;
+-          port_config.enable_nonproxied_udp = true;
+-          break;
+-      }
+-
+-      VLOG(3) << "WebRTC routing preferences: " << "policy: "
+-              << ToString(webrtc_ip_handling_policy)
+-              << ", multiple_routes: " << port_config.enable_multiple_routes
+-              << ", nonproxied_udp: " << port_config.enable_nonproxied_udp
+-              << ", min_udp_port: " << min_port
+-              << ", max_udp_port: " << max_port
+-              << ", allow_mdns_obfuscation: " << allow_mdns_obfuscation;
+-    }
+-    if (port_config.enable_multiple_routes) {
+-      media_permission =
+-          blink::Platform::Current()->GetWebRTCMediaPermission(web_frame);
+-    }
+-  }
+-
+-  std::unique_ptr<webrtc::NetworkManager> network_manager;
+-  if (port_config.enable_multiple_routes) {
+-    network_manager = std::make_unique<FilteringNetworkManager>(
+-        network_manager_.get(), media_permission, allow_mdns_obfuscation);
+-  } else {
+-    network_manager =
+-        std::make_unique<blink::EmptyNetworkManager>(network_manager_.get());
+-  }
+-
+-  auto port_allocator = std::make_unique<P2PPortAllocator>(
+-      std::move(network_manager), socket_factory_.get(), port_config,
+-      std::make_unique<LocalNetworkAccessPermissionFactory>(this));
+-  if (IsValidPortRange(min_port, max_port))
+-    port_allocator->SetPortRange(min_port, max_port);
+-
+-  return port_allocator;
++  return nullptr;
+ }
+ 
+ std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface>
+ PeerConnectionDependencyFactory::CreateAsyncDnsResolverFactory() {
+-  EnsureInitialized();
+-  return std::make_unique<ProxyAsyncDnsResolverFactory>(socket_factory_.get());
++  return nullptr;
+ }
+ 
+ scoped_refptr<webrtc::MediaStreamInterface>
+ PeerConnectionDependencyFactory::CreateLocalMediaStream(const String& label) {
+-  return GetPcFactory()->CreateLocalMediaStream(label.Utf8()).get();
++  return nullptr;
+ }
+ 
+ scoped_refptr<webrtc::VideoTrackSourceInterface>
+ PeerConnectionDependencyFactory::CreateVideoTrackSourceProxy(
+     webrtc::VideoTrackSourceInterface* source) {
+-  // PeerConnectionFactory needs to be instantiated to make sure that
+-  // signaling_thread_ exist.
+-  if (!PeerConnectionFactoryCreated())
+-    CreatePeerConnectionFactory();
+-
+-  return webrtc::CreateVideoTrackSourceProxy(GetSignalingThread(),
+-                                             GetNetworkThread(), source)
+-      .get();
++  return nullptr;
+ }
+ 
+ scoped_refptr<webrtc::VideoTrackInterface>
+ PeerConnectionDependencyFactory::CreateLocalVideoTrack(
+     const String& id,
+     webrtc::VideoTrackSourceInterface* source) {
+-  return GetPcFactory()
+-      ->CreateVideoTrack(
+-          webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>(source),
+-          id.Utf8())
+-      .get();
++  return nullptr;
+ }
+ 
+ webrtc::IceCandidate* PeerConnectionDependencyFactory::CreateIceCandidate(
+     const String& sdp_mid,
+     int sdp_mline_index,
+     const String& sdp) {
+-  return webrtc::CreateIceCandidate(sdp_mid.Utf8(), sdp_mline_index, sdp.Utf8(),
+-                                    nullptr);
++  return nullptr;
+ }
+ 
+ blink::WebRtcAudioDeviceImpl*
+@@ -1157,97 +242,17 @@
+   return audio_device_.get();
+ }
+ 
+-void PeerConnectionDependencyFactory::CreateIpcNetworkManagerOnNetworkThread(
+-    base::WaitableEvent* event,
+-    std::unique_ptr<MdnsResponderAdapter> mdns_responder) {
+-  DCHECK(GetChromeNetworkThread().task_runner()->BelongsToCurrentThread());
+-  DCHECK(GetNetworkThread());
+-
+-  network_manager_ = std::make_unique<blink::IpcNetworkManager>(
+-      p2p_socket_dispatcher_.Get(), std::move(mdns_responder));
+-
+-  event->Signal();
+-}
+-
+-void PeerConnectionDependencyFactory::DeleteIpcNetworkManager(
+-    std::unique_ptr<IpcNetworkManager> network_manager,
+-    base::WaitableEvent* event) {
+-  DCHECK(GetChromeNetworkThread().task_runner()->BelongsToCurrentThread());
+-  network_manager = nullptr;
+-  event->Signal();
+-}
+-
+-void PeerConnectionDependencyFactory::ContextDestroyed() {
+-  if (network_manager_) {
+-    PostCrossThreadTask(
+-        *GetWebRtcNetworkTaskRunner(), FROM_HERE,
+-        CrossThreadBindOnce(&IpcNetworkManager::ContextDestroyed,
+-                            CrossThreadUnretained(network_manager_.get())));
+-  }
+-}
+-
+-void PeerConnectionDependencyFactory::CleanupPeerConnectionFactory() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  DVLOG(1) << "PeerConnectionDependencyFactory::CleanupPeerConnectionFactory()";
+-  socket_factory_ = nullptr;
+-  // Not obtaining `signaling_thread` using GetWebRtcSignalingTaskRunner()
+-  // because that method triggers EnsureInitialized() and we're trying to
+-  // perform cleanup.
+-  scoped_refptr<base::SingleThreadTaskRunner> signaling_thread =
+-      GetChromeSignalingThread().IsRunning()
+-          ? GetChromeSignalingThread().task_runner()
+-          : nullptr;
+-  if (signaling_thread) {
+-    // To avoid a PROXY block-invoke to ~webrtc::PeerConnectionFactory(), we
+-    // move our reference to the signaling thread in a PostTask.
+-    PostCrossThreadTask(
+-        *signaling_thread, FROM_HERE,
+-        CrossThreadBindOnce(
+-            [](webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface>
+-                   pcf) {
+-              // The binding releases `pcf` on the signaling thread as this
+-              // method goes out of scope.
+-            },
+-            std::move(pc_factory_)));
+-  } else {
+-    pc_factory_ = nullptr;
+-  }
+-  DCHECK(!pc_factory_);
+-  if (network_manager_) {
+-    base::WaitableEvent event(base::WaitableEvent::ResetPolicy::MANUAL,
+-                              base::WaitableEvent::InitialState::NOT_SIGNALED);
+-    // The network manager needs to free its resources on the thread they were
+-    // created, which is the network thread.
+-    PostCrossThreadTask(
+-        *GetWebRtcNetworkTaskRunner(), FROM_HERE,
+-        CrossThreadBindOnce(
+-            &PeerConnectionDependencyFactory::DeleteIpcNetworkManager,
+-            std::move(network_manager_), CrossThreadUnretained(&event)));
+-    network_manager_ = nullptr;
+-    event.Wait();
+-  }
+-}
+-
+-void PeerConnectionDependencyFactory::EnsureInitialized() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  GetPcFactory();
+-}
++void PeerConnectionDependencyFactory::ContextDestroyed() {}
++void PeerConnectionDependencyFactory::EnsureInitialized() {}
+ 
+ scoped_refptr<base::SingleThreadTaskRunner>
+ PeerConnectionDependencyFactory::GetWebRtcNetworkTaskRunner() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  return GetChromeNetworkThread().IsRunning()
+-             ? GetChromeNetworkThread().task_runner()
+-             : nullptr;
++  return nullptr;
+ }
+ 
+ scoped_refptr<base::SingleThreadTaskRunner>
+ PeerConnectionDependencyFactory::GetWebRtcSignalingTaskRunner() {
+-  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  EnsureInitialized();
+-  return GetChromeSignalingThread().IsRunning()
+-             ? GetChromeSignalingThread().task_runner()
+-             : nullptr;
++  return nullptr;
+ }
+ 
+ void PeerConnectionDependencyFactory::EnsureWebRtcAudioDeviceImpl() {
+@@ -1261,43 +266,27 @@
+ 
+ std::unique_ptr<webrtc::RtpCapabilities>
+ PeerConnectionDependencyFactory::GetSenderCapabilities(const String& kind) {
+-  if (kind == "audio") {
+-    return std::make_unique<webrtc::RtpCapabilities>(
+-        GetPcFactory()->GetRtpSenderCapabilities(webrtc::MediaType::AUDIO));
+-  } else if (kind == "video") {
+-    return std::make_unique<webrtc::RtpCapabilities>(
+-        GetPcFactory()->GetRtpSenderCapabilities(webrtc::MediaType::VIDEO));
+-  }
+-  return nullptr;
++  return std::make_unique<webrtc::RtpCapabilities>();
+ }
+ 
+ std::unique_ptr<webrtc::RtpCapabilities>
+ PeerConnectionDependencyFactory::GetReceiverCapabilities(const String& kind) {
+-  if (kind == "audio") {
+-    return std::make_unique<webrtc::RtpCapabilities>(
+-        GetPcFactory()->GetRtpReceiverCapabilities(webrtc::MediaType::AUDIO));
+-  } else if (kind == "video") {
+-    return std::make_unique<webrtc::RtpCapabilities>(
+-        GetPcFactory()->GetRtpReceiverCapabilities(webrtc::MediaType::VIDEO));
+-  }
+-  return nullptr;
++  return std::make_unique<webrtc::RtpCapabilities>();
+ }
+ 
+ media::GpuVideoAcceleratorFactories*
+ PeerConnectionDependencyFactory::GetGpuFactories() {
+-  return gpu_factories_;
++  return nullptr;
+ }
+ 
+ void PeerConnectionDependencyFactory::Trace(Visitor* visitor) const {
+   Supplement<ExecutionContext>::Trace(visitor);
+   ExecutionContextLifecycleObserver::Trace(visitor);
+-  visitor->Trace(p2p_socket_dispatcher_);
+-  visitor->Trace(webrtc_video_perf_reporter_);
+ }
+ 
+ std::unique_ptr<webrtc::Metronome>
+ PeerConnectionDependencyFactory::CreateDecodeMetronome() {
+-  return StaticDeps().CreateDecodeMetronome();
++  return nullptr;
+ }
+ 
+ void PeerConnectionDependencyFactory::BindPermissionService(
+@@ -1315,7 +304,7 @@
+ std::unique_ptr<webrtc::LocalNetworkAccessPermissionFactoryInterface>
+ PeerConnectionDependencyFactory::
+     CreateLocalNetworkAccessPermissionFactoryForTesting() {
+-  return std::make_unique<LocalNetworkAccessPermissionFactory>(this);
++  return nullptr;
+ }
+ 
+ void PeerConnectionDependencyFactory::CountLocalNetworkAccess(
+diff --git a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.h b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.h
+--- a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.h
++++ b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.h
+@@ -90,9 +90,6 @@
+     : public GarbageCollected<PeerConnectionDependencyFactory>,
+       public Supplement<ExecutionContext>,
+       public ExecutionContextLifecycleObserver {
+-  USING_PRE_FINALIZER(PeerConnectionDependencyFactory,
+-                      CleanupPeerConnectionFactory);
+-
+  public:
+   static const char kSupplementName[];
+ 
+@@ -207,47 +204,9 @@
+   // ExecutionContextLifecycleObserver:
+   void ContextDestroyed() override;
+ 
+-  // Functions related to Stun probing trial to determine how fast we could send
+-  // Stun request without being dropped by NAT.
+-  void TryScheduleStunProbeTrial();
+-
+-  // Creates |pc_factory_|, which in turn is used for
+-  // creating PeerConnection objects.
+-  void CreatePeerConnectionFactory();
+-
+-  void InitializeSignalingThread(
+-      const gfx::ColorSpace& render_color_space,
+-      media::GpuVideoAcceleratorFactories* gpu_factories,
+-      scoped_refptr<media::MojoVideoEncoderMetricsProviderFactory>
+-          video_encoder_metrics_provider_factory,
+-      base::WaitableEvent* event);
+-
+-  void CreateIpcNetworkManagerOnNetworkThread(
+-      base::WaitableEvent* event,
+-      std::unique_ptr<MdnsResponderAdapter> mdns_responder);
+-  static void DeleteIpcNetworkManager(
+-      std::unique_ptr<IpcNetworkManager> network_manager,
+-      base::WaitableEvent* event);
+-  void CleanupPeerConnectionFactory();
+-
+-  // network_manager_ must be deleted on the network thread. The network manager
+-  // uses |p2p_socket_dispatcher_|.
+-  std::unique_ptr<IpcNetworkManager> network_manager_;
+-  std::unique_ptr<IpcPacketSocketFactory> socket_factory_;
+-
+-  Member<WebrtcVideoPerfReporter> webrtc_video_perf_reporter_;
+-
+   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory_;
+ 
+-  // Dispatches all P2P sockets.
+-  Member<P2PSocketDispatcher> p2p_socket_dispatcher_;
+-
+   scoped_refptr<blink::WebRtcAudioDeviceImpl> audio_device_;
+-
+-  raw_ptr<media::GpuVideoAcceleratorFactories> gpu_factories_;
+-
+-  bool encode_decode_capabilities_reported_ = false;
+-
+   THREAD_CHECKER(thread_checker_);
+ };
+ 
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_certificate_generator.cc b/third_party/blink/renderer/modules/peerconnection/rtc_certificate_generator.cc
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_certificate_generator.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_certificate_generator.cc
+@@ -26,95 +26,13 @@
+ namespace blink {
+ namespace {
+ 
+-// A certificate generation request spawned by
+-// |GenerateCertificateWithOptionalExpiration|. This
+-// is handled by a separate class so that reference counting can keep the
+-// request alive independently of the |RTCCertificateGenerator| that spawned it.
+-class RTCCertificateGeneratorRequest
+-    : public ThreadSafeRefCounted<RTCCertificateGeneratorRequest> {
+- public:
+-  RTCCertificateGeneratorRequest(
+-      const scoped_refptr<base::SingleThreadTaskRunner>& main_thread,
+-      const scoped_refptr<base::SingleThreadTaskRunner>& worker_thread)
+-      : main_thread_(main_thread), worker_thread_(worker_thread) {
+-    DCHECK(main_thread_);
+-    DCHECK(worker_thread_);
+-  }
+-
+-  void GenerateCertificateAsync(const webrtc::KeyParams& key_params,
+-                                const std::optional<uint64_t>& expires_ms,
+-                                RTCCertificateCallback completion_callback) {
+-    DCHECK(main_thread_->BelongsToCurrentThread());
+-    DCHECK(completion_callback);
+-
+-    PostCrossThreadTask(
+-        *worker_thread_, FROM_HERE,
+-        CrossThreadBindOnce(
+-            &RTCCertificateGeneratorRequest::GenerateCertificateOnWorkerThread,
+-            blink::RetainedRef(this), key_params, expires_ms,
+-            std::move(completion_callback)));
+-  }
+-
+- private:
+-  friend class ThreadSafeRefCounted<RTCCertificateGeneratorRequest>;
+-  ~RTCCertificateGeneratorRequest() {}
+-
+-  void GenerateCertificateOnWorkerThread(
+-      const webrtc::KeyParams key_params,
+-      const std::optional<uint64_t> expires_ms,
+-      RTCCertificateCallback completion_callback) {
+-    DCHECK(worker_thread_->BelongsToCurrentThread());
+-
+-    webrtc::scoped_refptr<webrtc::RTCCertificate> certificate =
+-        webrtc::RTCCertificateGenerator::GenerateCertificate(key_params,
+-                                                             expires_ms);
+-
+-    PostCrossThreadTask(
+-        *main_thread_, FROM_HERE,
+-        CrossThreadBindOnce(
+-            &RTCCertificateGeneratorRequest::DoCallbackOnMainThread,
+-            blink::RetainedRef(this), std::move(completion_callback),
+-            std::move(certificate)));
+-  }
+-
+-  void DoCallbackOnMainThread(
+-      RTCCertificateCallback completion_callback,
+-      webrtc::scoped_refptr<webrtc::RTCCertificate> certificate) {
+-    DCHECK(main_thread_->BelongsToCurrentThread());
+-    DCHECK(completion_callback);
+-    std::move(completion_callback).Run(std::move(certificate));
+-  }
+-
+-  // The main thread is the renderer thread.
+-  const scoped_refptr<base::SingleThreadTaskRunner> main_thread_;
+-  // The WebRTC worker thread.
+-  const scoped_refptr<base::SingleThreadTaskRunner> worker_thread_;
+-};
+-
+ void GenerateCertificateWithOptionalExpiration(
+     const webrtc::KeyParams& key_params,
+     const std::optional<uint64_t>& expires_ms,
+     RTCCertificateCallback completion_callback,
+     ExecutionContext& context,
+     scoped_refptr<base::SingleThreadTaskRunner> task_runner) {
+-  DCHECK(key_params.IsValid());
+-  if (context.IsContextDestroyed()) {
+-    // If the context is destroyed we won't be able to access the
+-    // PeerConnectionDependencyFactory. Reject the promise by returning a null
+-    // certificate.
+-    std::move(completion_callback).Run(nullptr);
+-    return;
+-  }
+-
+-  auto& pc_dependency_factory =
+-      blink::PeerConnectionDependencyFactory::From(context);
+-  pc_dependency_factory.EnsureInitialized();
+-
+-  scoped_refptr<RTCCertificateGeneratorRequest> request =
+-      base::MakeRefCounted<RTCCertificateGeneratorRequest>(
+-          task_runner, pc_dependency_factory.GetWebRtcNetworkTaskRunner());
+-  request->GenerateCertificateAsync(key_params, expires_ms,
+-                                    std::move(completion_callback));
++  std::move(completion_callback).Run(nullptr);
+ }
+ 
+ }  // namespace
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_transport/rtc_transport.cc b/third_party/blink/renderer/modules/peerconnection/rtc_transport/rtc_transport.cc
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_transport/rtc_transport.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_transport/rtc_transport.cc
+@@ -271,31 +271,9 @@
+ RtcTransport* RtcTransport::Create(ExecutionContext* context,
+                                    const RtcTransportConfig* config,
+                                    ExceptionState& exception_state) {
+-  auto* transport = MakeGarbageCollected<RtcTransport>(PassKey(), context);
+-
+-  std::unique_ptr<StunAndTurnServers> stun_and_turn_servers =
+-      ParseStunServers(config, exception_state);
+-  if (exception_state.HadException()) {
+-    return nullptr;
+-  }
+-  if (!config->hasIceControlling()) {
+-    exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
+-                                      "Missing iceControlling");
+-    return nullptr;
+-  }
+-  if (!config->hasWireProtocol()) {
+-    exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
+-                                      "Missing wireProtocol");
+-    return nullptr;
+-  }
+-
+-  RtcTransportDependencies::GetInitialized(
+-      *context,
+-      BindOnce(&RtcTransport::ContinueInitialization, WrapPersistent(transport),
+-               config->iceControlling(), std::move(stun_and_turn_servers),
+-               /*injected_datagram_connection=*/nullptr,
+-               ToWebrtcWireProtocol(config->wireProtocol())));
+-  return transport;
++  exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
++                                    "RTC transport is unavailable.");
++  return nullptr;
+ }
+ 
+ // static
+@@ -426,15 +404,9 @@
+              webrtc::DatagramConnection::WireProtocol wire_protocol) {
+             port_allocator->Initialize();
+ 
+-            webrtc::scoped_refptr<webrtc::DatagramConnection>
+-                datagram_connection =
+-                    injected_datagram_connection
+-                        ? injected_datagram_connection
+-                        : webrtc::CreateDatagramConnection(
+-                              env, std::move(port_allocator),
+-                              /*name=*/"RtcTransport", ice_controlling,
+-                              std::move(certificate), std::move(observer),
+-                              wire_protocol);
++            // Only CreateForTests can reach this path.
++            CHECK(injected_datagram_connection);
++            auto datagram_connection = std::move(injected_datagram_connection);
+ 
+             auto async_datagram_connection =
+                 std::make_unique<AsyncDatagramConnectionImpl>(
+diff --git a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.cc
+@@ -114,8 +114,6 @@
+ 
+ namespace blink {
+ 
+-using EncoderType = media::VideoEncodeAccelerator::Config::EncoderType;
+-
+ namespace {
+ 
+ constexpr const char kCategory[] = "media";
+@@ -163,133 +161,6 @@
+              : preferred_capacity;
+ }
+ 
+-media::VideoEncodeAccelerator::SupportedRateControlMode BitrateToSupportedMode(
+-    const media::Bitrate& bitrate) {
+-  switch (bitrate.mode()) {
+-    case media::Bitrate::Mode::kConstant:
+-      return media::VideoEncodeAccelerator::kConstantMode;
+-    case media::Bitrate::Mode::kVariable:
+-      return media::VideoEncodeAccelerator::kVariableMode
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+-             // On Android and ChromeOS we allow CBR-only encoders to be used
+-             // for VBR because most devices don't properly advertise support
+-             // for VBR encoding. In most cases they will initialize
+-             // successfully when configured for VBR.
+-             | media::VideoEncodeAccelerator::kConstantMode
+-#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+-          ;
+-
+-    case media::Bitrate::Mode::kExternal:
+-      return media::VideoEncodeAccelerator::kExternalMode;
+-  }
+-}
+-
+-media::EncoderStatus IsAcceleratedConfigurationSupported(
+-    media::VideoCodecProfile profile,
+-    const media::VideoEncoder::Options& options,
+-    media::GpuVideoAcceleratorFactories* gpu_factories,
+-    EncoderType required_encoder_type) {
+-  if (!gpu_factories || !gpu_factories->IsGpuVideoEncodeAcceleratorEnabled()) {
+-    return media::EncoderStatus::Codes::kEncoderAccelerationSupportMissing;
+-  }
+-
+-  // Hardware encoders only support subsamplings other than 4:2:0 for AV1
+-  // profile 1, where we require 4:4:4.
+-  // High bit depths are supported by HEVC Main10, AV1 Main and AV1 profile 1.
+-  // TODO(crbug.com/537818862): Advertise chroma_sampling and bit_depth on every
+-  // SupportedProfile and drop this hardcoded allowlist.
+-  if (profile != media::HEVCPROFILE_REXT) {
+-    media::VideoChromaSampling required_sampling =
+-        (profile == media::AV1PROFILE_PROFILE_HIGH)
+-            ? media::VideoChromaSampling::k444
+-            : media::VideoChromaSampling::k420;
+-
+-    const int bit_depth = options.bit_depth.value_or(8);
+-    const bool bit_depth_supported =
+-        bit_depth == 8 ||
+-        (bit_depth == 10 && (profile == media::HEVCPROFILE_MAIN10 ||
+-                             profile == media::AV1PROFILE_PROFILE_MAIN ||
+-                             profile == media::AV1PROFILE_PROFILE_HIGH));
+-    if ((options.subsampling.has_value() &&
+-         options.subsampling.value() != required_sampling) ||
+-        !bit_depth_supported) {
+-      return media::EncoderStatus::Codes::kEncoderUnsupportedConfig;
+-    }
+-  }
+-
+-  auto supported_profiles =
+-      gpu_factories->GetVideoEncodeAcceleratorSupportedProfiles().value_or(
+-          media::VideoEncodeAccelerator::SupportedProfiles());
+-
+-  if (supported_profiles.empty()) {
+-    return media::EncoderStatus::Codes::kEncoderAccelerationSupportMissing;
+-  }
+-
+-  bool found_supported_profile = false;
+-  for (auto& supported_profile : supported_profiles) {
+-    if (supported_profile.profile != profile) {
+-      continue;
+-    }
+-
+-    if (supported_profile.is_software_codec) {
+-      if (required_encoder_type == EncoderType::kHardware) {
+-        continue;
+-      }
+-    } else if (required_encoder_type == EncoderType::kSoftware) {
+-      continue;
+-    }
+-
+-    if (supported_profile.min_resolution.width() > options.frame_size.width() ||
+-        supported_profile.min_resolution.height() >
+-            options.frame_size.height()) {
+-      continue;
+-    }
+-
+-    if (supported_profile.max_resolution.width() < options.frame_size.width() ||
+-        supported_profile.max_resolution.height() <
+-            options.frame_size.height()) {
+-      continue;
+-    }
+-
+-    double max_supported_framerate =
+-        static_cast<double>(supported_profile.max_framerate_numerator) /
+-        supported_profile.max_framerate_denominator;
+-    if (options.framerate.has_value() &&
+-        options.framerate.value() > max_supported_framerate) {
+-      continue;
+-    }
+-
+-    if (options.scalability_mode.has_value() &&
+-        !std::ranges::contains(supported_profile.scalability_modes,
+-                               options.scalability_mode.value())) {
+-      continue;
+-    }
+-
+-    if (options.bitrate.has_value()) {
+-      auto mode = BitrateToSupportedMode(options.bitrate.value());
+-      if (!(mode & supported_profile.rate_control_modes)) {
+-        continue;
+-      }
+-    }
+-
+-    if (supported_profile.chroma_sampling.has_value() &&
+-        supported_profile.chroma_sampling.value() !=
+-            options.subsampling.value_or(media::VideoChromaSampling::k420)) {
+-      continue;
+-    }
+-    if (supported_profile.bit_depth.has_value() &&
+-        supported_profile.bit_depth.value() != options.bit_depth.value_or(8)) {
+-      continue;
+-    }
+-
+-    found_supported_profile = true;
+-    break;
+-  }
+-  return found_supported_profile
+-             ? media::EncoderStatus::Codes::kOk
+-             : media::EncoderStatus::Codes::kEncoderUnsupportedConfig;
+-}
+-
+ VideoEncoderTraits::ParsedConfig* ParseConfigStatic(
+     const VideoEncoderConfig* config,
+     ExceptionState& exception_state) {
+@@ -462,88 +333,8 @@
+ 
+ bool VerifyCodecSupportStatic(VideoEncoderTraits::ParsedConfig* config,
+                               String* js_error_message) {
+-  if (config->not_supported_error_message) {
+-    *js_error_message = *config->not_supported_error_message;
+-    return false;
+-  }
+-
+-  const auto& frame_size = config->options.frame_size;
+-  if (frame_size.height() > media::limits::kMaxDimension) {
+-    *js_error_message =
+-        Format("Invalid height; expected range from {} to {}, received {}.", 1,
+-               media::limits::kMaxDimension, frame_size.height());
+-    return false;
+-  }
+-  if (frame_size.width() > media::limits::kMaxDimension) {
+-    *js_error_message =
+-        Format("Invalid width; expected range from {} to {}, received {}.", 1,
+-               media::limits::kMaxDimension, frame_size.width());
+-    return false;
+-  }
+-  if (frame_size.Area64() > media::limits::kMaxCanvas) {
+-    *js_error_message = Format(
+-        "Invalid resolution; expected range from {} to {}, received {} ({} * "
+-        "{}).",
+-        1, media::limits::kMaxCanvas, frame_size.Area64(), frame_size.width(),
+-        frame_size.height());
+-    return false;
+-  }
+-
+-  switch (config->codec) {
+-    case media::VideoCodec::kAV1:
+-    case media::VideoCodec::kVP8:
+-    case media::VideoCodec::kVP9:
+-      break;
+-#if BUILDFLAG(ENABLE_PLATFORM_HEVC)
+-    case media::VideoCodec::kHEVC:
+-      if (config->profile != media::VideoCodecProfile::HEVCPROFILE_MAIN &&
+-          config->profile != media::VideoCodecProfile::HEVCPROFILE_MAIN10 &&
+-          config->profile != media::VideoCodecProfile::HEVCPROFILE_REXT) {
+-        *js_error_message = "Unsupported hevc profile.";
+-        return false;
+-      }
+-      break;
+-#endif
+-
+-    case media::VideoCodec::kH264: {
+-      if (config->options.frame_size.width() % 2 != 0 ||
+-          config->options.frame_size.height() % 2 != 0) {
+-        *js_error_message = "H264 only supports even sized frames.";
+-        return false;
+-      }
+-
+-      // Note: This calculation is incorrect for interlaced or MBAFF encoding;
+-      // but we don't support those and likely never will.
+-      gfx::Size coded_size(
+-          base::bits::AlignUp(
+-              base::checked_cast<uint32_t>(config->options.frame_size.width()),
+-              16u),
+-          base::bits::AlignUp(
+-              base::checked_cast<uint32_t>(config->options.frame_size.height()),
+-              16u));
+-      uint64_t coded_area = coded_size.Area64();
+-      uint64_t max_coded_area =
+-          media::H264LevelToMaxFS(config->level) * 16ull * 16ull;
+-      if (coded_area > max_coded_area) {
+-        *js_error_message = Format(
+-            "The provided resolution ({}) has a coded area ({}*{}={}) which "
+-            "exceeds the maximum coded area ({}) supported by the AVC level "
+-            "({:1.1f}) indicated by the codec string (0x{:02X}). You must "
+-            "either specify a lower resolution or higher AVC level.",
+-            config->options.frame_size.ToString(), coded_size.width(),
+-            coded_size.height(), coded_area, max_coded_area,
+-            config->level / 10.0f, config->level);
+-        return false;
+-      }
+-      break;
+-    }
+-
+-    default:
+-      *js_error_message = "Unsupported codec type.";
+-      return false;
+-  }
+-
+-  return true;
++  *js_error_message = "Video encoding is unavailable.";
++  return false;
+ }
+ 
+ VideoEncoderConfig* CopyConfig(
+@@ -640,18 +431,6 @@
+   return sii && si_format &&
+          std::ranges::contains(sii->GetCapabilities().skia_writable_yuv_formats,
+                                *si_format);
+-}
+-
+-EncoderType GetRequiredEncoderType(media::VideoCodecProfile profile,
+-                                   HardwarePreference hw_pref) {
+-  if (hw_pref != HardwarePreference::kPreferHardware &&
+-      media::MayHaveAndAllowSelectOSSoftwareEncoder(
+-          media::VideoCodecProfileToVideoCodec(profile))) {
+-    return hw_pref == HardwarePreference::kPreferSoftware
+-               ? EncoderType::kSoftware
+-               : EncoderType::kNoPreference;
+-  }
+-  return EncoderType::kHardware;
+ }
+ 
+ gfx::ColorSpace::MatrixID GetYuvMatrixForPrimaries(
+@@ -717,9 +496,9 @@
+ VideoEncoder* VideoEncoder::Create(ScriptState* script_state,
+                                    const VideoEncoderInit* init,
+                                    ExceptionState& exception_state) {
+-  auto* result =
+-      MakeGarbageCollected<VideoEncoder>(script_state, init, exception_state);
+-  return exception_state.HadException() ? nullptr : result;
++  exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
++                                    "Video encoding is unavailable.");
++  return nullptr;
+ }
+ 
+ VideoEncoder::VideoEncoder(ScriptState* script_state,
+@@ -749,124 +528,12 @@
+ }
+ 
+ base::expected<std::unique_ptr<media::VideoEncoder>, media::EncoderStatus>
+-VideoEncoder::CreateAcceleratedVideoEncoder(
+-    media::VideoCodecProfile profile,
+-    const media::VideoEncoder::Options& options,
+-    media::GpuVideoAcceleratorFactories* gpu_factories,
+-    HardwarePreference hw_pref) {
+-  auto required_encoder_type = GetRequiredEncoderType(profile, hw_pref);
+-  if (media::EncoderStatus result = IsAcceleratedConfigurationSupported(
+-          profile, options, gpu_factories, required_encoder_type);
+-      !result.is_ok()) {
+-    return base::unexpected(std::move(result));
+-  }
+-
+-  return std::unique_ptr<media::VideoEncoder>(
+-      std::make_unique<media::AsyncDestroyVideoEncoder<
+-          media::VideoEncodeAcceleratorAdapter>>(
+-          std::make_unique<media::VideoEncodeAcceleratorAdapter>(
+-              gpu_factories, logger_->log()->Clone(), callback_runner_,
+-              required_encoder_type)));
+-}
+-
+-std::unique_ptr<media::VideoEncoder> CreateAv1VideoEncoder() {
+-#if BUILDFLAG(ENABLE_LIBAOM)
+-  return std::make_unique<media::Av1VideoEncoder>();
+-#else
+-  return nullptr;
+-#endif  // BUILDFLAG(ENABLE_LIBAOM)
+-}
+-
+-std::unique_ptr<media::VideoEncoder> CreateVpxVideoEncoder() {
+-#if BUILDFLAG(ENABLE_LIBVPX)
+-  return std::make_unique<media::VpxVideoEncoder>();
+-#else
+-  return nullptr;
+-#endif  // BUILDFLAG(ENABLE_LIBVPX)
+-}
+-
+-std::unique_ptr<media::VideoEncoder> CreateOpenH264VideoEncoder() {
+-#if BUILDFLAG(ENABLE_OPENH264)
+-  return media::IsOpenH264SoftwareEncoderEnabled()
+-             ? media::CreateOpenH264VideoEncoder()
+-             : nullptr;
+-#else
+-  return nullptr;
+-#endif  // BUILDFLAG(ENABLE_OPENH264)
+-}
+-
+-// This method is static and takes |self| in order to make it possible to use it
+-// with a weak |this|. It's needed in to avoid a persistent reference cycle.
+-base::expected<std::unique_ptr<media::VideoEncoder>, media::EncoderStatus>
+-VideoEncoder::CreateSoftwareVideoEncoder(VideoEncoder* self,
+-                                         uint32_t reset_count,
+-                                         bool fallback,
+-                                         media::VideoCodec codec) {
+-  if (!self || self->state_.AsEnum() != V8CodecState::Enum::kConfigured ||
+-      self->reset_count_ != reset_count || !self->active_config_) {
+-    return base::unexpected(media::EncoderStatus::Codes::kEncoderIllegalState);
+-  }
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(self->sequence_checker_);
+-  std::unique_ptr<media::VideoEncoder> result;
+-  switch (codec) {
+-    case media::VideoCodec::kAV1:
+-      result = CreateAv1VideoEncoder();
+-      break;
+-    case media::VideoCodec::kVP8:
+-    case media::VideoCodec::kVP9:
+-      result = CreateVpxVideoEncoder();
+-      break;
+-    case media::VideoCodec::kH264:
+-      result = CreateOpenH264VideoEncoder();
+-      break;
+-    default:
+-      break;
+-  }
+-  if (!result) {
+-    return base::unexpected(
+-        media::EncoderStatus::Codes::kEncoderUnsupportedCodec);
+-  }
+-  if (fallback) {
+-    CHECK(self->encoder_metrics_provider_);
+-    self->encoder_metrics_provider_->Initialize(
+-        self->active_config_->profile, self->active_config_->options.frame_size,
+-        /*is_hardware_encoder=*/false,
+-        self->active_config_->options.scalability_mode.value_or(
+-            media::SVCScalabilityMode::kL1T1));
+-  }
+-  return std::unique_ptr<media::VideoEncoder>(
+-      std::make_unique<media::OffloadingVideoEncoder>(std::move(result),
+-                                                      self->callback_runner_));
+-}
+-
+-base::expected<std::unique_ptr<media::VideoEncoder>, media::EncoderStatus>
+ VideoEncoder::CreateMediaVideoEncoder(
+     const ParsedConfig& config,
+     media::GpuVideoAcceleratorFactories* gpu_factories,
+     bool& is_platform_encoder) {
+-  is_platform_encoder = true;
+-  if (config.hw_pref == HardwarePreference::kPreferHardware ||
+-      config.hw_pref == HardwarePreference::kNoPreference ||
+-      media::MayHaveAndAllowSelectOSSoftwareEncoder(config.codec)) {
+-    auto result = CreateAcceleratedVideoEncoder(config.profile, config.options,
+-                                                gpu_factories, config.hw_pref);
+-    if (config.hw_pref == HardwarePreference::kPreferHardware) {
+-      return result;
+-    } else if (result.has_value()) {
+-      // 'no-preference' or 'prefer-software' and we have OS software encoders.
+-      return std::unique_ptr<media::VideoEncoder>(
+-          std::make_unique<media::VideoEncoderFallback>(
+-              std::move(result).value(),
+-              ConvertToBaseOnceCallback(CrossThreadBindOnce(
+-                  &VideoEncoder::CreateSoftwareVideoEncoder,
+-                  MakeUnwrappingCrossThreadWeakHandle(this), reset_count_,
+-                  /*fallback=*/true, config.codec))));
+-    }
+-  }
+-
+   is_platform_encoder = false;
+-  return CreateSoftwareVideoEncoder(this, reset_count_, /*fallback=*/false,
+-                                    config.codec);
++  return base::unexpected(media::EncoderStatus::Codes::kEncoderUnsupportedCodec);
+ }
+ 
+ void VideoEncoder::ContinueConfigureAfterFlush(Request* request) {
+@@ -1823,75 +1490,6 @@
+       "either reorient the frames or reconfigure the encoder.");
+ }
+ 
+-void FindAnySupported(
+-    ScriptPromiseResolver<VideoEncoderSupport>* resolver,
+-    const GCedHeapVector<Member<VideoEncoderSupport>>& supports) {
+-  VideoEncoderSupport* result = nullptr;
+-  for (auto& support : supports) {
+-    result = support;
+-    if (result->supported()) {
+-      break;
+-    }
+-  }
+-  resolver->Resolve(result);
+-}
+-
+-static void isConfigSupportedWithSoftwareOnly(
+-    base::OnceCallback<void(VideoEncoderSupport*)> callback,
+-    VideoEncoderSupport* support,
+-    VideoEncoderTraits::ParsedConfig* config) {
+-  std::unique_ptr<media::VideoEncoder> software_encoder;
+-  switch (config->codec) {
+-    case media::VideoCodec::kAV1:
+-      software_encoder = CreateAv1VideoEncoder();
+-      break;
+-    case media::VideoCodec::kVP8:
+-    case media::VideoCodec::kVP9:
+-      software_encoder = CreateVpxVideoEncoder();
+-      break;
+-    case media::VideoCodec::kH264:
+-      software_encoder = CreateOpenH264VideoEncoder();
+-      break;
+-    default:
+-      break;
+-  }
+-  if (!software_encoder) {
+-    support->setSupported(false);
+-    std::move(callback).Run(support);
+-    return;
+-  }
+-
+-  std::optional<media::EncoderStatus> status;
+-  software_encoder->DisablePostedCallbacks();
+-  software_encoder->Initialize(
+-      config->profile, config->options, /*info_cb=*/base::DoNothing(),
+-      /*output_cb=*/base::DoNothing(),
+-      blink::BindOnce([](std::optional<media::EncoderStatus>* out,
+-                         media::EncoderStatus s) { *out = std::move(s); },
+-                      blink::Unretained(&status)));
+-  CHECK(status.has_value());
+-  software_encoder.reset();
+-
+-  support->setSupported(status->is_ok());
+-  std::move(callback).Run(support);
+-}
+-
+-static void isConfigSupportedWithHardwareOnly(
+-    CrossThreadOnceFunction<void(blink::VideoEncoderSupport*)> callback,
+-    VideoEncoderSupport* support,
+-    VideoEncoderTraits::ParsedConfig* config,
+-    media::GpuVideoAcceleratorFactories* gpu_factories) {
+-  auto required_encoder_type =
+-      GetRequiredEncoderType(config->profile, config->hw_pref);
+-  bool supported =
+-      IsAcceleratedConfigurationSupported(config->profile, config->options,
+-                                          gpu_factories, required_encoder_type)
+-          .is_ok();
+-  support->setSupported(supported);
+-  std::move(callback).Run(support);
+-}
+-
+-// static
+ ScriptPromise<VideoEncoderSupport> VideoEncoder::isConfigSupported(
+     ScriptState* script_state,
+     const VideoEncoderConfig* config,
+@@ -1903,64 +1501,10 @@
+   }
+   auto* config_copy = CopyConfig(*config, *parsed_config);
+ 
+-  // Run very basic coarse synchronous validation
+-  String unused_js_error_message;
+-  if (!VerifyCodecSupportStatic(parsed_config, &unused_js_error_message)) {
+-    auto* support = VideoEncoderSupport::Create();
+-    support->setConfig(config_copy);
+-    support->setSupported(false);
+-    return ToResolvedPromise<VideoEncoderSupport>(script_state, support);
+-  }
+-
+-  // Schedule tasks for determining hardware and software encoding support and
+-  // register them with HeapBarrierCallback.
+-  wtf_size_t num_callbacks = 0;
+-  if (parsed_config->hw_pref != HardwarePreference::kPreferSoftware ||
+-      media::MayHaveAndAllowSelectOSSoftwareEncoder(parsed_config->codec)) {
+-    ++num_callbacks;
+-  }
+-  if (parsed_config->hw_pref != HardwarePreference::kPreferHardware) {
+-    ++num_callbacks;
+-  }
+-  auto* resolver =
+-      MakeGarbageCollected<ScriptPromiseResolver<VideoEncoderSupport>>(
+-          script_state);
+-  auto promise = resolver->Promise();
+-  auto find_any_callback = HeapBarrierCallback<VideoEncoderSupport>(
+-      num_callbacks,
+-      ConvertToBaseOnceCallback(CrossThreadBindOnce(
+-          &FindAnySupported, MakeUnwrappingCrossThreadHandle(resolver))));
+-
+-  if (parsed_config->hw_pref != HardwarePreference::kPreferSoftware ||
+-      media::MayHaveAndAllowSelectOSSoftwareEncoder(parsed_config->codec)) {
+-    // Hardware support not denied, detect support by hardware encoders.
+-    auto* support = VideoEncoderSupport::Create();
+-    support->setConfig(config_copy);
+-    // `RetrieveGpuFactoriesWithKnownEncoderSupport()` may reply via
+-    // `SequencedTaskRunner::GetCurrentDefault()` or on the media thread, which
+-    // are not paused or frozen with the ExecutionContext. Bind explicitly to an
+-    // ExecutionContext task runner.
+-    auto gpu_retrieved_callback = blink::OutputCB(base::BindPostTask(
+-        ExecutionContext::From(script_state)
+-            ->GetTaskRunner(TaskType::kInternalDefault),
+-        ConvertToBaseOnceCallback(CrossThreadBindOnce(
+-            isConfigSupportedWithHardwareOnly,
+-            CrossThreadBindOnce(find_any_callback),
+-            MakeUnwrappingCrossThreadHandle(support),
+-            MakeUnwrappingCrossThreadHandle(parsed_config)))));
+-    RetrieveGpuFactoriesWithKnownEncoderSupport(
+-        std::move(gpu_retrieved_callback));
+-  }
+-
+-  if (parsed_config->hw_pref != HardwarePreference::kPreferHardware) {
+-    // Hardware support not required, detect support by software encoders.
+-    auto* support = VideoEncoderSupport::Create();
+-    support->setConfig(config_copy);
+-    isConfigSupportedWithSoftwareOnly(find_any_callback, support,
+-                                      parsed_config);
+-  }
+-
+-  return promise;
++  auto* support = VideoEncoderSupport::Create();
++  support->setConfig(config_copy);
++  support->setSupported(false);
++  return ToResolvedPromise<VideoEncoderSupport>(script_state, support);
+ }
+ 
+ HeapVector<Member<VideoEncoderBuffer>> VideoEncoder::getAllFrameBuffers(
+diff --git a/third_party/blink/renderer/modules/webcodecs/video_encoder.h b/third_party/blink/renderer/modules/webcodecs/video_encoder.h
+--- a/third_party/blink/renderer/modules/webcodecs/video_encoder.h
++++ b/third_party/blink/renderer/modules/webcodecs/video_encoder.h
+@@ -136,13 +136,6 @@
+                       media::VideoEncoder::EncodeOptions encode_options,
+                       media::VideoEncoder::EncoderStatusCB done_callback,
+                       scoped_refptr<media::VideoFrame> result_frame);
+-  static base::expected<std::unique_ptr<media::VideoEncoder>,
+-                        media::EncoderStatus>
+-  CreateSoftwareVideoEncoder(VideoEncoder* self,
+-                             uint32_t reset_count,
+-                             bool fallback,
+-                             media::VideoCodec codec);
+-
+   ParsedConfig* OnNewConfigure(const VideoEncoderConfig*,
+                                ExceptionState&) override;
+   bool VerifyCodecSupport(ParsedConfig*, String* js_error_message) override;
+@@ -161,12 +154,6 @@
+       Request* request,
+       media::GpuVideoAcceleratorFactories* gpu_factories);
+   void ContinueConfigureAfterFlush(Request* request);
+-  base::expected<std::unique_ptr<media::VideoEncoder>, media::EncoderStatus>
+-  CreateAcceleratedVideoEncoder(
+-      media::VideoCodecProfile profile,
+-      const media::VideoEncoder::Options& options,
+-      media::GpuVideoAcceleratorFactories* gpu_factories,
+-      HardwarePreference hw_pref);
+   bool CanReconfigure(ParsedConfig& original_config,
+                       ParsedConfig& new_config) override;
+ 
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1447,8 +1447,6 @@
+     "p2p/socket_client_impl.h",
+     "p2p/socket_dispatcher.cc",
+     "p2p/socket_dispatcher.h",
+-    "peerconnection/audio_codec_factory.cc",
+-    "peerconnection/audio_codec_factory.h",
+     "peerconnection/gpu_codec_support_waiter.cc",
+     "peerconnection/gpu_codec_support_waiter.h",
+     "peerconnection/linear_histogram.cc",
+@@ -1484,30 +1482,12 @@
+     "peerconnection/rtc_session_description_request.h",
+     "peerconnection/rtc_stats.cc",
+     "peerconnection/rtc_stats.h",
+-    "peerconnection/rtc_video_decoder_adapter.cc",
+-    "peerconnection/rtc_video_decoder_adapter.h",
+-    "peerconnection/rtc_video_decoder_factory.cc",
+-    "peerconnection/rtc_video_decoder_factory.h",
+-    "peerconnection/rtc_video_decoder_fallback_recorder.cc",
+-    "peerconnection/rtc_video_decoder_fallback_recorder.h",
+-    "peerconnection/rtc_video_encoder.cc",
+-    "peerconnection/rtc_video_encoder.h",
+-    "peerconnection/rtc_video_encoder_factory.cc",
+-    "peerconnection/rtc_video_encoder_factory.h",
+-    "peerconnection/rtc_video_encoder_media_log.cc",
+-    "peerconnection/rtc_video_encoder_media_log.h",
+     "peerconnection/rtc_void_request.h",
+     "peerconnection/sframe_encryptor_adapter.cc",
+     "peerconnection/sframe_encryptor_adapter.h",
+-    "peerconnection/stats_collecting_decoder.cc",
+-    "peerconnection/stats_collecting_decoder.h",
+-    "peerconnection/stats_collecting_encoder.cc",
+-    "peerconnection/stats_collecting_encoder.h",
+     "peerconnection/stats_collector.cc",
+     "peerconnection/stats_collector.h",
+     "peerconnection/two_keys_adapter_map.h",
+-    "peerconnection/video_codec_factory.cc",
+-    "peerconnection/video_codec_factory.h",
+     "peerconnection/vsync_provider.cc",
+     "peerconnection/vsync_provider.h",
+     "peerconnection/vsync_tick_provider.cc",
+diff --git a/third_party/blink/renderer/platform/peerconnection/webrtc_decoding_info_handler.cc b/third_party/blink/renderer/platform/peerconnection/webrtc_decoding_info_handler.cc
+--- a/third_party/blink/renderer/platform/peerconnection/webrtc_decoding_info_handler.cc
++++ b/third_party/blink/renderer/platform/peerconnection/webrtc_decoding_info_handler.cc
+@@ -33,31 +33,8 @@
+ 
+ namespace blink {
+ WebrtcDecodingInfoHandler* WebrtcDecodingInfoHandler::Instance() {
+-  if (!IsMainThread()) {
+-    static base::NoDestructor<WebrtcDecodingInfoHandler> worker_instance(
+-        nullptr);
+-    return worker_instance.get();
+-  }
+-  static base::NoDestructor<WebrtcDecodingInfoHandler> main_thread_instance;
+-  return main_thread_instance.get();
++  return nullptr;
+ }
+-
+-WebrtcDecodingInfoHandler::WebrtcDecodingInfoHandler()
+-    : WebrtcDecodingInfoHandler(Platform::Current()
+-                                    ? Platform::Current()->GetGpuFactories()
+-                                    : nullptr) {}
+-
+-WebrtcDecodingInfoHandler::WebrtcDecodingInfoHandler(
+-    media::GpuVideoAcceleratorFactories* gpu_factories)
+-    : WebrtcDecodingInfoHandler(
+-          blink::CreateWebrtcVideoDecoderFactory(
+-              gpu_factories,
+-              Platform::Current()
+-                  ? Platform::Current()->GetRenderingColorSpace()
+-                  : gfx::ColorSpace(),
+-              base::DoNothing()),
+-          blink::CreateWebrtcAudioDecoderFactory(),
+-          gpu_factories) {}
+ 
+ WebrtcDecodingInfoHandler::WebrtcDecodingInfoHandler(
+     std::unique_ptr<webrtc::VideoDecoderFactory> video_decoder_factory,
+diff --git a/third_party/blink/renderer/platform/peerconnection/webrtc_encoding_info_handler.cc b/third_party/blink/renderer/platform/peerconnection/webrtc_encoding_info_handler.cc
+--- a/third_party/blink/renderer/platform/peerconnection/webrtc_encoding_info_handler.cc
++++ b/third_party/blink/renderer/platform/peerconnection/webrtc_encoding_info_handler.cc
+@@ -35,31 +35,8 @@
+ namespace blink {
+ 
+ WebrtcEncodingInfoHandler* WebrtcEncodingInfoHandler::Instance() {
+-  if (!IsMainThread()) {
+-    static base::NoDestructor<WebrtcEncodingInfoHandler> worker_instance(
+-        nullptr);
+-    return worker_instance.get();
+-  }
+-  static base::NoDestructor<WebrtcEncodingInfoHandler> main_thread_instance;
+-  return main_thread_instance.get();
++  return nullptr;
+ }
+-
+-WebrtcEncodingInfoHandler::WebrtcEncodingInfoHandler()
+-    : WebrtcEncodingInfoHandler(Platform::Current()
+-                                    ? Platform::Current()->GetGpuFactories()
+-                                    : nullptr) {}
+-
+-// |encoder_metrics_provider_factory| is not used unless
+-// RTCVideoEncoder::InitEncode() is called.
+-WebrtcEncodingInfoHandler::WebrtcEncodingInfoHandler(
+-    media::GpuVideoAcceleratorFactories* gpu_factories)
+-    : WebrtcEncodingInfoHandler(
+-          blink::CreateWebrtcVideoEncoderFactory(
+-              gpu_factories,
+-              /*encoder_metrics_provider_factory=*/nullptr,
+-              base::DoNothing()),
+-          blink::CreateWebrtcAudioEncoderFactory(),
+-          gpu_factories) {}
+ 
+ WebrtcEncodingInfoHandler::WebrtcEncodingInfoHandler(
+     std::unique_ptr<webrtc::VideoEncoderFactory> video_encoder_factory,
+diff --git a/third_party/webrtc_overrides/BUILD.gn b/third_party/webrtc_overrides/BUILD.gn
+--- a/third_party/webrtc_overrides/BUILD.gn
++++ b/third_party/webrtc_overrides/BUILD.gn
+@@ -21,14 +21,11 @@
+   ":task_queue_factory",
+   "//third_party/webrtc/api:async_dns_resolver",
+   "//third_party/webrtc/api:candidate",
+-  "//third_party/webrtc/api:create_modular_peer_connection_factory",
+   "//third_party/webrtc/api:data_channel_event_observer_interface",
+   "//third_party/webrtc/api:data_channel_interface",
+   "//third_party/webrtc/api:datagram_connection",
+-  "//third_party/webrtc/api:datagram_connection_factory",
+   "//third_party/webrtc/api:dtls_transport_interface",
+   "//third_party/webrtc/api:dtmf_sender_interface",
+-  "//third_party/webrtc/api:enable_media",
+   "//third_party/webrtc/api:fec_controller_api",
+   "//third_party/webrtc/api:field_trials_view",
+   "//third_party/webrtc/api:frame_transformer_factory",
+@@ -75,23 +72,12 @@
+   "//third_party/webrtc/api/audio:neural_residual_echo_estimator_creator",
+   "//third_party/webrtc/api/audio:tflite_model_handle",
+   "//third_party/webrtc/api/audio_codecs:audio_codecs_api",
+-  "//third_party/webrtc/api/audio_codecs/L16:audio_decoder_L16",
+-  "//third_party/webrtc/api/audio_codecs/L16:audio_encoder_L16",
+-  "//third_party/webrtc/api/audio_codecs/g711:audio_decoder_g711",
+-  "//third_party/webrtc/api/audio_codecs/g711:audio_encoder_g711",
+-  "//third_party/webrtc/api/audio_codecs/g722:audio_decoder_g722",
+-  "//third_party/webrtc/api/audio_codecs/g722:audio_encoder_g722",
+-  "//third_party/webrtc/api/audio_codecs/opus:audio_decoder_multiopus",
+-  "//third_party/webrtc/api/audio_codecs/opus:audio_decoder_opus",
+-  "//third_party/webrtc/api/audio_codecs/opus:audio_encoder_multiopus",
+-  "//third_party/webrtc/api/audio_codecs/opus:audio_encoder_opus",
+   "//third_party/webrtc/api/crypto:frame_encryptor_interface",
+   "//third_party/webrtc/api/crypto:options",
+   "//third_party/webrtc/api/environment",
+   "//third_party/webrtc/api/environment:environment_factory",
+   "//third_party/webrtc/api/metronome",
+   "//third_party/webrtc/api/numerics:sequence_number_unwrapper",
+-  "//third_party/webrtc/api/rtc_event_log:rtc_event_log_factory",
+   "//third_party/webrtc/api/task_queue",
+   "//third_party/webrtc/api/transport:ecn_marking",
+   "//third_party/webrtc/api/transport:enums",
+@@ -115,8 +101,6 @@
+   "//third_party/webrtc/api/video:video_frame_metadata",
+   "//third_party/webrtc/api/video:video_frame_type",
+   "//third_party/webrtc/api/video:video_rtp_headers",
+-  "//third_party/webrtc/api/video_codecs:builtin_video_decoder_factory",
+-  "//third_party/webrtc/api/video_codecs:rtc_software_fallback_wrappers",
+   "//third_party/webrtc/api/video_codecs:scalability_mode",
+   "//third_party/webrtc/api/video_codecs:video_codecs_api",
+   "//third_party/webrtc/call:simulated_network",
+@@ -125,9 +109,7 @@
+   "//third_party/webrtc/media:codec",
+   "//third_party/webrtc/media:media_channel",
+   "//third_party/webrtc/media:media_constants",
+-  "//third_party/webrtc/media:rtc_audio_video",
+   "//third_party/webrtc/media:rtc_internal_video_codecs",
+-  "//third_party/webrtc/media:rtc_simulcast_encoder_adapter",
+   "//third_party/webrtc/media:rtp_utils",
+   "//third_party/webrtc/media:turn_utils",
+   "//third_party/webrtc/modules/audio_device",
+@@ -140,7 +122,6 @@
+   "//third_party/webrtc/modules/video_coding:codec_globals_headers",
+   "//third_party/webrtc/modules/video_coding:video_codec_interface",
+   "//third_party/webrtc/modules/video_coding:video_coding_utility",
+-  "//third_party/webrtc/modules/video_coding:webrtc_h264",
+   "//third_party/webrtc/modules/video_coding/svc:scalability_mode_util",
+   "//third_party/webrtc/modules/video_coding/svc:scalability_structures",
+   "//third_party/webrtc/modules/video_coding/svc:scalable_video_controller",
+@@ -161,7 +142,6 @@
+   "//third_party/webrtc/p2p:transport_description",
+   "//third_party/webrtc/pc:ice_server_parsing",
+   "//third_party/webrtc/pc:media_session",
+-  "//third_party/webrtc/pc:rtc_pc",
+   "//third_party/webrtc/pc:session_description",
+   "//third_party/webrtc/pc:webrtc_sdp",
+   "//third_party/webrtc/rtc_base:async_dns_resolver",

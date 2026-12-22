@@ -66,7 +66,10 @@
 #include "shell/browser/serial/serial_chooser_context.h"
 #include "shell/browser/special_storage_policy.h"
 #include "shell/browser/ui/inspectable_web_contents.h"
+#include "electron/buildflags/buildflags.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/ui/webui/accessibility_ui.h"
+#endif
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_view_manager.h"
 #include "shell/browser/zoom_level_delegate.h"
@@ -489,12 +492,16 @@ void ElectronBrowserContext::InitPrefs() {
   base::PathService::Get(chrome::DIR_DEFAULT_DOWNLOADS, &download_dir);
   registry->RegisterFilePathPref(prefs::kDownloadDefaultDirectory,
                                  download_dir);
+#if !BUILDFLAG(WEBVIEW3_CORE)
   registry->RegisterDictionaryPref(prefs::kDevToolsFileSystemPaths);
+#endif
   InspectableWebContents::RegisterPrefs(registry.get());
   MediaDeviceIDSalt::RegisterPrefs(registry.get());
   ZoomLevelDelegate::RegisterPrefs(registry.get());
   PrefProxyConfigTrackerImpl::RegisterPrefs(registry.get());
+#if !BUILDFLAG(WEBVIEW3_CORE)
   ElectronAccessibilityUIMessageHandler::RegisterPrefs(registry.get());
+#endif
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   if (!in_memory_)
     extensions::ExtensionPrefs::RegisterProfilePrefs(registry.get());

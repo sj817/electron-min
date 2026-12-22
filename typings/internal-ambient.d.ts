@@ -22,6 +22,7 @@ declare namespace NodeJS {
     isPDFViewerEnabled(): boolean;
     isExtensionsEnabled(): boolean;
     isPrintingEnabled(): boolean;
+    isContentTracingEnabled(): boolean;
     isPromptAPIEnabled(): boolean;
     isComponentBuild(): boolean;
     isRunAsNodeEnabled(): boolean;
@@ -71,6 +72,7 @@ declare namespace NodeJS {
     realpath(path: string): string | false;
     copyFileOut(path: string): string | false;
     getFdAndValidateIntegrityLater(): number | -1;
+    readExternalAsciiString(offset: number, size: number): string | undefined;
   }
 
   interface AsarBinding {

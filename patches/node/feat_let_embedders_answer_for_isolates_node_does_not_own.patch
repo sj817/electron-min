@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: feat: let embedders answer for isolates Node does not own
+
+With Chromium's --single-process the renderer's Blink isolates share the
+process-wide V8 platform, which in Electron is NodePlatform. Looking them
+up hit the "not registered" CHECK on the first GetForegroundTaskRunner().
+SetForeignIsolateHooks() lets the embedder supply the task runners for
+such isolates; registered isolates are unaffected.
+
+diff --git a/src/node.h b/src/node.h
+index 70e2b419..0e2588c6 100644
+--- a/src/node.h
++++ b/src/node.h
+@@ -384,6 +384,17 @@ class NODE_EXTERN IsolatePlatformDelegate {
+   virtual bool IdleTasksEnabled() = 0;
+ };
+ 
++// An embedder whose process-wide V8 platform is Node's, but which also runs
++// isolates Node does not know about (for example Chromium's Blink when the
++// renderer runs in the browser process), answers for those isolates here
++// instead of hitting the "not registered" CHECK.
++struct ForeignIsolateHooks {
++  std::shared_ptr<v8::TaskRunner> (*foreground_task_runner)(v8::Isolate*,
++                                                            v8::TaskPriority);
++  bool (*idle_tasks_enabled)(v8::Isolate*);
++};
++NODE_EXTERN void SetForeignIsolateHooks(const ForeignIsolateHooks& hooks);
++
+ class NODE_EXTERN MultiIsolatePlatform : public v8::Platform {
+  public:
+   ~MultiIsolatePlatform() override = default;
+diff --git a/src/node_platform.cc b/src/node_platform.cc
+index 0ec2a4ef..cec98dbe 100644
+--- a/src/node_platform.cc
++++ b/src/node_platform.cc
+@@ -739,12 +739,36 @@ std::unique_ptr<v8::JobHandle> NodePlatform::CreateJobImpl(
+       this, priority, std::move(job_task), NumberOfWorkerThreads());
+ }
+ 
++namespace {
++ForeignIsolateHooks g_foreign_isolate_hooks{};
++}  // namespace
++
++void SetForeignIsolateHooks(const ForeignIsolateHooks& hooks) {
++  g_foreign_isolate_hooks = hooks;
++}
++
++IsolatePlatformDelegate* NodePlatform::FindIsolate(Isolate* isolate) {
++  Mutex::ScopedLock lock(per_isolate_mutex_);
++  auto it = per_isolate_.find(isolate);
++  return it == per_isolate_.end() ? nullptr : it->second.first;
++}
++
+ bool NodePlatform::IdleTasksEnabled(Isolate* isolate) {
++  if (g_foreign_isolate_hooks.idle_tasks_enabled) {
++    if (IsolatePlatformDelegate* delegate = FindIsolate(isolate))
++      return delegate->IdleTasksEnabled();
++    return g_foreign_isolate_hooks.idle_tasks_enabled(isolate);
++  }
+   return ForIsolate(isolate)->IdleTasksEnabled();
+ }
+ 
+ std::shared_ptr<v8::TaskRunner> NodePlatform::GetForegroundTaskRunner(
+     Isolate* isolate, v8::TaskPriority priority) {
++  if (g_foreign_isolate_hooks.foreground_task_runner) {
++    if (IsolatePlatformDelegate* delegate = FindIsolate(isolate))
++      return delegate->GetForegroundTaskRunner();
++    return g_foreign_isolate_hooks.foreground_task_runner(isolate, priority);
++  }
+   return ForIsolate(isolate)->GetForegroundTaskRunner();
+ }
+ 
+diff --git a/src/node_platform.h b/src/node_platform.h
+index 5c5ef9d9..60e2f36e 100644
+--- a/src/node_platform.h
++++ b/src/node_platform.h
+@@ -271,6 +271,8 @@ class NodePlatform : public MultiIsolatePlatform {
+ 
+  private:
+   IsolatePlatformDelegate* ForIsolate(v8::Isolate* isolate);
++  // Like ForIsolate() but returns nullptr for an unregistered isolate.
++  IsolatePlatformDelegate* FindIsolate(v8::Isolate* isolate);
+   std::shared_ptr<PerIsolatePlatformData> ForNodeIsolate(v8::Isolate* isolate);
+ 
+   Mutex per_isolate_mutex_;

@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: network: omit HTTP emulation wrappers and speculative matching
+
+Keep the standard CORS loader and its Mojo receiver lifetime. Do not start
+NetworkContext prefetches or wrap HTTP transactions for legacy emulation.
+Socket-level sessions and other transports keep their existing routing.
+
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -129,14 +129,8 @@
+     "pending_callback_chain.h",
+     "pervasive_resources/shared_resource_checker.cc",
+     "pervasive_resources/shared_resource_checker.h",
+-    "prefetch_cache.cc",
+-    "prefetch_cache.h",
+-    "prefetch_matches.cc",
+-    "prefetch_matches.h",
+     "prefetch_matching_url_loader_factory.cc",
+     "prefetch_matching_url_loader_factory.h",
+-    "prefetch_url_loader_client.cc",
+-    "prefetch_url_loader_client.h",
+     "proxy_auto_config_library.cc",
+     "proxy_auto_config_library.h",
+     "proxy_checking_host_resolver_request.cc",
+@@ -233,12 +227,6 @@
+     "throttling/throttling_controller.h",
+     "throttling/throttling_network_interceptor.cc",
+     "throttling/throttling_network_interceptor.h",
+-    "throttling/throttling_network_transaction.cc",
+-    "throttling/throttling_network_transaction.h",
+-    "throttling/throttling_network_transaction_factory.cc",
+-    "throttling/throttling_network_transaction_factory.h",
+-    "throttling/throttling_upload_data_stream.cc",
+-    "throttling/throttling_upload_data_stream.h",
+     "tls_client_socket.cc",
+     "tls_client_socket.h",
+     "tls_socket_factory.cc",
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -149,9 +149,7 @@
+ #include "services/network/network_service_proxy_delegate.h"
+ #include "services/network/oblivious_http_request_handler.h"
+ #include "services/network/pervasive_resources/shared_resource_checker.h"
+-#include "services/network/prefetch_cache.h"
+ #include "services/network/prefetch_matching_url_loader_factory.h"
+-#include "services/network/prefetch_url_loader_client.h"
+ #include "services/network/proxy_checking_host_resolver_request.h"
+ #include "services/network/proxy_config_service_mojo.h"
+ #include "services/network/proxy_lookup_request.h"
+@@ -183,7 +181,6 @@
+ #include "services/network/throttling/network_conditions.h"
+ #include "services/network/throttling/throttling_controller.h"
+ #include "services/network/throttling/throttling_network_interceptor.h"
+-#include "services/network/throttling/throttling_network_transaction_factory.h"
+ #include "services/network/trust_tokens/expiry_inspecting_record_expiry_delegate.h"
+ #include "services/network/trust_tokens/in_memory_trust_token_persister.h"
+ #include "services/network/trust_tokens/pending_trust_token_store.h"
+@@ -653,52 +650,6 @@
+   full_path =
+       file_paths->data_directory.path().Append(relative_file_path->value());
+   return true;
+-}
+-
+-// Produces URLLoaderFactoryParams suitable for a prefetch. Generally this
+-// should match the params that are used for subresource fetches to render
+-// processes.
+-mojom::URLLoaderFactoryParamsPtr CreateURLLoaderFactoryParamsForPrefetch() {
+-  auto params = mojom::URLLoaderFactoryParams::New();
+-  params->process_id = OriginatingProcessId::browser();
+-  // We want to be able to use TrustedParams to set the IsolationInfo for each
+-  // prefetch separately, so make it trusted.
+-  // TODO(crbug.com/342445996): Maybe stop using TrustedParams and lock this
+-  // down?
+-  params->is_trusted = true;
+-
+-  // This can be set to true by the content::switches::kDisableWebSecurity
+-  // switch, but that's not available in the network service. The consequences
+-  // of this being disabled should just be that prefetches fail where this flag
+-  // would have taken effect.
+-  // TODO(crbug.com/342445996): Pass this through from the caller.
+-  //
+-  // Android WebView also disables web security when the
+-  // `allow_universal_access_from_file_urls` flag is set, however, WebView
+-  // doesn't currently support prefetch anyway.
+-  params->disable_web_security = false;
+-
+-  // TODO(crbug.com/342445996): Find out if we need to set anything here.
+-  params->client_security_state = mojom::ClientSecurityState::New();
+-
+-  // TODO(crbug.com/342445996): params->coep_reporter
+-
+-  // --disable-web-security also disables Opaque Response Blocking (ORB).
+-  params->is_orb_enabled = !params->disable_web_security;
+-
+-  // TODO(crbug.com/342445996): trust_token_issuance_policy,
+-  // trust_token_redemption_policy
+-
+-  // TODO(crbug.com/342445996): Add observers as needed for DevTools support,
+-  // etc.
+-
+-  // TODO(crbug.com/342445996): params->cookie_setting_overrides
+-
+-  params->debug_tag = "CreateURLLoaderFactoryParamsForPrefetch";
+-
+-  // TODO(crbug.com/342445996): params->require_cross_site_requests_for_cookies
+-
+-  return params;
+ }
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
+@@ -934,12 +885,8 @@
+       receiver_(std::in_place_type<Receiver>, this),
+       cors_preflight_controller_(network_service),
+       ohttp_handler_(this),
+-      prefetch_enabled_(
+-          base::FeatureList::IsEnabled(features::kNetworkContextPrefetch)),
+       cors_non_wildcard_request_headers_support_(base::FeatureList::IsEnabled(
+           features::kCorsNonWildcardRequestHeadersSupport)),
+-      prefetch_cache_(prefetch_enabled_ ? std::make_unique<PrefetchCache>()
+-                                        : nullptr),
+       variations_headers_(std::move(params_->initial_variations_headers)) {
+   TRACE_EVENT0("loading", "NetworkContext::NetworkContext");
+ 
+@@ -1096,10 +1043,6 @@
+             std::move(params_->http_cache_file_operations_factory));
+   }
+ 
+-  if (prefetch_enabled_) {
+-    InitializePrefetchURLLoaderFactory();
+-  }
+-
+   device_bound_session_manager_ = DeviceBoundSessionManager::Create(
+       url_request_context_->device_bound_session_service(),
+       cookie_manager_.get());
+@@ -1148,11 +1091,7 @@
+       cors_exempt_header_list_(cors_exempt_header_list.begin(),
+                                cors_exempt_header_list.end()),
+       cors_preflight_controller_(network_service),
+-      ohttp_handler_(this),
+-      prefetch_enabled_(
+-          base::FeatureList::IsEnabled(features::kNetworkContextPrefetch)),
+-      prefetch_cache_(prefetch_enabled_ ? std::make_unique<PrefetchCache>()
+-                                        : nullptr) {
++      ohttp_handler_(this) {
+   TRACE_EVENT0("loading", "NetworkContext::NetworkContext");
+ 
+   if (features::ShouldBindNetworkContextDirectReceiver()) {
+@@ -1172,10 +1111,6 @@
+     network_service_->RegisterNetworkContext(this);
+   }
+   resource_scheduler_ = std::make_unique<ResourceScheduler>();
+-
+-  if (prefetch_enabled_) {
+-    InitializePrefetchURLLoaderFactory();
+-  }
+ }
+ 
+ #if BUILDFLAG(ENABLE_WEBSOCKETS)
+@@ -1328,8 +1263,7 @@
+   url_loader_factories_.emplace(
+       std::make_unique<PrefetchMatchingURLLoaderFactory>(
+           this, std::move(params), std::move(resource_scheduler_client),
+-          std::move(receiver), &cors_origin_access_list_,
+-          prefetch_cache_.get()));
++          std::move(receiver), &cors_origin_access_list_));
+ }
+ 
+ void NetworkContext::CreateURLLoaderFactoryForCertNetFetcher(
+@@ -2464,14 +2398,8 @@
+   session->session = net::CreateIsolatedHttpNetworkSession(
+       url_request_context_, session->socket_factory.get(),
+       session->http_server_properties.get());
+-  // Mirror the primary context's transaction-factory wrapper stack
+-  // (HttpNetworkLayer -> ThrottlingNetworkTransactionFactory ->
+-  // SharedDictionaryNetworkTransactionFactory -> HttpCache) so isolated
+-  // sessions keep legacy-throttling semantics (a passthrough unless legacy
+-  // conditions are configured) and Compression Dictionary Transport.
+   std::unique_ptr<net::HttpTransactionFactory> transaction_factory =
+-      std::make_unique<ThrottlingNetworkTransactionFactory>(
+-          std::make_unique<net::HttpNetworkLayer>(session->session.get()));
++      std::make_unique<net::HttpNetworkLayer>(session->session.get());
+   if (shared_dictionary_enabled) {
+     transaction_factory =
+         std::make_unique<net::SharedDictionaryNetworkTransactionFactory>(
+@@ -3970,13 +3898,6 @@
+         base::Unretained(this)));
+   }
+ #endif
+-
+-  builder.SetWrapHttpNetworkLayerCallback(
+-      base::BindOnce([](std::unique_ptr<net::HttpNetworkLayer> network_layer)
+-                         -> std::unique_ptr<net::HttpTransactionFactory> {
+-        return std::make_unique<ThrottlingNetworkTransactionFactory>(
+-            std::move(network_layer));
+-      }));
+ 
+   if (command_line->HasSwitch(switches::kHostResolverRules)) {
+     builder.set_host_mapping_rules(
+@@ -4692,43 +4613,7 @@
+     const ResourceRequest& request,
+     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
+     const base::UnguessableToken& network_restrictions_id) {
+-  if (!prefetch_enabled_) {
+-    return;
+-  }
+-
+-  // Retrieve the NAK for Connection Allowlist enforcement.
+-  const net::NetworkAnonymizationKey& nak =
+-      request.trusted_params.has_value()
+-          ? request.trusted_params->isolation_info.network_anonymization_key()
+-          : net::NetworkAnonymizationKey::CreateTransient();
+-
+-  // TODO(crbug.com/536913419): Handle the Connection Allowlist redirects
+-  // directive correctly, rather than cancelling the whole prefetch.
+-  if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(
+-          network_restrictions_id, request.url, nak, /*is_redirect=*/true)) {
+-    return;
+-  }
+-
+-  // The UrlLoaderFactory used below is different from the one used for
+-  // subresources, which is normally where enforcement for Connection Allowlist
+-  // happens. Enforce here instead before delegating the request to the
+-  // prefetch-specific factory. This request is also an initial prefetch and
+-  // not a redirect, so perform the allowlist check accordingly.
+-  if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(
+-          network_restrictions_id, request.url, nak, /*is_redirect=*/false)) {
+-    return;
+-  }
+-
+-  PrefetchURLLoaderClient* client = prefetch_cache_->Emplace(request);
+-  if (!client) {
+-    // This is normal if we already have a prefetch in progress for the {NIK,
+-    // URL} combination.
+-    return;
+-  }
+-
+-  prefetch_url_loader_factory_remote_->CreateLoaderAndStart(
+-      client->GetURLLoaderPendingReceiver(), request_id, options, request,
+-      client->BindNewPipeAndPassRemote(), traffic_annotation);
++  // WebView3 does not issue speculative NetworkContext requests.
+ }
+ 
+ void NetworkContext::GetDeviceBoundSessionManager(
+@@ -4992,14 +4877,6 @@
+   // If we didn't block the request via the enforcement check directly above,
+   // it should be allowed:
+   return true;
+-}
+-
+-void NetworkContext::InitializePrefetchURLLoaderFactory() {
+-  TRACE_EVENT0("loading", "NetworkContext::InitializePrefetchURLLoaderFactory");
+-  auto pending_receiver =
+-      prefetch_url_loader_factory_remote_.BindNewPipeAndPassReceiver();
+-  CreateURLLoaderFactory(std::move(pending_receiver),
+-                         CreateURLLoaderFactoryParamsForPrefetch());
+ }
+ 
+ GURL NetworkContext::GetNetworkRestrictionResponseUrlForTesting(
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -151,7 +151,6 @@
+ class DeviceBoundSessionServiceDelegate;
+ #endif
+ class PendingTrustTokenStore;
+-class PrefetchCache;
+ class PrefetchMatchingURLLoaderFactory;
+ class ProxyCheckingHostResolverRequest;
+ class ProxyLookupRequest;
+@@ -1063,8 +1062,6 @@
+       const url::SchemeHostPort& scheme_host_port,
+       net::HttpAuth::Target target);
+ 
+-  void InitializePrefetchURLLoaderFactory();
+-
+   void QueueReportInternal(
+       const std::string& type,
+       const std::string& group,
+@@ -1326,10 +1323,6 @@
+   // True once the destructor has been called. Used to guard against re-entrant
+   // calls to DestroyURLLoaderFactory().
+   bool is_destructing_ = false;
+-
+-  // True if the Prefetch() method is enabled.
+-  // TODO(ricea): Remove this when it is enabled by default.
+-  const bool prefetch_enabled_;
+ 
+   // Indicating whether
+   // https://fetch.spec.whatwg.org/#cors-non-wildcard-request-header-name is
+@@ -1394,12 +1387,6 @@
+   absl::flat_hash_map<base::UnguessableToken, size_t>
+       url_loader_factory_count_per_network_restrictions_id_;
+ 
+-  // An LRU cache for in-progress prefetches. Created on first use.
+-  std::unique_ptr<PrefetchCache> prefetch_cache_;
+-
+-  // The URLLoaderFactory to use for prefetches. Created on first use.
+-  mojo::Remote<mojom::URLLoaderFactory> prefetch_url_loader_factory_remote_;
+-
+   // Manager for device bound sessions.
+   std::unique_ptr<DeviceBoundSessionManager> device_bound_session_manager_;
+ 
+diff --git a/services/network/prefetch_matching_url_loader_factory.cc b/services/network/prefetch_matching_url_loader_factory.cc
+--- a/services/network/prefetch_matching_url_loader_factory.cc
++++ b/services/network/prefetch_matching_url_loader_factory.cc
+@@ -7,16 +7,12 @@
+ #include <memory>
+ 
+ #include "base/check_op.h"
++#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+-#include "base/metrics/histogram_functions.h"
+-#include "base/strings/strcat.h"
+-#include "base/task/common/task_annotator.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/unguessable_token.h"
+ #include "net/base/scheduler/task_runner.h"
+ #include "services/network/cors/cors_url_loader_factory.h"
+-#include "services/network/prefetch_cache.h"
+-#include "services/network/prefetch_url_loader_client.h"
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/resource_scheduler/resource_scheduler_client.h"
+@@ -24,21 +20,6 @@
+ namespace network {
+ 
+ namespace {
+-
+-void LogCreateLoaderAndStartQueueTimeHistogram(bool is_outermost_main_frame) {
+-  auto* task = base::TaskAnnotator::CurrentTaskForThread();
+-  // Only log non-delayed tasks with a valid queue_time.
+-  if (!task || task->queue_time.is_null() ||
+-      !task->delayed_run_time.is_null()) {
+-    return;
+-  }
+-
+-  base::UmaHistogramTimes(
+-      base::StrCat({"NetworkService.PrefetchMatchingURLLoaderFactory.QueueTime."
+-                    "CreateLoaderAndStart",
+-                    is_outermost_main_frame ? ".MainFrame" : ".Subframe"}),
+-      base::TimeTicks::Now() - task->queue_time);
+-}
+ 
+ const scoped_refptr<base::SingleThreadTaskRunner>& GetFactoryTaskRunner() {
+   if (base::FeatureList::IsEnabled(
+@@ -55,8 +36,7 @@
+     mojom::URLLoaderFactoryParamsPtr params,
+     scoped_refptr<ResourceSchedulerClient> resource_scheduler_client,
+     mojo::PendingReceiver<mojom::URLLoaderFactory> receiver,
+-    const cors::OriginAccessList* origin_access_list,
+-    PrefetchCache* cache)
++    const cors::OriginAccessList* origin_access_list)
+     : ignore_factory_reset_(params->ignore_factory_reset),
+       next_(std::make_unique<cors::CorsURLLoaderFactory>(
+           context,
+@@ -64,10 +44,7 @@
+           std::move(resource_scheduler_client),
+           origin_access_list,
+           this)),
+-      context_(context),
+-      cache_(cache),
+-      use_matches_(base::FeatureList::IsEnabled(
+-          features::kNetworkContextPrefetchUseMatches)) {
++      context_(context) {
+   receivers_.Add(this, std::move(receiver), GetFactoryTaskRunner());
+   // This use of base::Unretained() is safe because `receivers_` won't call the
+   // disconnect handler after it has been destroyed.
+@@ -99,43 +76,6 @@
+     ResourceRequest& request,
+     mojo::PendingRemote<mojom::URLLoaderClient> client,
+     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
+-  LogCreateLoaderAndStartQueueTimeHistogram(request.is_outermost_main_frame);
+-  // If we don't think the request should be permitted from a render process, we
+-  // don't try to match it and instead let CorsURLLoaderFactory deal with the
+-  // issue.
+-  if (cache_ && IsRequestSafeForMatching(request)) {
+-    PrefetchURLLoaderClient* prefetch_client = cache_->Lookup(
+-        next_->isolation_info().network_isolation_key(), request.url);
+-    if (prefetch_client) {
+-      // A prefetch exists with the same NIK and URL.
+-      if (prefetch_client->Matches(request)) {
+-        if (use_matches_) {
+-          // The match has succeeded, and we are going to hand-off the
+-          // in-progress prefetch to the renderer.
+-
+-          // TODO(crbug.com/342445996): Check that `options` is compatible with
+-          // the prefetch and whether anything needs to be done to the ongoing
+-          // request to match it.
+-          prefetch_client->Consume(std::move(loader), std::move(client));
+-          return;
+-        }
+-        // The match has succeeded, but the kNetworkContextPrefetchUseMatches
+-        // feature is not enabled. Try to make it possible for the render
+-        // process to reuse the cache entry.
+-
+-        // Give the real URLLoader time to reach the cache, then cancel the
+-        // prefetch.
+-        cache_->DelayedErase(prefetch_client);
+-      } else {
+-        // There was an entry with the same NIK and URL, but it failed to match
+-        // on some other field. It is unlikely the renderer will subsequently
+-        // issue a matching request for the same URL, so erase the cache entry
+-        // to save resources.
+-        cache_->Erase(prefetch_client);
+-      }
+-    }
+-  }
+-
+   next_->CreateLoaderAndStart(std::move(loader), request_id, options, request,
+                               std::move(client), traffic_annotation);
+ }
+@@ -181,53 +121,4 @@
+   }
+ }
+ 
+-bool PrefetchMatchingURLLoaderFactory::IsRequestSafeForMatching(
+-    const ResourceRequest& request) {
+-  // We never match requests from the browser process.
+-  if (next_->process_id() == mojom::kBrowserProcessId) {
+-    return false;
+-  }
+-
+-  // `trusted_params` should never be set on a request from a render process.
+-  if (request.trusted_params) {
+-    return false;
+-  }
+-
+-  // Ensure that the value of `request_initiator` is permitted for this render
+-  // process.
+-  InitiatorLockCompatibility compatibility =
+-      VerifyRequestInitiatorLock(next_->request_initiator_origin_lock(),
+-                                 request.mode == mojom::RequestMode::kNavigate
+-                                     ? url::Origin::Create(request.url)
+-                                     : request.request_initiator);
+-
+-  // TODO(crbug.com/342445996): Share code with CorsURLLoaderFactory.
+-  switch (compatibility) {
+-    case InitiatorLockCompatibility::kCompatibleLock:
+-      return true;
+-
+-    case InitiatorLockCompatibility::kBrowserProcess:
+-      NOTREACHED();
+-
+-    case InitiatorLockCompatibility::kNoLock:
+-      // `request_initiator_origin_lock` should always be set in a
+-      // URLLoaderFactory vended to a renderer process.  See also
+-      // https://crbug.com/1114906.
+-      NOTREACHED();
+-
+-    case InitiatorLockCompatibility::kNoInitiator:
+-      // Requests from the renderer need to always specify an initiator.
+-      mojo::ReportBadMessage(
+-          "CorsURLLoaderFactory: no initiator in a renderer request");
+-      return false;
+-
+-    case InitiatorLockCompatibility::kIncorrectLock:
+-      // Requests from the renderer need to always specify a correct initiator.
+-      mojo::ReportBadMessage(
+-          "CorsURLLoaderFactory: lock VS initiator mismatch");
+-      return false;
+-  }
+-  NOTREACHED();
+-}
+-
+ }  // namespace network
+diff --git a/services/network/prefetch_matching_url_loader_factory.h b/services/network/prefetch_matching_url_loader_factory.h
+--- a/services/network/prefetch_matching_url_loader_factory.h
++++ b/services/network/prefetch_matching_url_loader_factory.h
+@@ -36,26 +36,19 @@
+ }  // namespace cors
+ 
+ class NetworkContext;
+-class PrefetchCache;
+ class ResourceSchedulerClient;
+ struct ResourceRequest;
+ 
+-// An implementation of URLLoaderFactory that attempts to match against a cache
+-// of available prefetches. It no matching prefetches are available, it falls
+-// back to the CORSUrlLoaderFactory.
++// WebView3 keeps the Mojo receiver lifetime and routes all requests to CORS.
+ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
+     : public mojom::URLLoaderFactory {
+  public:
+-  // If `cache` is nullptr this class will operate in pass-through mode. Every
+-  // request will be sent to CORSURLLoaderFactory and no matching will be
+-  // attempted.
+   PrefetchMatchingURLLoaderFactory(
+       NetworkContext* context,
+       mojom::URLLoaderFactoryParamsPtr params,
+       scoped_refptr<ResourceSchedulerClient> resource_scheduler_client,
+       mojo::PendingReceiver<mojom::URLLoaderFactory> receiver,
+-      const cors::OriginAccessList* origin_access_list,
+-      PrefetchCache* cache);
++      const cors::OriginAccessList* origin_access_list);
+ 
+   PrefetchMatchingURLLoaderFactory(const PrefetchMatchingURLLoaderFactory&) =
+       delete;
+@@ -104,14 +97,11 @@
+ 
+  private:
+   void OnDisconnect();
+-  bool IsRequestSafeForMatching(const ResourceRequest& request);
+ 
+   const bool ignore_factory_reset_;
+   const std::unique_ptr<cors::CorsURLLoaderFactory> next_;
+   const raw_ptr<NetworkContext> context_;
+-  const raw_ptr<PrefetchCache> cache_;
+   mojo::ReceiverSet<mojom::URLLoaderFactory> receivers_;
+-  const bool use_matches_;
+ };
+ 
+ }  // namespace network
+diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -131,9 +131,6 @@
+ #include "services/network/shared_dictionary/shared_dictionary_storage.h"
+ #include "services/network/slop_bucket.h"
+ #include "services/network/ssl_private_key_proxy.h"
+-#include "services/network/throttling/scoped_throttling_token.h"
+-#include "services/network/throttling/throttling_controller.h"
+-#include "services/network/throttling/throttling_network_interceptor.h"
+ #include "services/network/trust_tokens/trust_token_request_helper.h"
+ #include "services/network/trust_tokens/trust_token_url_loader_interceptor.h"
+ #include "services/network/url_loader_factory.h"
+@@ -561,9 +558,6 @@
+       factory_params_->devtools_throttling_profile_id
+           ? factory_params_->devtools_throttling_profile_id
+           : request.throttling_profile_id;
+-  throttling_token_ = network::ScopedThrottlingToken::MaybeCreate(
+-      url_request_->net_log().source().id, throttling_profile_id);
+-
+   // Route through isolated session's delayed sockets if one exists for
+   // this request's throttling profile and URL.
+   if (auto handle = throttling_profile_id
+@@ -2396,16 +2390,6 @@
+         *site_has_cookie_in_other_partition;
+   }
+ 
+-  std::optional<base::UnguessableToken> applied_network_conditions_id;
+-  if (throttling_token_) {
+-    ThrottlingNetworkInterceptor* interceptor =
+-        ThrottlingController::GetInterceptor(throttling_token_->source_id(),
+-                                             url_request_->url());
+-    if (interceptor) {
+-      applied_network_conditions_id = interceptor->conditions().rule_id();
+-    }
+-  }
+-
+   std::vector<mojom::DeviceBoundSessionWithUsagePtr>
+       device_bound_session_usages;
+   device_bound_session_usages.reserve(
+@@ -2424,7 +2408,7 @@
+       std::move(device_bound_session_usages),
+       local_network_access_interceptor_.CloneClientSecurityState(),
+       std::move(other_partition_info),
+-      std::move(applied_network_conditions_id));
++      /*applied_network_conditions_id=*/std::nullopt);
+ }
+ 
+ void URLLoader::DispatchOnRawResponse() {
+diff --git a/services/network/url_loader.h b/services/network/url_loader.h
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -102,7 +102,6 @@
+ class AcceptCHFrameInterceptor;
+ class FileOpenerForUpload;
+ class KeepaliveStatisticsRecorder;
+-class ScopedThrottlingToken;
+ class SharedDictionaryManager;
+ class SharedResourceChecker;
+ class SlopBucket;
+@@ -629,8 +628,6 @@
+ 
+   bool first_auth_attempt_ = true;
+ 
+-  std::unique_ptr<ScopedThrottlingToken> throttling_token_;
+-
+   // Indicates the originating frame of the request, see
+   // network::ResourceRequest::fetch_window_id for details.
+   const std::optional<base::UnguessableToken> fetch_window_id_;

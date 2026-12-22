@@ -11,6 +11,7 @@
 
 #include "base/memory/raw_ptr.h"
 #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
+#include "electron/buildflags/buildflags.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/view.h"
 
@@ -91,7 +92,9 @@ class InspectableWebContentsView : public views::View {
   raw_ptr<views::WebView> devtools_web_view_ = nullptr;
 
   // The currently showing (or most recently closed) DevTools context menu.
+#if !BUILDFLAG(WEBVIEW3_CORE)
   std::unique_ptr<DevToolsContextMenu> context_menu_;
+#endif
 
   DevToolsContentsResizingStrategy strategy_;
   bool devtools_visible_ = false;

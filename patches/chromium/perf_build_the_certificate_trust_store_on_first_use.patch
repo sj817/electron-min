@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 14:00:00 +0000
+Subject: perf: build the certificate trust store on first use
+
+Every NetworkContext asks for a cert verifier at creation, and creating one
+parses the Chrome Root Store (about 0.8 MiB of ParsedCertificates) even in an
+app that never opens a TLS connection. Hold the client's start-up messages
+until the first verification, and hold the service's creation until the first
+message arrives. Nothing is dropped: the updater and client pipes queue.
+
+diff --git a/services/cert_verifier/cert_verifier_service_factory.cc b/services/cert_verifier/cert_verifier_service_factory.cc
+index 3b36b16b1dfd33ae2138c20ca7a0ec987abcf5c4..a16a0819d21cea590d30bed906fff91058d719dc 100644
+--- a/services/cert_verifier/cert_verifier_service_factory.cc
++++ b/services/cert_verifier/cert_verifier_service_factory.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "services/cert_verifier/cert_verifier_service_factory.h"
+ 
++#include <algorithm>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -261,6 +262,16 @@ void ComputeCTLogInfo(
+ 
+ }  // namespace
+ 
++struct CertVerifierServiceFactoryImpl::DeferredVerifier {
++  mojo::ScopedMessagePipeHandle pipe;
++  mojo::PendingReceiver<mojom::CertVerifierServiceUpdater> updater_receiver;
++  mojo::PendingRemote<mojom::CertVerifierServiceClient> client;
++  mojom::CertVerifierCreationParamsPtr creation_params;
++  // Last, so that it stops watching before the pipe closes.
++  mojo::SimpleWatcher watcher{FROM_HERE,
++                              mojo::SimpleWatcher::ArmingPolicy::AUTOMATIC};
++};
++
+ CertVerifierServiceFactoryImpl::CertVerifierServiceFactoryImpl(
+     mojo::PendingReceiver<mojom::CertVerifierServiceFactory> receiver,
+     ComponentDataTypeSet wait_for_component_data)
+@@ -274,6 +285,49 @@ void CertVerifierServiceFactoryImpl::GetNewCertVerifier(
+     mojo::PendingReceiver<mojom::CertVerifierServiceUpdater> updater_receiver,
+     mojo::PendingRemote<mojom::CertVerifierServiceClient> client,
+     mojom::CertVerifierCreationParamsPtr creation_params) {
++  // Parsing the root store costs about 0.8 MiB. Wait for the client's first
++  // message; everything it sends stays queued in the pipes until then.
++  auto deferred = std::make_unique<DeferredVerifier>();
++  deferred->pipe = service_receiver.PassPipe();
++  deferred->updater_receiver = std::move(updater_receiver);
++  deferred->client = std::move(client);
++  deferred->creation_params = std::move(creation_params);
++  DeferredVerifier* const raw = deferred.get();
++  deferred_verifiers_.push_back(std::move(deferred));
++  // Unretained is safe: `this` owns the watcher.
++  raw->watcher.Watch(
++      raw->pipe.get(),
++      MOJO_HANDLE_SIGNAL_READABLE | MOJO_HANDLE_SIGNAL_PEER_CLOSED,
++      MOJO_TRIGGER_CONDITION_SIGNALS_SATISFIED,
++      base::BindRepeating(
++          &CertVerifierServiceFactoryImpl::OnDeferredVerifierSignaled,
++          base::Unretained(this), base::Unretained(raw)));
++}
++
++void CertVerifierServiceFactoryImpl::OnDeferredVerifierSignaled(
++    DeferredVerifier* deferred,
++    MojoResult result,
++    const mojo::HandleSignalsState& state) {
++  auto it = std::ranges::find(deferred_verifiers_, deferred,
++                              &std::unique_ptr<DeferredVerifier>::get);
++  CHECK(it != deferred_verifiers_.end());
++  std::unique_ptr<DeferredVerifier> owned = std::move(*it);
++  deferred_verifiers_.erase(it);
++  owned->watcher.Cancel();
++  if (result != MOJO_RESULT_OK || !state.readable()) {
++    return;  // The client went away without using it.
++  }
++  CreateVerifier(mojo::PendingReceiver<mojom::CertVerifierService>(
++                     std::move(owned->pipe)),
++                 std::move(owned->updater_receiver), std::move(owned->client),
++                 std::move(owned->creation_params));
++}
++
++void CertVerifierServiceFactoryImpl::CreateVerifier(
++    mojo::PendingReceiver<mojom::CertVerifierService> service_receiver,
++    mojo::PendingReceiver<mojom::CertVerifierServiceUpdater> updater_receiver,
++    mojo::PendingRemote<mojom::CertVerifierServiceClient> client,
++    mojom::CertVerifierCreationParamsPtr creation_params) {
+   InitializeRootStoreDataIfNecessary();
+   internal::CertVerifierServiceImpl* service_impl = GetNewCertVerifierImpl(
+       std::move(service_receiver), std::move(updater_receiver),
+diff --git a/services/cert_verifier/cert_verifier_service_factory.h b/services/cert_verifier/cert_verifier_service_factory.h
+index 99edc3314058f7e83de5a7efe70a2166fb8958c2..45de9893dc8ce991fc021754a2e51cfeebeb85cc 100644
+--- a/services/cert_verifier/cert_verifier_service_factory.h
++++ b/services/cert_verifier/cert_verifier_service_factory.h
+@@ -5,6 +5,7 @@
+ #ifndef SERVICES_CERT_VERIFIER_CERT_VERIFIER_SERVICE_FACTORY_H_
+ #define SERVICES_CERT_VERIFIER_CERT_VERIFIER_SERVICE_FACTORY_H_
+ 
++#include <memory>
+ #include <set>
+ #include <vector>
+ 
+@@ -15,6 +16,8 @@
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/system/message_pipe.h"
++#include "mojo/public/cpp/system/simple_watcher.h"
+ #include "net/net_buildflags.h"
+ #include "services/cert_verifier/cert_net_url_loader/cert_net_fetcher_url_loader.h"
+ #include "services/cert_verifier/cert_verifier_creation.h"
+@@ -119,6 +122,18 @@ class CertVerifierServiceFactoryImpl
+   base::WeakPtr<CertVerifierServiceFactoryImpl> GetWeakPtr();
+ 
+  private:
++  // A requested verifier whose client has not used it yet.
++  struct DeferredVerifier;
++
++  void OnDeferredVerifierSignaled(DeferredVerifier* deferred,
++                                  MojoResult result,
++                                  const mojo::HandleSignalsState& state);
++  void CreateVerifier(
++      mojo::PendingReceiver<mojom::CertVerifierService> service_receiver,
++      mojo::PendingReceiver<mojom::CertVerifierServiceUpdater> updater_receiver,
++      mojo::PendingRemote<mojom::CertVerifierServiceClient> client,
++      mojom::CertVerifierCreationParamsPtr creation_params);
++
+   void InitializeRootStoreDataIfNecessary();
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+@@ -152,6 +167,7 @@ class CertVerifierServiceFactoryImpl
+ 
+   // Services that we might need to send updates to.
+   std::set<raw_ptr<internal::CertVerifierServiceImpl>> verifier_services_;
++  std::vector<std::unique_ptr<DeferredVerifier>> deferred_verifiers_;
+   base::WeakPtrFactory<CertVerifierServiceFactoryImpl> weak_factory_{this};
+ };
+ 
+diff --git a/services/network/public/cpp/cert_verifier/mojo_cert_verifier.cc b/services/network/public/cpp/cert_verifier/mojo_cert_verifier.cc
+index f3b402d11bef46f4d525094a5f7454de1bf68552..db709de9e1637b9a61ee4ae873318b4a3500041d 100644
+--- a/services/network/public/cpp/cert_verifier/mojo_cert_verifier.cc
++++ b/services/network/public/cpp/cert_verifier/mojo_cert_verifier.cc
+@@ -109,8 +109,22 @@ MojoCertVerifier::MojoCertVerifier(
+   reconnector_ = std::make_unique<MojoReconnector>(
+       reconnector_remote.InitWithNewPipeAndPassReceiver(),
+       std::move(reconnector));
+-  mojo_cert_verifier_->EnableNetworkAccess(std::move(url_loader_factory),
+-                                           std::move(reconnector_remote));
++  pending_url_loader_factory_ = std::move(url_loader_factory);
++  pending_reconnector_remote_ = std::move(reconnector_remote);
++}
++
++void MojoCertVerifier::EnsureStarted() {
++  if (started_) {
++    return;
++  }
++  started_ = true;
++  mojo_cert_verifier_->EnableNetworkAccess(
++      std::move(pending_url_loader_factory_),
++      std::move(pending_reconnector_remote_));
++  if (pending_config_) {
++    mojo_cert_verifier_->SetConfig(*pending_config_);
++    pending_config_.reset();
++  }
+ }
+ 
+ MojoCertVerifier::~MojoCertVerifier() = default;
+@@ -126,6 +140,7 @@ int MojoCertVerifier::Verify(
+   mojo::PendingRemote<mojom::CertVerifierRequest> cert_verifier_request;
+   auto cert_verifier_receiver =
+       cert_verifier_request.InitWithNewPipeAndPassReceiver();
++  EnsureStarted();
+   mojo_cert_verifier_->Verify(params, net_log.source(),
+                               std::move(cert_verifier_request));
+   *out_req = std::make_unique<CertVerifierRequestImpl>(
+@@ -142,11 +157,16 @@ void MojoCertVerifier::Verify2QwacBinding(
+     base::OnceCallback<void(const scoped_refptr<net::X509Certificate>&)>
+         callback,
+     const net::NetLogWithSource& net_log) {
++  EnsureStarted();
+   mojo_cert_verifier_->Verify2QwacBinding(
+       binding, hostname, tls_cert, net_log.source(), std::move(callback));
+ }
+ 
+ void MojoCertVerifier::SetConfig(const net::CertVerifier::Config& config) {
++  if (!started_) {
++    pending_config_ = config;
++    return;
++  }
+   mojo_cert_verifier_->SetConfig(config);
+ }
+ 
+@@ -165,6 +185,7 @@ void MojoCertVerifier::OnCertVerifierChanged() {
+ }
+ 
+ void MojoCertVerifier::FlushForTesting() {
++  EnsureStarted();
+   mojo_cert_verifier_.FlushForTesting();
+ }
+ }  // namespace cert_verifier
+diff --git a/services/network/public/cpp/cert_verifier/mojo_cert_verifier.h b/services/network/public/cpp/cert_verifier/mojo_cert_verifier.h
+index ddb7328770e869ae1acaf20a69e404c16cbf4ca8..14a7c9f6207e7f30d32f0a2e87364069edaac8cd 100644
+--- a/services/network/public/cpp/cert_verifier/mojo_cert_verifier.h
++++ b/services/network/public/cpp/cert_verifier/mojo_cert_verifier.h
+@@ -5,9 +5,13 @@
+ #ifndef SERVICES_NETWORK_PUBLIC_CPP_CERT_VERIFIER_MOJO_CERT_VERIFIER_H_
+ #define SERVICES_NETWORK_PUBLIC_CPP_CERT_VERIFIER_MOJO_CERT_VERIFIER_H_
+ 
++#include <memory>
++#include <optional>
++
+ #include "base/functional/callback_forward.h"
+ #include "base/observer_list.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/completion_once_callback.h"
+@@ -64,9 +68,20 @@ class MojoCertVerifier : public net::CertVerifier,
+  private:
+   class MojoReconnector;
+ 
++  // Sends what construction and SetConfig() left pending. The service builds
++  // its trust store when it sees the first message, so a process that never
++  // makes a TLS connection never pays for one.
++  void EnsureStarted();
++
+   mojo::Remote<mojom::CertVerifierService> mojo_cert_verifier_;
+   mojo::Receiver<mojom::CertVerifierServiceClient> client_receiver_;
+   std::unique_ptr<MojoReconnector> reconnector_;
++  bool started_ = false;
++  mojo::PendingRemote<network::mojom::URLLoaderFactory>
++      pending_url_loader_factory_;
++  mojo::PendingRemote<mojom::URLLoaderFactoryConnector>
++      pending_reconnector_remote_;
++  std::optional<net::CertVerifier::Config> pending_config_;
+   base::ObserverList<Observer> observers_;
+ };
+ 

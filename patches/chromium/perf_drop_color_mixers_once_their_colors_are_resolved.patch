@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 14:00:00 +0000
+Subject: perf: drop color mixers once their colors are resolved
+
+A ColorProvider keeps every mixer recipe (thousands of small allocations, about
+0.4 MiB per theme key) to answer lookups lazily. Resolve all colors when the
+manager creates the provider and keep only the id-to-color map.
+
+diff --git a/ui/color/color_provider.cc b/ui/color/color_provider.cc
+index 250c835bc9262a10589654e6871124ec6a577b5c..c80697789462d579d2591807db49a046eb4715db 100644
+--- a/ui/color/color_provider.cc
++++ b/ui/color/color_provider.cc
+@@ -110,6 +110,18 @@ SkColor ColorProvider::GetColor(ColorId id) const {
+   return color;
+ }
+ 
++void ColorProvider::ResolveAndDropMixers() {
++  for (const auto& mixer : mixers_) {
++    for (const auto color_id : mixer.GetDefinedColorIds()) {
++      GetColor(color_id);
++    }
++  }
++  mixers_.clear();
++  first_postprocessing_mixer_ = mixers_.before_begin();
++  unprocessed_color_map_ = ColorMap();
++  color_map_.shrink_to_fit();
++}
++
+ void ColorProvider::SetColorForTesting(ColorId id, SkColor color) {
+   color_map_[id] = color;
+   unique_id_ = g_next_unique_id.GetNext();
+diff --git a/ui/color/color_provider.h b/ui/color/color_provider.h
+index 308074137e6fba8696556122ce50efd1e2e81632..91d58c42f86187ca51e694f7de746f1956171936 100644
+--- a/ui/color/color_provider.h
++++ b/ui/color/color_provider.h
+@@ -58,6 +58,10 @@ class COMPONENT_EXPORT(COLOR) ColorProvider {
+   // providers that are already in use.
+   uint64_t unique_id() const { return unique_id_; }
+ 
++  // Computes every defined color and drops the mixers, which cost about 0.4 MiB
++  // of recipes per provider. No mixer may be added afterwards.
++  void ResolveAndDropMixers();
++
+   void SetColorForTesting(ColorId id, SkColor color);
+   void GenerateColorMapForTesting();
+   const ColorMap& color_map_for_testing() { return color_map_; }
+diff --git a/ui/color/color_provider_manager.cc b/ui/color/color_provider_manager.cc
+index 6ce4c74f7d47c8c4e67c5cb89ae5e60c34b92a9c..821cccda74edd1397bcc95bdfc1f3a8e5be1e12c 100644
+--- a/ui/color/color_provider_manager.cc
++++ b/ui/color/color_provider_manager.cc
+@@ -109,6 +109,7 @@ ColorProvider* ColorProviderManager::GetColorProviderFor(
+     if (!initializer_list_->empty()) {
+       initializer_list_->Notify(provider.get(), key);
+     }
++    provider->ResolveAndDropMixers();
+ 
+     RecordTimeSpentInitializingColorProvider(timer.Elapsed());
+     ++num_providers_initialized_;

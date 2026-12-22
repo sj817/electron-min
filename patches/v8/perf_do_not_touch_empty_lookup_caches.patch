@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: do not touch empty lookup caches
+
+Stub caches, the inner pointer cache and the Wasm code cache were cleared by
+writing all of them, about 300 KiB per process that mostly stay empty. Keep them
+on zero pages from the OS and clear only what was used. Initialize the ~900 call
+descriptors on first use.
+
+diff --git a/src/codegen/interface-descriptors.cc b/src/codegen/interface-descriptors.cc
+index bacc437e8b3d468ca88d9963513f38895acb2c95..53e993070ffa2f9b4083b035a8f18656446a884d 100644
+--- a/src/codegen/interface-descriptors.cc
++++ b/src/codegen/interface-descriptors.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/codegen/interface-descriptors.h"
+ 
++#include "src/base/platform/mutex.h"
+ #include "src/codegen/interface-descriptors-inl.h"
+ #include "src/codegen/macro-assembler.h"
+ 
+@@ -109,11 +110,41 @@ void CallInterfaceDescriptorData::Reset() {
+ CallInterfaceDescriptorData
+     CallDescriptors::call_descriptor_data_[NUMBER_OF_DESCRIPTORS];
+ 
+-void CallDescriptors::InitializeOncePerProcess() {
+-#define INTERFACE_DESCRIPTOR(name, ...) \
+-  name##Descriptor().Initialize(&call_descriptor_data_[CallDescriptors::name]);
+-  INTERFACE_DESCRIPTOR_LIST(INTERFACE_DESCRIPTOR)
++// static
++std::atomic<CallDescriptors::State>
++    CallDescriptors::states_[NUMBER_OF_DESCRIPTORS];
++
++// static
++void CallDescriptors::InitializeDescriptor(Key key) {
++  using Initializer = void (*)(CallInterfaceDescriptorData*);
++  static constexpr Initializer kInitializers[] = {
++#define INTERFACE_DESCRIPTOR(name, ...)   \
++  [](CallInterfaceDescriptorData* data) { \
++    name##Descriptor().Initialize(data);  \
++  },
++      INTERFACE_DESCRIPTOR_LIST(INTERFACE_DESCRIPTOR)
+ #undef INTERFACE_DESCRIPTOR
++  };
++  static_assert(arraysize(kInitializers) == NUMBER_OF_DESCRIPTORS);
++
++  // Recursive because constructing the descriptor object that initializes the
++  // data asks for that same data.
++  static base::LazyRecursiveMutex mutex = LAZY_RECURSIVE_MUTEX_INITIALIZER;
++  base::RecursiveMutexGuard guard(mutex.Pointer());
++  if (states_[key].load(std::memory_order_relaxed) != State::kUninitialized) {
++    return;
++  }
++  states_[key].store(State::kInitializing, std::memory_order_relaxed);
++  kInitializers[key](&call_descriptor_data_[key]);
++  states_[key].store(State::kInitialized, std::memory_order_release);
++}
++
++void CallDescriptors::InitializeOncePerProcess() {
++#ifdef DEBUG
++  for (int key = 0; key < NUMBER_OF_DESCRIPTORS; key++) {
++    call_descriptor_data(static_cast<Key>(key));
++  }
++#endif  // DEBUG
+ 
+   DCHECK(ContextOnlyDescriptor{}.HasContextParameter());
+   DCHECK(!NoContextDescriptor{}.HasContextParameter());
+@@ -124,8 +155,12 @@ void CallDescriptors::InitializeOncePerProcess() {
+ }
+ 
+ void CallDescriptors::TearDown() {
+-  for (CallInterfaceDescriptorData& data : call_descriptor_data_) {
+-    data.Reset();
++  for (int key = 0; key < NUMBER_OF_DESCRIPTORS; key++) {
++    if (states_[key].load(std::memory_order_relaxed) == State::kUninitialized) {
++      continue;
++    }
++    call_descriptor_data_[key].Reset();
++    states_[key].store(State::kUninitialized, std::memory_order_relaxed);
+   }
+ }
+ 
+diff --git a/src/codegen/interface-descriptors.h b/src/codegen/interface-descriptors.h
+index 1fb763667aa42ecc57c29cdc5fcb2c4b382f94f8..00fcd7d1b2c6cf01e623bbd69da4349617db76af 100644
+--- a/src/codegen/interface-descriptors.h
++++ b/src/codegen/interface-descriptors.h
+@@ -346,8 +346,15 @@ class V8_EXPORT_PRIVATE CallDescriptors : public AllStatic {
+   static void InitializeOncePerProcess();
+   static void TearDown();
+ 
++  // Descriptors are initialized when they are first asked for. There are some
++  // 900 of them, of which most processes need only a few. May be called from
++  // any thread.
+   static CallInterfaceDescriptorData* call_descriptor_data(
+       CallDescriptors::Key key) {
++    if (V8_UNLIKELY(states_[key].load(std::memory_order_acquire) !=
++                    State::kInitialized)) {
++      InitializeDescriptor(key);
++    }
+     return &call_descriptor_data_[key];
+   }
+ 
+@@ -359,8 +366,13 @@ class V8_EXPORT_PRIVATE CallDescriptors : public AllStatic {
+   }
+ 
+  private:
++  enum class State : uint8_t { kUninitialized, kInitializing, kInitialized };
++
++  static void InitializeDescriptor(Key key);
++
+   static CallInterfaceDescriptorData
+       call_descriptor_data_[NUMBER_OF_DESCRIPTORS];
++  static std::atomic<State> states_[NUMBER_OF_DESCRIPTORS];
+ };
+ 
+ #if defined(V8_TARGET_ARCH_IA32)
+diff --git a/src/execution/frames-inl.h b/src/execution/frames-inl.h
+index 2b4b53eba3f603af5ca38f6cc03ad0c2438e46d2..9a477592da4418cbdd98d576b6ff3ddcc4122369 100644
+--- a/src/execution/frames-inl.h
++++ b/src/execution/frames-inl.h
+@@ -15,6 +15,7 @@
+ #include "src/execution/isolate.h"
+ #include "src/execution/pointer-authentication.h"
+ #include "src/objects/objects-inl.h"
++#include "src/utils/zero-page-table.h"
+ 
+ namespace v8 {
+ namespace internal {
+@@ -84,7 +85,7 @@ class InnerPointerToCodeCache final {
+   InnerPointerToCodeCache& operator=(const InnerPointerToCodeCache&) = delete;
+ 
+   void Flush() {
+-    for (Entry& slot : cache_) {
++    cache_.ForEachUsed([](Entry& slot) {
+       if (slot.safepoint_kind == Entry::kSafepoint) {
+         slot.safepoint_entry.ReleaseData();
+         slot.safepoint_entry.Reset();
+@@ -93,18 +94,23 @@ class InnerPointerToCodeCache final {
+         slot.maglev_safepoint_entry.Reset();
+       }
+       slot.inner_pointer = kNullAddress;
+-    }
++    });
+   }
+ 
+   Entry* GetCacheEntry(Address inner_pointer);
+ 
+  private:
+-  Entry* cache(int index) { return &cache_[index]; }
++  Entry* cache(int index) {
++    Entry* entry = cache_.data() + index;
++    cache_.MarkUsed(entry);
++    return entry;
++  }
+ 
+   Isolate* const isolate_;
+ 
+   static const int kInnerPointerToCodeCacheSize = 1024;
+-  Entry cache_[kInnerPointerToCodeCacheSize];
++  // A zero-filled Entry equals a default-constructed one.
++  ZeroPageTable<Entry, kInnerPointerToCodeCacheSize> cache_;
+ };
+ 
+ inline Address StackHandler::address() const {
+diff --git a/src/ic/stub-cache.cc b/src/ic/stub-cache.cc
+index 7a6a40ee96f0954fafeb0c6840172aa1a42eecb8..c0b2293c9f1e5d253c97e23ef41d93b2ba0bb729 100644
+--- a/src/ic/stub-cache.cc
++++ b/src/ic/stub-cache.cc
+@@ -17,7 +17,10 @@
+ namespace v8 {
+ namespace internal {
+ 
+-StubCache::StubCache(Isolate* isolate) : isolate_(isolate) {
++StubCache::StubCache(Isolate* isolate)
++    : primary_(tables_.data()),
++      secondary_(primary_ + kPrimaryTableSize),
++      isolate_(isolate) {
+   // Ensure the nullptr (aka Smi::zero()) which StubCache::Get() returns
+   // when the entry is not found is not considered as a handler.
+   DCHECK(!IC::IsHandler(Tagged<MaybeObject>()));
+@@ -99,10 +102,12 @@ void StubCache::Set(Tagged<Name> name, Tagged<Map> map,
+         Cast<Name>(StrongTaggedValue::ToObject(isolate(), primary->key));
+     int secondary_offset = SecondaryOffset(old_name, old_map);
+     Entry* secondary = entry(secondary_, secondary_offset);
++    tables_.MarkUsed(secondary);
+     *secondary = *primary;
+   }
+ 
+   // Update primary cache.
++  tables_.MarkUsed(primary);
+   primary->key = StrongTaggedValue(name);
+   primary->value = TaggedValue(handler);
+   primary->map = StrongTaggedValue(map);
+@@ -125,8 +130,7 @@ Tagged<MaybeObject> StubCache::Get(Tagged<Name> name, Tagged<Map> map) {
+ }
+ 
+ void StubCache::Clear() {
+-  std::ranges::fill(primary_, Entry{});
+-  std::ranges::fill(secondary_, Entry{});
++  tables_.ForEachUsed([](Entry& entry) { entry = Entry{}; });
+ }
+ 
+ // static
+diff --git a/src/ic/stub-cache.h b/src/ic/stub-cache.h
+index 9f8c90f197d6ff1942fb2e9a3c2f2182b8d2f3a3..988987dae9d3f2a4ceeb0167348c3d9927621b27 100644
+--- a/src/ic/stub-cache.h
++++ b/src/ic/stub-cache.h
+@@ -11,6 +11,7 @@
+ #include "include/v8-callbacks.h"
+ #include "src/objects/name.h"
+ #include "src/objects/tagged-value.h"
++#include "src/utils/zero-page-table.h"
+ 
+ namespace v8 {
+ namespace internal {
+@@ -140,8 +141,11 @@ class V8_EXPORT_PRIVATE StubCache {
+   }
+ 
+  private:
+-  Entry primary_[kPrimaryTableSize];
+-  Entry secondary_[kSecondaryTableSize];
++  // Both tables, in one piece of memory. Megamorphic accesses are rare in small
++  // apps, so entries that were never set do not take physical memory.
++  ZeroPageTable<Entry, kPrimaryTableSize + kSecondaryTableSize> tables_;
++  Entry* const primary_;
++  Entry* const secondary_;
+   Isolate* isolate_;
+ 
+   friend class Isolate;
+diff --git a/src/utils/zero-page-table.h b/src/utils/zero-page-table.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8497525ac32da8cbc09f20711e14d5bf568a0ad7
+--- /dev/null
++++ b/src/utils/zero-page-table.h
+@@ -0,0 +1,93 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_UTILS_ZERO_PAGE_TABLE_H_
++#define V8_UTILS_ZERO_PAGE_TABLE_H_
++
++#include <algorithm>
++#include <atomic>
++#include <type_traits>
++
++#include "src/base/macros.h"
++#include "src/common/globals.h"
++#include "src/init/v8.h"
++#include "src/utils/allocation.h"
++
++namespace v8 {
++namespace internal {
++
++// A fixed-size array for caches in which an all-zero entry is an empty one.
++//
++// The memory comes zero-filled from the OS and is not written until an entry is
++// used, so a cache that stays mostly empty takes hardly any physical memory.
++// Callers must report entries with MarkUsed() before writing to them; clearing
++// then only has to visit the pages that were ever written, see ForEachUsed().
++template <typename T, size_t kSize>
++class ZeroPageTable final {
++ public:
++  ZeroPageTable()
++      : data_(static_cast<T*>(
++            AllocatePages(GetPlatformPageAllocator(), AllocationSize(),
++                          AllocatePageSize(), PageAllocator::kReadWrite))) {
++    if (!data_) V8::FatalProcessOutOfMemory(nullptr, "ZeroPageTable");
++  }
++
++  ~ZeroPageTable() {
++    if constexpr (!std::is_trivially_destructible_v<T>) {
++      ForEachUsed([](T& entry) { entry.~T(); });
++    }
++    FreePages(GetPlatformPageAllocator(), data_, AllocationSize());
++  }
++
++  ZeroPageTable(const ZeroPageTable&) = delete;
++  ZeroPageTable& operator=(const ZeroPageTable&) = delete;
++
++  T* data() const { return data_; }
++
++  void MarkUsed(const T* entry) {
++    const size_t start = reinterpret_cast<const char*>(entry) -
++                         reinterpret_cast<const char*>(data_);
++    DCHECK_LT(start, sizeof(T) * kSize);
++    const uint32_t bits = (1u << (start / kChunkSize)) |
++                          (1u << ((start + sizeof(T) - 1) / kChunkSize));
++    // Avoid the atomic read-modify-write once the chunk is known to be used.
++    if ((used_.load(std::memory_order_relaxed) & bits) != bits) {
++      used_.fetch_or(bits, std::memory_order_acq_rel);
++    }
++  }
++
++  // Calls |callback| for every entry in a chunk that was ever used.
++  template <typename Callback>
++  void ForEachUsed(Callback callback) {
++    const uint32_t used = used_.load(std::memory_order_acquire);
++    size_t next = 0;
++    for (size_t chunk = 0; chunk < kChunks; chunk++) {
++      if (!(used & (1u << chunk))) continue;
++      // Entries may straddle chunks. Do not visit those twice.
++      next = std::max(next, chunk * kChunkSize / sizeof(T));
++      const size_t end = std::min(
++          kSize, ((chunk + 1) * kChunkSize + sizeof(T) - 1) / sizeof(T));
++      for (; next < end; next++) callback(data_[next]);
++    }
++  }
++
++ private:
++  static constexpr size_t kChunkSize = 4 * KB;
++  static constexpr size_t kChunks =
++      (sizeof(T) * kSize + kChunkSize - 1) / kChunkSize;
++  static_assert(kChunks <= 32);
++  static_assert(sizeof(T) <= kChunkSize);
++
++  static size_t AllocationSize() {
++    return RoundUp(sizeof(T) * kSize, AllocatePageSize());
++  }
++
++  T* const data_;
++  std::atomic<uint32_t> used_{0};
++};
++
++}  // namespace internal
++}  // namespace v8
++
++#endif  // V8_UTILS_ZERO_PAGE_TABLE_H_
+diff --git a/src/wasm/wasm-code-manager.cc b/src/wasm/wasm-code-manager.cc
+index 15787df5196f56b544537ebe251066e847898ecd..20ed23232d3c4e7056f0562f3ea3f9381734013e 100644
+--- a/src/wasm/wasm-code-manager.cc
++++ b/src/wasm/wasm-code-manager.cc
+@@ -3185,9 +3185,9 @@ WasmCode* WasmCodeRefScope::AddRefIfNotDying(WasmCode* code) {
+ }
+ 
+ void WasmCodeLookupCache::Flush() {
+-  for (CacheEntry& entry : cache_) {
++  cache_.ForEachUsed([](CacheEntry& entry) {
+     entry.pc.store(kNullAddress, std::memory_order_release);
+-  }
++  });
+ }
+ 
+ WasmCodeLookupCache::CacheEntry* WasmCodeLookupCache::GetCacheEntry(
+@@ -3196,7 +3196,8 @@ WasmCodeLookupCache::CacheEntry* WasmCodeLookupCache::GetCacheEntry(
+   DCHECK(pc != kNullAddress);
+   uint32_t hash = ComputeAddressHash(pc);
+   uint32_t index = hash & (kWasmCodeLookupCacheSize - 1);
+-  CacheEntry* entry = &cache_[index];
++  CacheEntry* entry = cache_.data() + index;
++  cache_.MarkUsed(entry);
+   if (entry->pc.load(std::memory_order_acquire) == pc) {
+     // Code can be deallocated at two points:
+     // - when the NativeModule that references it is garbage-
+diff --git a/src/wasm/wasm-code-manager.h b/src/wasm/wasm-code-manager.h
+index 529aa6fa711372f6a94bd64706bebb19197241dd..40253e26ad5f85eef3ae89611a0ca6eb4e4536a5 100644
+--- a/src/wasm/wasm-code-manager.h
++++ b/src/wasm/wasm-code-manager.h
+@@ -32,6 +32,7 @@
+ #include "src/sandbox/sandbox-malloc.h"
+ #include "src/tasks/operations-barrier.h"
+ #include "src/trap-handler/trap-handler.h"
++#include "src/utils/zero-page-table.h"
+ #include "src/wasm/compilation-environment.h"
+ #include "src/wasm/effect-handler.h"
+ #include "src/wasm/wasm-code-coverage.h"
+@@ -1350,7 +1351,7 @@ class WasmCodeLookupCache final {
+   friend WasmCodeManager;
+ 
+  public:
+-  WasmCodeLookupCache() { Flush(); }
++  WasmCodeLookupCache() = default;
+ 
+   WasmCodeLookupCache(const WasmCodeLookupCache&) = delete;
+   WasmCodeLookupCache& operator=(const WasmCodeLookupCache&) = delete;
+@@ -1367,7 +1368,8 @@ class WasmCodeLookupCache final {
+   CacheEntry* GetCacheEntry(Address pc);
+ 
+   static const int kWasmCodeLookupCacheSize = 1024;
+-  CacheEntry cache_[kWasmCodeLookupCacheSize];
++  // A zero-filled CacheEntry is an empty one.
++  ZeroPageTable<CacheEntry, kWasmCodeLookupCacheSize> cache_;
+ };
+ 
+ }  // namespace wasm
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -5273,6 +5273,7 @@
+     "src/utils/utils-inl.h",
+     "src/utils/utils.h",
+     "src/utils/version.h",
++    "src/utils/zero-page-table.h",
+     "src/zone/accounting-allocator.h",
+     "src/zone/type-stats.h",
+     "src/zone/zone-allocator.h",

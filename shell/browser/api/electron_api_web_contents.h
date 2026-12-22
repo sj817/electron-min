@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/containers/flat_set.h"
@@ -64,6 +65,7 @@ class ScriptExecutor;
 
 namespace blink {
 struct DeviceEmulationParams;
+struct TransferableMessage;
 // enum class PermissionType;
 }  // namespace blink
 
@@ -112,6 +114,7 @@ class DevToolsContextMenu;
 class DraggableRegionDebugger;
 class ElectronBrowserContext;
 class InspectableWebContents;
+class SerializedValue;
 class WebContentsZoomController;
 class WebViewGuestDelegate;
 class NativeWindow;
@@ -205,6 +208,8 @@ class WebContents final : public gin::Wrappable<WebContents>,
   // stack. Destroy() defers disposal for that reason.
   void DestroyNow();
   void Close(std::optional<gin_helper::Dictionary> options);
+  // Runs the page's beforeunload handlers in order to close it.
+  void DispatchBeforeUnload();
   bool IsDestroyed() const { return destroyed_; }
   cppgc::Persistent<gin::WeakCell<WebContents>> WeakRef();
   content::WebContents* web_contents() const;
@@ -214,6 +219,11 @@ class WebContents final : public gin::Wrappable<WebContents>,
 
   void SetBackgroundThrottling(bool allowed);
   bool SetPageFrozen(bool frozen);
+  // Frees the renderer of a hidden page; see DiscardController.
+  v8::Local<v8::Promise> Discard(v8::Isolate* isolate);
+  bool IsDiscarded() const;
+  // Starts loading a discarded page again; false if it is not discarded.
+  bool RestoreDiscarded();
   std::string GetColorScheme() const;
   void SetColorScheme(gin::Arguments* args);
   const std::optional<blink::mojom::PreferredColorScheme>&
@@ -413,6 +423,11 @@ class WebContents final : public gin::Wrappable<WebContents>,
                    v8::Local<v8::Value> message,
                    std::optional<v8::Local<v8::Value>> transfer);
   void SendImpl(bool internal, gin::Arguments* args);
+  void DeliverMessage(bool internal,
+                      const std::string& channel,
+                      SerializedValue message);
+  void DeliverPostMessage(const std::string& channel,
+                          blink::TransferableMessage message);
 
   // The main frame's renderer-side API, or null with |promise| rejected when
   // there is no live render frame.
@@ -446,7 +461,9 @@ class WebContents final : public gin::Wrappable<WebContents>,
   api::Session* session() const { return session_.Get(); }
   content::WebContents* HostWebContents() const;
   v8::Local<v8::Value> DevToolsWebContents(v8::Isolate* isolate);
+#if !BUILDFLAG(WEBVIEW3_CORE)
   v8::Local<v8::Value> Debugger(v8::Isolate* isolate);
+#endif
   content::RenderFrameHost* MainFrame();
   content::RenderFrameHost* Opener();
   content::RenderFrameHost* FocusedFrame();
@@ -541,7 +558,9 @@ class WebContents final : public gin::Wrappable<WebContents>,
 
   SkRegion* draggable_region();
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   DraggableRegionDebugger* draggable_region_debugger() const;
+#endif
 
   // disable copy
   WebContents(const WebContents&) = delete;
@@ -798,6 +817,12 @@ class WebContents final : public gin::Wrappable<WebContents>,
   void Dispose();
   void DetachNativeCallbacks();
 
+  // 'will-discard' and the like. Returns whether the app let it happen.
+  bool EmitDiscardEvent(std::string_view name,
+                        std::string_view reason,
+                        std::optional<bool> has_user_input,
+                        std::string_view message = {});
+
   // Posted from PrimaryMainFrameRenderProcessGone(); see the comment there.
   void EmitRenderProcessGone(base::TerminationStatus status, int exit_code);
 
@@ -913,7 +938,9 @@ class WebContents final : public gin::Wrappable<WebContents>,
 
   cppgc::Member<api::Session> session_;
   v8::TracedReference<v8::Value> devtools_web_contents_;
+#if !BUILDFLAG(WEBVIEW3_CORE)
   cppgc::Member<api::Debugger> debugger_;
+#endif
 
   // The host webcontents that may contain this webcontents.
   cppgc::WeakMember<WebContents> embedder_;
@@ -975,11 +1002,14 @@ class WebContents final : public gin::Wrappable<WebContents>,
   // Whether window is fullscreened by window api.
   bool native_fullscreen_ = false;
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   const scoped_refptr<DevToolsFileSystemIndexer> devtools_file_system_indexer_ =
       base::MakeRefCounted<DevToolsFileSystemIndexer>();
+#endif
 
   std::optional<GURL> pending_unload_url_ = std::nullopt;
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   // Maps url to file path, used by the file requests sent from devtools.
   typedef std::map<std::string, base::FilePath> PathsMap;
   PathsMap saved_files_;
@@ -992,6 +1022,7 @@ class WebContents final : public gin::Wrappable<WebContents>,
 
   const scoped_refptr<base::SequencedTaskRunner> file_task_runner_ =
       base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+#endif
 
 #if BUILDFLAG(ENABLE_PRINTING)
   const scoped_refptr<base::TaskRunner> print_task_runner_;

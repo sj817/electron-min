@@ -56,6 +56,8 @@ class LayoutProvider;
 
 namespace electron {
 
+class WorkingSetTrimmer;
+
 class Browser;
 class ElectronBindings;
 class JavascriptEnvironment;
@@ -184,6 +186,9 @@ class ElectronBrowserMainParts : public content::BrowserMainParts {
   std::unique_ptr<Browser> browser_;
 
   std::unique_ptr<IconManager> icon_manager_;
+#if BUILDFLAG(IS_WIN)
+  std::unique_ptr<WorkingSetTrimmer> working_set_trimmer_;
+#endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   std::unique_ptr<ElectronExtensionsClient> extensions_client_;

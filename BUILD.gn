@@ -658,7 +658,6 @@ source_set("electron_lib") {
     "buildflags",
     "chromium_src:chrome",
     "shell/common:mojo",
-    "shell/common:plugin",
     "shell/common:web_contents_utility",
     "shell/services/node/public/mojom",
     "//base:base_static",
@@ -752,7 +751,7 @@ source_set("electron_lib") {
     "//v8:v8_libplatform",
   ]
 
-  if (!is_min_electron_build) {
+  if (!is_min_electron_build && enable_builtin_spellchecker) {
     deps += [ "chromium_src:chrome_spellchecker" ]
   }
 
@@ -852,6 +851,28 @@ source_set("electron_lib") {
     sources -= filenames.min_electron_excluded_sources
   }
 
+  if (webview3_core) {
+    assert(is_win && !enable_electron_devtools && !enable_electron_extensions &&
+           !enable_pdf_viewer && !enable_printing && !enable_plugins &&
+           !is_min_electron_build)
+    sources -= filter_include(sources, [
+                               "shell/browser/electron_web_ui_controller_factory.*",
+                               "shell/browser/ui/webui/accessibility_ui.*",
+                               "shell/browser/ui/devtools_*",
+                               "shell/browser/ui/draggable_region_debugger.*",
+                               "shell/browser/api/electron_api_debugger.*",
+                               "shell/renderer/api/electron_api_spell_check_client.*",
+                               "shell/browser/plugins/plugin_utils.*",
+                               "shell/browser/metrics/*",
+                               "shell/browser/tracing/*",
+                               "shell/browser/api/electron_api_content_tracing.cc",
+                             ])
+    deps -= [
+      "//components/tracing:tracing_metrics",
+      "//third_party/blink/public:blink_devtools_inspector_resources",
+    ]
+  }
+
   if (electron_generate_js2c_code_cache) {
     sources += [
       "$root_gen_dir/electron_natives_code_cache_browser.cc",
@@ -867,6 +888,13 @@ source_set("electron_lib") {
 
   if (is_component_build) {
     defines += [ "NODE_SHARED_MODE" ]
+  }
+
+  if (enable_prompt_api && !is_min_electron_build) {
+    sources += [
+      "shell/utility/api/electron_api_local_ai_handler.cc",
+      "shell/utility/api/electron_api_local_ai_handler.h",
+    ]
   }
 
   if (enable_prompt_api) {
@@ -1006,6 +1034,7 @@ source_set("electron_lib") {
   }
 
   if (enable_plugins) {
+    deps += [ "shell/common:plugin" ]
     sources += [
       "shell/browser/electron_plugin_info_host_impl.cc",
       "shell/browser/electron_plugin_info_host_impl.h",
@@ -1946,7 +1975,7 @@ if (is_mac) {
     if (enable_hidpi) {
       data += [ "$root_out_dir/chrome_200_percent.pak" ]
     }
-    foreach(locale, platform_pak_locales) {
+    foreach(locale, electron_runtime_locales) {
       data += [ "$root_out_dir/locales/$locale.pak" ]
     }
 
@@ -1978,6 +2007,15 @@ if (is_mac) {
       data_deps += [ ":electron_wer" ]
 
       ldflags = [ "/DELAYLOAD:ffmpeg.dll" ]
+
+      if (webview3_core && webview3_data_order_file != "") {
+        # Pack globals written at startup into few .data pages. Symbols that
+        # no longer exist are skipped (/ignore:4037).
+        ldflags += [
+          "/order:@" + rebase_path(webview3_data_order_file, root_build_dir),
+          "/ignore:4037",
+        ]
+      }
 
       libs = [
         "comctl32.lib",

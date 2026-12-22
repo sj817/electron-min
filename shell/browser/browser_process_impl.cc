@@ -30,9 +30,10 @@
 #include "components/proxy_config/pref_proxy_config_tracker_impl.h"
 #include "components/proxy_config/proxy_config_dictionary.h"
 #include "components/proxy_config/proxy_config_pref_names.h"
+#if BUILDFLAG(ENABLE_SUPERVISED_USERS)
 #include "components/supervised_user/core/browser/device_parental_controls_noop_impl.h"  // nogncheck
+#endif
 #include "content/public/browser/child_process_security_policy.h"
-#include "content/public/browser/network_quality_observer_factory.h"
 #include "content/public/browser/network_service_instance.h"
 #include "electron/buildflags/buildflags.h"
 #include "extensions/common/constants.h"
@@ -41,7 +42,9 @@
 #include "net/proxy_resolution/proxy_config_with_annotation.h"
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
 #include "services/network/public/cpp/network_switches.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/metrics/electron_metrics_service_client.h"
+#endif
 #include "shell/browser/net/resolve_proxy_helper.h"
 #include "shell/common/electron_constants.h"
 #include "shell/common/electron_paths.h"
@@ -194,8 +197,10 @@ void BrowserProcessImpl::PostEarlyInitialization() {
   PrefServiceFactory prefs_factory;
   auto pref_registry = base::MakeRefCounted<PrefRegistrySimple>();
   PrefProxyConfigTrackerImpl::RegisterPrefs(pref_registry.get());
+#if !BUILDFLAG(WEBVIEW3_CORE)
   electron::ElectronMetricsServiceClient::RegisterMetricsPrefs(
       pref_registry.get());
+#endif
 
 #if BUILDFLAG(IS_WIN)
   os_crypt_async::RegisterLocalPrefs(pref_registry.get());
@@ -241,13 +246,14 @@ void BrowserProcessImpl::PreCreateThreads() {
   if (!SystemNetworkContextManager::GetInstance())
     SystemNetworkContextManager::CreateInstance(local_state_.get());
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   // Needs to be called here as per
   // https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/chrome_browser_main.cc;l=1385-1389;drc=c3bda003554dad21313fb24b7a4f3e1aae6102d9.
   CreateMetricsServiceClient();
+#endif
 }
 
 void BrowserProcessImpl::PreMainMessageLoopRun() {
-  CreateNetworkQualityObserver();
   CreateOSCryptAsync();
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   // chrome.system.storage dereferences the global monitor without a null
@@ -280,8 +286,12 @@ BrowserProcessImpl::GetMetricsServicesManager() {
 }
 
 metrics::MetricsService* BrowserProcessImpl::metrics_service() {
+#if BUILDFLAG(WEBVIEW3_CORE)
+  return nullptr;
+#else
   return metrics_service_client_ ? metrics_service_client_->GetMetricsService()
                                  : nullptr;
+#endif
 }
 
 ProfileManager* BrowserProcessImpl::profile_manager() {
@@ -361,6 +371,7 @@ BrowserProcessImpl::background_printing_manager() {
   return nullptr;
 }
 
+#if BUILDFLAG(ENABLE_SUPERVISED_USERS)
 supervised_user::DeviceParentalControls&
 BrowserProcessImpl::device_parental_controls() {
   if (!device_parental_controls_)
@@ -368,6 +379,7 @@ BrowserProcessImpl::device_parental_controls() {
         std::make_unique<supervised_user::DeviceParentalControlsNoOpImpl>();
   return *device_parental_controls_;
 }
+#endif
 
 activity_reporter::ActivityReporter* BrowserProcessImpl::activity_reporter() {
   return nullptr;
@@ -385,9 +397,11 @@ DownloadRequestLimiter* BrowserProcessImpl::download_request_limiter() {
   return nullptr;
 }
 
+#if BUILDFLAG(ENABLE_BACKGROUND_MODE)
 BackgroundModeManager* BrowserProcessImpl::background_mode_manager() {
   return nullptr;
 }
+#endif
 
 StatusTray* BrowserProcessImpl::status_tray() {
   return nullptr;
@@ -498,21 +512,6 @@ StartupData* BrowserProcessImpl::startup_data() {
   return nullptr;
 }
 
-network::NetworkQualityTracker* BrowserProcessImpl::GetNetworkQualityTracker() {
-  if (!network_quality_tracker_) {
-    network_quality_tracker_ = std::make_unique<network::NetworkQualityTracker>(
-        base::BindRepeating(&content::GetNetworkService));
-  }
-  return network_quality_tracker_.get();
-}
-
-void BrowserProcessImpl::CreateNetworkQualityObserver() {
-  DCHECK(!network_quality_observer_);
-  network_quality_observer_ =
-      content::CreateNetworkQualityObserver(GetNetworkQualityTracker());
-  DCHECK(network_quality_observer_);
-}
-
 void BrowserProcessImpl::CreateOSCryptAsync() {
   std::vector<std::pair<size_t, std::unique_ptr<os_crypt_async::KeyProvider>>>
       providers;
@@ -576,7 +575,9 @@ void BrowserProcessImpl::CreateOSCryptAsync() {
       std::make_unique<os_crypt_async::OSCryptAsync>(std::move(providers));
 }
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
 void BrowserProcessImpl::CreateMetricsServiceClient() {
   metrics_service_client_ =
       std::make_unique<electron::ElectronMetricsServiceClient>();
 }
+#endif

@@ -446,6 +446,42 @@ static_library("chrome") {
     deps += [ "//components/cdm/renderer" ]
   }
 
+  if (webview3_core) {
+    sources -= filter_include(sources, [
+                               "//chrome/browser/devtools/devtools_eye_dropper.*",
+                               "//chrome/browser/devtools/devtools_file_system_indexer.*",
+                               "//chrome/browser/picture_in_picture/*",
+                               "//chrome/browser/ui/views/overlay/*",
+                               "//chrome/browser/ui/views/picture_in_picture/*",
+                               "//chrome/browser/ui/webui/accessibility/*",
+                             ])
+    # Avoid the common_lib umbrella (Chrome client, policy, search,
+    # PDF helpers, translate, updater, profiling and sign-in integrations).
+    public_deps -= [
+      "//chrome/common",
+      "//chrome/browser/resources/accessibility:resources",
+      "//components/global_media_controls",
+      "//chrome/browser/web_applications/proto",
+      "//components/webapps/common:mojo_bindings",
+    ]
+    public_deps += [
+      "//chrome/common:channel_info",
+      "//chrome/common:constants",
+      "//chrome/common/win:delay_load_hooks",
+    ]
+    deps -= [
+      "//chrome/browser/task_manager/common:impl",
+      "//chrome/browser/ui/webui/tab_search:mojo_bindings",
+      "//chrome/browser/web_applications/mojom:mojom_web_apps_enum",
+      "//components/compose/core/browser:mojo_bindings",
+      "//components/segmentation_platform/public/proto",
+      "//components/enterprise/common/proto:browser_events_proto",
+      "//components/enterprise/common/proto:connectors_proto",
+      "//components/enterprise/obfuscation/core:enterprise_obfuscation",
+      "//components/safe_browsing/core/browser/db:safebrowsing_proto",
+    ]
+  }
+
   if (enable_printing) {
     sources += [
       "//chrome/browser/bad_message.cc",
@@ -547,6 +583,7 @@ static_library("chrome") {
     }
   } else {
     # These are required by the webRequest module.
+    deps += [ "//third_party/re2" ]
     sources += [
       "//extensions/browser/api/declarative_net_request/request_action.cc",
       "//extensions/browser/api/declarative_net_request/request_action.h",

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: commit only the range of a Wasm memory that is used
+
+With --wasm-lazy-commit, ArrayBuffer::Data() commits the whole memory because
+the pointer may reach a system call. Views know their range.
+
+diff --git a/src/node_buffer.cc b/src/node_buffer.cc
+index 92b4511836d91e2c04a593fdcb96490a7b759175..288dad908da935a0fcdebfd8cbd91c7a8393a6b8 100644
+--- a/src/node_buffer.cc
++++ b/src/node_buffer.cc
+@@ -34,6 +34,7 @@
+ 
+ #include "util-inl.h"
+ #include "v8-fast-api-calls.h"
++#include "v8-wasm-lazy-commit.h"
+ #include "v8.h"
+ 
+ #include <stdint.h>
+@@ -258,7 +259,10 @@ bool HasInstance(Local<Object> obj) {
+ char* Data(Local<Value> val) {
+   CHECK(val->IsArrayBufferView());
+   Local<ArrayBufferView> ui = val.As<ArrayBufferView>();
+-  return static_cast<char*>(ui->GetBuffer()->Data()) + ui->ByteOffset();
++  const size_t offset = ui->ByteOffset();
++  void* data = v8::GetArrayBufferDataForRange(
++      ui->GetBuffer(), offset, ui->ByteLength());
++  return static_cast<char*>(data) + offset;
+ }
+ 
+ 
+diff --git a/src/node_messaging.cc b/src/node_messaging.cc
+index 9a36415a8afa3137edba5561ed523f8654a557ea..60bdd31af572e21b05bccc27ca3c834913ca376e 100644
+--- a/src/node_messaging.cc
++++ b/src/node_messaging.cc
+@@ -9,6 +9,7 @@
+ #include "node_external_reference.h"
+ #include "node_process-inl.h"
+ #include "util-inl.h"
++#include "v8-wasm-lazy-commit.h"
+ 
+ using node::contextify::ContextifyContext;
+ using node::errors::TryCatchScope;
+@@ -369,7 +370,8 @@ class SerializerDelegate : public ValueSerializer::Delegate {
+ 
+     seen_shared_array_buffers_.emplace_back(
+       Global<SharedArrayBuffer> { isolate, shared_array_buffer });
+-    msg_->AddSharedArrayBuffer(shared_array_buffer->GetBackingStore());
++    msg_->AddSharedArrayBuffer(
++        v8::GetBackingStoreForUserModeAccess(shared_array_buffer));
+     return Just(i);
+   }
+ 
+diff --git a/src/util-inl.h b/src/util-inl.h
+index bee43889675c777694886521a2cb66d6650247cd..0e3d6c09dfc68064c44e24ff2acfb811f6638411 100644
+--- a/src/util-inl.h
++++ b/src/util-inl.h
+@@ -31,6 +31,7 @@
+ #include <ranges>
+ #include "node_revert.h"
+ #include "util.h"
++#include "v8-wasm-lazy-commit.h"
+ 
+ #ifdef _WIN32
+ #include <regex>  // NOLINT(build/c++11)
+@@ -601,7 +602,8 @@ void ArrayBufferViewContents<T, S>::Read(v8::Local<v8::ArrayBufferView> abv) {
+   was_detached_ = abv->GetBuffer()->WasDetached();
+   length_ = abv->ByteLength();
+   if (length_ > sizeof(stack_storage_) || abv->HasBuffer()) {
+-    auto buf_data = abv->GetBuffer()->Data();
++    auto buf_data = v8::GetArrayBufferDataForRange(
++        abv->GetBuffer(), abv->ByteOffset(), length_);
+     data_ = buf_data != nullptr ? static_cast<T*>(buf_data) + abv->ByteOffset()
+                                 : stack_storage_;
+   } else {
+diff --git a/src/util.h b/src/util.h
+index 15dc1dcaebd7efd7551416a9658525a68abd8684..937d6f8e54aadf1e0d5befae98a77604f2850be0 100644
+--- a/src/util.h
++++ b/src/util.h
+@@ -27,6 +27,7 @@
+ #include "uv.h"
+ #include "v8-inspector.h"
+ #include "v8-profiler.h"
++#include "v8-wasm-lazy-commit.h"
+ #include "v8.h"
+ 
+ #include "node.h"
+@@ -695,7 +696,9 @@ class BufferValue : public MaybeStackBuffer<char> {
+   const size_t name##_offset = name->ByteOffset();                             \
+   const size_t name##_length = name->ByteLength();                             \
+   char* const name##_data =                                                    \
+-      static_cast<char*>(name->GetBuffer()->Data()) + name##_offset;           \
++      static_cast<char*>(v8::GetArrayBufferDataForRange(                       \
++          name->GetBuffer(), name##_offset, name##_length)) +                  \
++      name##_offset;                                                           \
+   if (name##_length > 0) CHECK_NE(name##_data, nullptr);
+ 
+ // Use this when a variable or parameter is unused in order to explicitly

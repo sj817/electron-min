@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: perf: keep PartitionAlloc reclaim running in desktop renderers
+
+Blink started the memory reclaimer on an idle-task runner and that start
+wins over content's regular one. In occluded or idle desktop windows no
+Blink idle period came, so the reclaim never ran and empty or freed slot
+spans stayed resident (massCode renderer: about 4 MiB). Start it on the
+main thread task runner instead, and when a renderer is backgrounded,
+where periodic reclaim stops, reclaim everything once after 10 seconds.
+
+The adaptive interval (enabled by WebView3 presets) may back off to 30
+minutes instead of 1: each reclaim walks free slots, which pulls pages an
+idle-process working-set trim moved out back into memory.
+
+diff --git a/base/allocator/partition_alloc_features.cc b/base/allocator/partition_alloc_features.cc
+index a343e5367b3ae6eb2ed3ab1740f22643ac14dda0..5d980a9508148da4d12b25f5d4cbc3b8af465932 100644
+--- a/base/allocator/partition_alloc_features.cc
++++ b/base/allocator/partition_alloc_features.cc
+@@ -319,10 +319,12 @@ BASE_FEATURE_PARAM(TimeDelta,
+                    kPartitionAllocAdaptiveMemoryReclaimMinInterval,
+                    &kPartitionAllocAdaptiveMemoryReclaimInterval,
+                    Seconds(4));
++// WebView3: back off much further. Each reclaim walks free slots, which pulls
++// pages an idle-process working-set trim moved out back into memory.
+ BASE_FEATURE_PARAM(TimeDelta,
+                    kPartitionAllocAdaptiveMemoryReclaimMaxInterval,
+                    &kPartitionAllocAdaptiveMemoryReclaimInterval,
+-                   Minutes(1));
++                   Minutes(30));
+ BASE_FEATURE_PARAM(TimeDelta,
+                    kPartitionAllocAdaptiveMemoryReclaimDefaultInterval,
+                    &kPartitionAllocAdaptiveMemoryReclaimInterval,
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index 644c4dbfe97f7da3208e8771e54b71f6aba5d151..e6f86dacc798ded0c7aba7f5854a0ec372dc8a56 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -58,6 +58,10 @@
+ #include "build/build_config.h"
+ #include "partition_alloc/address_pool_manager.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#endif  // BUILDFLAG(IS_WIN)
++
+ #if PA_BUILDFLAG(HAS_64_BIT_POINTERS) && BUILDFLAG(IS_POSIX)
+ #include <unistd.h>
+ 
+@@ -143,6 +147,11 @@ BootloaderOverride GetBootloaderOverride() {
+ // first attempt. This is based on the insight that processes often don't live
+ // paste this minute.
+ constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
++// WebView3: start-up frees many temporaries. Do not keep their pages until the
++// first periodic reclaim a minute later. The second pass picks up what other
++// threads returned from their thread caches because of the first one.
++constexpr base::TimeDelta kStartupReclaimDelay = base::Seconds(4);
++constexpr base::TimeDelta kSecondStartupReclaimDelay = base::Seconds(7);
+ 
+ DEFINE_LOCK_METRIC_TAG(kPartitionAllocLockMetricTag, "PartitionAllocLock");
+ 
+@@ -272,13 +281,63 @@ void MemoryReclaimerSupport::Start(scoped_refptr<TaskRunner> task_runner) {
+   // a reasonable starting point balancing effectivenes vs cost. See
+   // crbug.com/942512 for details and experimental results.
+   MaybeScheduleTask(kFirstPAPurgeOrReclaimDelay);
++  if (!has_startup_reclaim_) {
++    has_startup_reclaim_ = true;
++    task_runner_->PostDelayedTask(
++        FROM_HERE,
++        BindOnce(&MemoryReclaimerSupport::RunStartupReclaim,
++                 base::Unretained(this)),
++        kStartupReclaimDelay);
++    task_runner_->PostDelayedTask(
++        FROM_HERE,
++        BindOnce(&MemoryReclaimerSupport::RunStartupReclaim,
++                 base::Unretained(this)),
++        kSecondStartupReclaimDelay);
++  }
++  if (!in_foreground_) {
++    MaybeScheduleBackgroundReclaim();
++  }
+ }
+ 
+ void MemoryReclaimerSupport::SetForegrounded(bool in_foreground) {
+   in_foreground_ = in_foreground;
+   if (in_foreground_) {
+     MaybeScheduleTask();
++  } else {
++    MaybeScheduleBackgroundReclaim();
++  }
++}
++
++// WebView3: periodic reclaim stops in the background to avoid wake-ups, but a
++// backgrounded (hidden or occluded) desktop window is exactly when memory
++// should go back. Reclaim everything once, shortly after backgrounding.
++void MemoryReclaimerSupport::MaybeScheduleBackgroundReclaim() {
++  if (has_pending_background_reclaim_ || !task_runner_) {
++    return;
+   }
++  has_pending_background_reclaim_ = true;
++  task_runner_->PostDelayedTask(
++      FROM_HERE,
++      BindOnce(&MemoryReclaimerSupport::RunBackgroundReclaim,
++               base::Unretained(this)),
++      Seconds(10));
++}
++
++void MemoryReclaimerSupport::RunBackgroundReclaim() {
++  has_pending_background_reclaim_ = false;
++  if (!in_foreground_) {
++    ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll();
++  }
++}
++
++void MemoryReclaimerSupport::RunStartupReclaim() {
++  ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll();
++#if BUILDFLAG(IS_WIN)
++  // The same for the heaps that system DLLs allocate from.
++  HEAP_OPTIMIZE_RESOURCES_INFORMATION info = {
++      .Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, .Flags = 0};
++  ::HeapSetInformation(nullptr, HeapOptimizeResources, &info, sizeof(info));
++#endif  // BUILDFLAG(IS_WIN)
+ }
+ 
+ void MemoryReclaimerSupport::ResetForTesting() {
+diff --git a/base/allocator/partition_alloc_support.h b/base/allocator/partition_alloc_support.h
+index 5b1f48285c90bff4669f91050333fc96686158ae..07001598eba11189350d63dacf0cb05c9a00508a 100644
+--- a/base/allocator/partition_alloc_support.h
++++ b/base/allocator/partition_alloc_support.h
+@@ -292,10 +292,15 @@ class BASE_EXPORT MemoryReclaimerSupport {
+  private:
+   void Run();
+   void MaybeScheduleTask(TimeDelta delay = TimeDelta());
++  void MaybeScheduleBackgroundReclaim();
++  void RunBackgroundReclaim();
++  void RunStartupReclaim();
+ 
+   scoped_refptr<TaskRunner> task_runner_;
+   bool in_foreground_ = true;
+   bool has_pending_task_ = false;
++  bool has_pending_background_reclaim_ = false;
++  bool has_startup_reclaim_ = false;
+ };
+ 
+ // The function here is called right before crashing with
+diff --git a/third_party/blink/renderer/platform/exported/platform.cc b/third_party/blink/renderer/platform/exported/platform.cc
+index 81d073190305188d16d4bd02b945c3955bae18d4..1aed6ea5ff5f5c8c5226259a965ca8b65987056e 100644
+--- a/third_party/blink/renderer/platform/exported/platform.cc
++++ b/third_party/blink/renderer/platform/exported/platform.cc
+@@ -208,8 +208,14 @@ void Platform::InitializeMainThreadCommon(
+   // This relies on being called prior to
+   // PartitionAllocSupport::ReconfigureAfterTaskRunnerInit, which would start
+   // memory reclaimer with a regular task runner. The first one prevails.
++  //
++  // WebView3: use the regular main thread task runner instead. Renderers of
++  // desktop apps are often occluded or idle in ways that never yield a Blink
++  // idle period, and then the reclaim task never ran at all (massCode: 5.5
++  // MiB of empty and free slot spans kept resident indefinitely). One reclaim
++  // takes 0.1-1 ms every few seconds.
+   Partitions::StartMemoryReclaimer(
+-      base::MakeRefCounted<IdleDelayedTaskHelper>());
++      base::SingleThreadTaskRunner::GetCurrentDefault());
+ }
+ 
+ void Platform::SetCurrentPlatformForTesting(Platform* platform) {

@@ -23,7 +23,10 @@
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/native_window.h"
 #include "shell/browser/native_window_observer.h"
+#include "electron/buildflags/buildflags.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/ui/draggable_region_debugger.h"
+#endif
 #include "shell/browser/ui/inspectable_web_contents.h"
 #include "shell/browser/ui/inspectable_web_contents_view.h"
 #include "shell/browser/web_contents_preferences.h"
@@ -306,13 +309,17 @@ int WebContentsViewHost::NonClientHitTest(const gfx::Point& point) {
     views::View::ConvertPointFromWidget(contents_view, &local_point);
     SkRegion* region = web_contents->draggable_region();
     if (region) {
+#if !BUILDFLAG(WEBVIEW3_CORE)
       auto* debugger = web_contents->draggable_region_debugger();
       std::optional<base::ElapsedTimer> timer;
       if (debugger)
         timer.emplace();
+#endif
       const bool hit = region->contains(local_point.x(), local_point.y());
+#if !BUILDFLAG(WEBVIEW3_CORE)
       if (debugger)
         debugger->OnHitTest(timer->Elapsed(), hit);
+#endif
       if (hit)
         return HTCAPTION;
     }

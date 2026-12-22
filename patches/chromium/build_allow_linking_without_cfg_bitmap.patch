@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: allow Windows embedders to link without the CFG bitmap
+
+Add win_cfg_link. When false the main binary is linked without
+/guard:cf, so Windows builds no Control Flow Guard bitmap for the process
+at load time. For a 205 MB Electron binary that bitmap is about 2.4 MiB of
+private memory in every process. Compile-time CFG tables are unchanged.
+
+diff --git a/build/config/win/BUILD.gn b/build/config/win/BUILD.gn
+--- a/build/config/win/BUILD.gn
++++ b/build/config/win/BUILD.gn
+@@ -384,7 +384,7 @@ config("cfi_linker") {
+   # ASan and CFG leads to slow process startup. Chromium's test runner uses
+   # lots of child processes, so this means things are really slow. Disable CFG
+   # for now. https://crbug.com/846966
+-  if (!is_debug && !is_asan) {
++  if (!is_debug && !is_asan && win_cfg_link) {
+     # Turn on CFG bitmap generation and CFG load config.
+     ldflags = [ "/guard:cf" ]
+   }
+diff --git a/build/config/win/control_flow_guard.gni b/build/config/win/control_flow_guard.gni
+--- a/build/config/win/control_flow_guard.gni
++++ b/build/config/win/control_flow_guard.gni
+@@ -10,6 +10,12 @@ declare_args() {
+   win_enable_cfg_guards = !is_debug && !is_asan
+ }
+ 
++declare_args() {
++  # Set this to false to link without /guard:cf, so no CFG bitmap is built
++  # for the process at load time (about 2.4 MiB per process for Electron).
++  win_cfg_link = true
++}
++
+ if (win_enable_cfg_guards) {
+   # Control Flow Guard (CFG)
+   # https://msdn.microsoft.com/en-us/library/windows/desktop/mt637065.aspx

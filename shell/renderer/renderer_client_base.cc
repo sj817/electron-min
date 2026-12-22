@@ -18,6 +18,7 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_thread.h"
+#include "content/public/common/buildflags.h"
 #include "electron/buildflags/buildflags.h"
 #include "electron/fuses.h"
 #include "printing/buildflags/buildflags.h"
@@ -29,7 +30,9 @@
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
 #include "shell/common/options_switches.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/common/plugin.mojom.h"
+#endif
 #include "shell/common/v8_util.h"
 #include "shell/common/world_ids.h"
 #include "shell/renderer/api/context_bridge/object_cache.h"
@@ -361,6 +364,13 @@ void RendererClientBase::SetUpWebAssemblyTrapHandler() {
 #if ((BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)) && \
      defined(ARCH_CPU_X86_64)) ||                                       \
     ((BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)) && defined(ARCH_CPU_ARM64))
+  // With --single-process the renderer shares the browser's V8, which already
+  // set the process-wide trap handler up (or decided not to); enabling it a
+  // second time fails a CHECK in V8.
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+          ::switches::kSingleProcess)) {
+    return;
+  }
   if (electron::fuses::IsWasmTrapHandlersEnabled()) {
     electron::SetUpWebAssemblyTrapHandler();
   }

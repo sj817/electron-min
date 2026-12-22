@@ -9,6 +9,8 @@ buildflag_header("buildflags") {
   header = "buildflags.h"
 
   flags = [
+    "WEBVIEW3_CORE=$webview3_core",
+    "WEBVIEW3_MEMORY_PRESET=$webview3_memory_preset",
     "IS_MIN_ELECTRON=$is_min_electron_build",
     "ENABLE_ELECTRON_DEVTOOLS=$enable_electron_devtools",
     "ENABLE_PDF_VIEWER=$enable_pdf_viewer",

@@ -1,44 +1,48 @@
 // Initialize ASAR support in fs module.
-import { wrapFsWithAsar } from './asar-fs-wrapper';
+import { onBuiltinLoaded, wrapFsWithAsar } from './asar-fs-wrapper';
 wrapFsWithAsar(require('fs'));
 
 // Hook child_process.fork.
-import cp = require('child_process'); // oxlint-disable-line import/first
-const originalFork = cp.fork;
-cp.fork = (modulePath, args?, options?: cp.ForkOptions) => {
-  // Parse optional args.
-  if (args == null) {
-    args = [];
-  } else if (typeof args === 'object' && !Array.isArray(args)) {
-    options = args as cp.ForkOptions;
-    args = [];
-  }
-  // Fallback to original fork to report arg type errors.
-  if (
-    typeof modulePath !== 'string' ||
-    !Array.isArray(args) ||
-    (typeof options !== 'object' && typeof options !== 'undefined')
-  ) {
+import type * as cp from 'child_process';
+// Applied when child_process is first loaded, so apps that never spawn do not
+// pay for child_process, net and dgram.
+onBuiltinLoaded('child_process', (childProcess: Record<string, any>) => {
+  const originalFork: typeof cp.fork = childProcess.fork;
+  childProcess.fork = (modulePath: any, args?: any, options?: cp.ForkOptions) => {
+    // Parse optional args.
+    if (args == null) {
+      args = [];
+    } else if (typeof args === 'object' && !Array.isArray(args)) {
+      options = args as cp.ForkOptions;
+      args = [];
+    }
+    // Fallback to original fork to report arg type errors.
+    if (
+      typeof modulePath !== 'string' ||
+      !Array.isArray(args) ||
+      (typeof options !== 'object' && typeof options !== 'undefined')
+    ) {
+      return originalFork(modulePath, args, options);
+    }
+    // When forking a child script, we setup a special environment to make
+    // the electron binary run like upstream Node.js. With the runAsNode fuse
+    // disabled that environment is ignored and the child would start another
+    // copy of the app instead, so refuse up front.
+    if (!process._linkedBinding('electron_common_features').isRunAsNodeEnabled()) {
+      throw new Error(
+        'child_process.fork() is not supported when the runAsNode fuse is disabled; use utilityProcess.fork() instead'
+      );
+    }
+    options = options ?? {};
+    options.env = Object.create(options.env || process.env);
+    options.env!.ELECTRON_RUN_AS_NODE = '1';
+    // On mac the child script runs in helper executable.
+    if (!options.execPath && process.platform === 'darwin') {
+      options.execPath = process.helperExecPath;
+    }
     return originalFork(modulePath, args, options);
-  }
-  // When forking a child script, we setup a special environment to make
-  // the electron binary run like upstream Node.js. With the runAsNode fuse
-  // disabled that environment is ignored and the child would start another
-  // copy of the app instead, so refuse up front.
-  if (!process._linkedBinding('electron_common_features').isRunAsNodeEnabled()) {
-    throw new Error(
-      'child_process.fork() is not supported when the runAsNode fuse is disabled; use utilityProcess.fork() instead'
-    );
-  }
-  options = options ?? {};
-  options.env = Object.create(options.env || process.env);
-  options.env!.ELECTRON_RUN_AS_NODE = '1';
-  // On mac the child script runs in helper executable.
-  if (!options.execPath && process.platform === 'darwin') {
-    options.execPath = process.helperExecPath;
-  }
-  return originalFork(modulePath, args, options);
-};
+  };
+});
 
 // Hand crashpad's handler to ELECTRON_RUN_AS_NODE children so their crashes are
 // reported too; shell/app/node_main.cc reads these back. Every async spawn goes

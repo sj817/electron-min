@@ -2,8 +2,12 @@
 import("//electron/build/args/release.gn")
 
 target_cpu = "x64"
-override_electron_version = "47.0.0-webview3.2"
+override_electron_version = "47.0.0-webview3.4"
 is_min_electron_build = false
+webview3_core = true
+content_internal_pages = false
+content_devtools_transport = false
+enable_webui_generate_code_cache = false
 is_debug = false
 dcheck_always_on = false
 symbol_level = 0
@@ -12,6 +16,8 @@ v8_symbol_level = 0
 v8_enable_debugging_features = false
 enable_electron_devtools = false
 node_enable_inspector = false
+node_use_amaro = false
+node_builtin_shareable_builtins = [ "deps/undici/undici.js" ]
 chrome_pgo_phase = 2
 use_thin_lto = true
 use_remoteexec = false
@@ -33,3 +39,66 @@ enable_webui_ntp = false
 enable_webui_bookmarks = false
 enable_webui_downloads = false
 enable_webui_history = false
+enable_webui_certificate_viewer = false
+enable_background_contents = false
+enable_background_mode = false
+enable_session_service = false
+enable_service_discovery = false
+enable_compose = false
+enable_builtin_spellchecker = false
+enable_plugins = false
+enable_paint_preview = false
+enable_compute_pressure = false
+enable_speech_service = false
+
+# Use ANGLE D3D11 and Skia Ganesh. No second GPU stack or software Vulkan.
+use_dawn = false
+skia_use_dawn = false
+enable_swiftshader = false
+angle_enable_swiftshader = false
+angle_enable_vulkan = false
+angle_enable_gl = false
+enable_openxr = false
+enable_vr = false
+
+# No local model bridge, screen analysis or WebNN fallback interpreters.
+enable_prompt_api = false
+enable_screen_ai_service = false
+webnn_use_tflite = false
+webnn_use_litert = false
+
+# WebView3 uses local media playback, without RTC or video encoding.
+is_p2p_enabled = false
+enable_libaom = false
+media_use_openh264 = false
+media_use_rust_openh264 = false
+
+# Keep video decoding and rendering.
+enable_widevine = false
+enable_library_cdms = false
+enable_media_remoting = false
+enable_platform_encrypted_dolby_vision = false
+enable_platform_dolby_vision = false
+enable_hls_demuxer = false
+
+# Windows resolves names. Keep TLS verification, HSTS and web sessions.
+net_system_dns_only = true
+enable_mdns = false
+enable_reporting = false
+enable_disk_cache_sql_backend = false
+enable_on_device_translation = false
+
+# No microphone, loopback, speaker or audio utility process.
+enable_device_audio = false
+chrome_wide_echo_cancellation_supported = false
+
+# No native Lottie player or browser automation mapper.
+skia_support_skottie = false
+enable_bidi_mapper = false
+enable_supervised_users = false
+
+# Memory (script/webview3/memory-report.md).
+webview3_memory_preset = 1  # default: V8 young generation capped at 4 MiB
+win_cfg_link = false  # B1: no /guard:cf, drops the per-process CFG bitmap
+enable_backup_ref_ptr_support = false  # B2: no BRP in-slot ref counts
+webview3_data_order_file = "//electron/build/webview3/data_order.txt"  # B3

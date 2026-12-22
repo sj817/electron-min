@@ -5,6 +5,8 @@
 
 #include "shell/browser/ui/inspectable_web_contents_view.h"
 
+#include "electron/buildflags/buildflags.h"
+
 #include <memory>
 #include <utility>
 
@@ -189,7 +191,9 @@ void InspectableWebContentsView::CloseDevTools() {
 
   // Tear down any showing context menu before its host widget and the
   // DevTools WebContents go away.
+#if !BUILDFLAG(WEBVIEW3_CORE)
   context_menu_.reset();
+#endif
 
   devtools_visible_ = false;
   if (devtools_window_) {
@@ -271,6 +275,7 @@ const std::u16string InspectableWebContentsView::GetTitle() {
 
 void InspectableWebContentsView::ShowDevToolsContextMenu(
     const content::ContextMenuParams& params) {
+#if !BUILDFLAG(WEBVIEW3_CORE)
   content::WebContents* devtools_web_contents =
       inspectable_web_contents_->GetDevToolsWebContents();
   if (!devtools_web_contents)
@@ -284,6 +289,7 @@ void InspectableWebContentsView::ShowDevToolsContextMenu(
   context_menu_ =
       std::make_unique<DevToolsContextMenu>(devtools_web_contents, params);
   context_menu_->RunMenuAt(widget);
+#endif
 }
 
 void InspectableWebContentsView::SetContentsViewBounds(

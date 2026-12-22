@@ -86,6 +86,19 @@
   [browserWindow](../browser-window.md) has disabled `backgroundThrottling` then
   frames will be drawn and swapped for the whole window and other
   [webContents](../web-contents.md) displayed by it. Defaults to `true`.
+* `discardWhenHidden` boolean | number (optional) - Whether to end the renderer
+  process of the page once its window has been hidden or minimized for this many
+  seconds, or its `WebContentsView` hidden, and to load the page again when it is
+  shown. `true` means 60 seconds, or the time given with
+  `--webview3-discard-hidden`; `false` and `0` turn it off. See
+  [`webContents.discard()`](../web-contents.md#contentsdiscard) for what is
+  restored and which pages are left alone. In addition, pages whose window was
+  never shown stay, as do pages that were audible within the last minute, and
+  pages with user input unless the app listens to
+  [`will-discard`](../web-contents.md#event-will-discard). Messages sent to the
+  page restart the time. If this is not set, the command line switch
+  `--webview3-discard-hidden=SECONDS` applies, which also leaves alone pages with
+  an open WebSocket or access to local files. Without it the default is `false`.
 * `offscreen` Object | boolean (optional) - Whether to enable offscreen rendering for the browser
   window. Defaults to `false`. See the
   [offscreen rendering tutorial](../../tutorial/offscreen-rendering.md) for

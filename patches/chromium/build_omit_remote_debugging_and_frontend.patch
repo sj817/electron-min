@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: allow Windows embedders to omit remote debugging and the frontend
+
+The embedder does not register a remote debugging delegate or use a
+DevTools frontend. Retain public entry points for shared content callers
+but compile out the HTTP server, pipe transport and frontend resource map.
+
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -111,6 +111,7 @@
+ 
+ declare_args() {
+   content_internal_pages = true
++  content_devtools_transport = true
+ }
+ 
+ source_set("browser") {
+@@ -3516,7 +3517,7 @@
+     ]
+   }
+ 
+-  if (enable_devtools_frontend) {
++  if (enable_devtools_frontend && content_devtools_transport) {
+     sources += [
+       # Devtools frontend not included in mobile Android and iOS
+       "devtools/devtools_frontend_host_impl.cc",
+@@ -3680,6 +3681,16 @@
+     ]
+     deps += [ "//components/vrp_flags" ]
+     public_deps += [ "//components/vrp_flags:mojom" ]
++  }
++
++  if (!content_devtools_transport) {
++    defines += [ "CONTENT_WITHOUT_DEVTOOLS_TRANSPORT" ]
++    sources -= [
++      "devtools/devtools_http_handler.cc",
++      "devtools/devtools_http_handler.h",
++      "devtools/devtools_pipe_handler.cc",
++      "devtools/devtools_pipe_handler.h",
++    ]
+   }
+ 
+   if (!content_internal_pages) {
+diff --git a/content/browser/devtools/devtools_agent_host_impl.cc b/content/browser/devtools/devtools_agent_host_impl.cc
+--- a/content/browser/devtools/devtools_agent_host_impl.cc
++++ b/content/browser/devtools/devtools_agent_host_impl.cc
+@@ -73,6 +73,7 @@
+   return *instance;
+ }
+ 
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+ std::unique_ptr<DevToolsHttpHandler>& GetDevToolsHttpHandler() {
+   static base::NoDestructor<std::unique_ptr<DevToolsHttpHandler>> instance;
+   return *instance;
+@@ -135,6 +136,7 @@
+   return true;
+ }
+ #endif
++#endif  // !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+ 
+ }  // namespace
+ 
+@@ -209,17 +211,20 @@
+     const base::FilePath& active_port_output_directory,
+     const base::FilePath& debug_frontend_dir,
+     RemoteDebuggingServerMode mode) {
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+   DevToolsManagerDelegate* delegate =
+       DevToolsManager::GetInstance()->delegate();
+   CHECK(delegate);
+   SetDevToolsHttpHandler(std::make_unique<DevToolsHttpHandler>(
+       delegate, std::move(server_socket_factory), active_port_output_directory,
+       debug_frontend_dir, mode));
++#endif
+ }
+ 
+ // static
+ void DevToolsAgentHost::StartRemoteDebuggingPipeHandler(
+     base::OnceClosure on_disconnect) {
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+   int read_fd = kReadFD;
+   int write_fd = kWriteFD;
+ #if BUILDFLAG(IS_WIN)
+@@ -233,24 +238,36 @@
+ #endif
+   SetDevToolsPipeHandler(std::make_unique<DevToolsPipeHandler>(
+       read_fd, write_fd, std::move(on_disconnect)));
++#else
++  if (on_disconnect)
++    std::move(on_disconnect).Run();
++#endif
+ }
+ 
+ // static
+ void DevToolsAgentHost::StopRemoteDebuggingServer() {
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+   SetDevToolsHttpHandler(nullptr);
++#endif
+ }
+ 
+ // static
+ std::string DevToolsAgentHost::GetRemoteDebuggingServerAddress() {
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+   if (auto& handler = GetDevToolsHttpHandler()) {
+     return handler->GetServerIpAddress().ToString();
+   }
+   return std::string();
++#else
++  return {};
++#endif
+ }
+ 
+ // static
+ void DevToolsAgentHost::StopRemoteDebuggingPipeHandler() {
++#if !defined(CONTENT_WITHOUT_DEVTOOLS_TRANSPORT)
+   SetDevToolsPipeHandler(nullptr);
++#endif
+ }
+ 
+ DevToolsAgentHostImpl::DevToolsAgentHostImpl(const std::string& id)

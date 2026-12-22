@@ -119,6 +119,11 @@ class WebContentsPreferences
   bool IsWebSecurityEnabled() const { return web_security_; }
   std::optional<base::FilePath> GetPreloadPath() const { return preload_path_; }
   bool ShouldFocusOnNavigation() const { return focus_on_navigation_; }
+  // webPreferences.discardWhenHidden: a boolean or a number of seconds, none
+  // when the app did not say.
+  const base::Value& discard_when_hidden() const {
+    return discard_when_hidden_;
+  }
   bool IsSandboxed() const { return renderer_.sandboxed; }
   bool CanUseSpareRenderer() const { return renderer_.CanUseSpareRenderer(); }
 
@@ -173,6 +178,7 @@ class WebContentsPreferences
   blink::mojom::V8CacheOptions v8_cache_options_;
   bool focus_on_navigation_;
   bool disable_wake_locks_;
+  base::Value discard_when_hidden_;
   std::optional<float> default_minimum_page_scale_factor_;
   std::optional<float> default_maximum_page_scale_factor_;
 

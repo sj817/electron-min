@@ -1,0 +1,1309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: webnn: remove model execution in renderer, GPU and utility processes
+
+Windows WebView3 runtime source slice.
+
+diff --git a/third_party/blink/renderer/modules/ml/ml.cc b/third_party/blink/renderer/modules/ml/ml.cc
+--- a/third_party/blink/renderer/modules/ml/ml.cc
++++ b/third_party/blink/renderer/modules/ml/ml.cc
+@@ -4,530 +4,24 @@
+ 
+ #include "third_party/blink/renderer/modules/ml/ml.h"
+ 
+-#include <memory>
+-#include <utility>
+-
+-#include "gpu/command_buffer/client/webgpu_interface.h"
+-#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+-#include "services/webnn/public/cpp/in_process_context_provider.h"
+-#include "services/webnn/public/cpp/webnn_trace.h"
+-#include "services/webnn/public/mojom/webnn_context_provider.mojom-blink-forward.h"
+-#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+-#include "third_party/blink/public/platform/web_graphics_context_3d_provider.h"
+-#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_ml_context_options.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_ml_device_type.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_ml_power_preference.h"
+-#include "third_party/blink/renderer/core/dom/document.h"
+-#include "third_party/blink/renderer/core/frame/local_dom_window.h"
+-#include "third_party/blink/renderer/modules/ml/ml_context.h"
+-#include "third_party/blink/renderer/modules/ml/webnn/ml_error.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_code.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+-#include "third_party/blink/renderer/platform/graphics/gpu/dawn_control_client_holder.h"
+-#include "third_party/blink/renderer/platform/graphics/gpu/webgpu_callback.h"
+-#include "third_party/blink/renderer/platform/graphics/web_graphics_context_3d_provider_util.h"
+-#include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+-#include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+-#include "third_party/blink/renderer/platform/wtf/functional.h"
+-#if BUILDFLAG(USE_DAWN)
+-#include "third_party/dawn/include/dawn/wire/WireClient.h"
+-#endif
+ 
+ namespace blink {
+ 
+-namespace {
+-
+-webnn::mojom::blink::Device ConvertBlinkDeviceTypeToMojo(
+-    const V8MLDeviceType& device_type_blink) {
+-  switch (device_type_blink.AsEnum()) {
+-    case V8MLDeviceType::Enum::kCpu:
+-      return webnn::mojom::blink::Device::kCpu;
+-    case V8MLDeviceType::Enum::kGpu:
+-      return webnn::mojom::blink::Device::kGpu;
+-    case V8MLDeviceType::Enum::kNpu:
+-      return webnn::mojom::blink::Device::kNpu;
+-  }
+-}
+-
+-webnn::mojom::blink::CreateContextOptions::PowerPreference
+-ConvertBlinkPowerPreferenceToMojo(
+-    const V8MLPowerPreference& power_preference_blink) {
+-  switch (power_preference_blink.AsEnum()) {
+-    case V8MLPowerPreference::Enum::kDefault:
+-      return webnn::mojom::blink::CreateContextOptions::PowerPreference::
+-          kDefault;
+-    case V8MLPowerPreference::Enum::kLowPower:
+-      return webnn::mojom::blink::CreateContextOptions::PowerPreference::
+-          kLowPower;
+-    case V8MLPowerPreference::Enum::kHighPerformance:
+-      return webnn::mojom::blink::CreateContextOptions::PowerPreference::
+-          kHighPerformance;
+-  }
+-}
+-
+-#if BUILDFLAG(USE_DAWN)
+-WebGPUExecutionContextToken GetExecutionContextToken(
+-    const ExecutionContext* execution_context) {
+-  if (execution_context->IsDedicatedWorkerGlobalScope()) {
+-    return execution_context->GetExecutionContextToken()
+-        .GetAs<DedicatedWorkerToken>();
+-  }
+-  if (execution_context->IsSharedWorkerGlobalScope()) {
+-    return execution_context->GetExecutionContextToken()
+-        .GetAs<SharedWorkerToken>();
+-  }
+-  if (execution_context->IsServiceWorkerGlobalScope()) {
+-    return execution_context->GetExecutionContextToken()
+-        .GetAs<ServiceWorkerToken>();
+-  }
+-  if (execution_context->IsWindow()) {
+-    return To<LocalDOMWindow>(execution_context)->document()->Token();
+-  }
+-  NOTREACHED();
+-}
+-
+-// Move-only wrapper around a `DawnControlClientHolder` which ensures that
+-// `Destroy()` is called before the last reference to the holder is dropped.
+-class ScopedDawnControlClient {
+- public:
+-  explicit ScopedDawnControlClient(
+-      scoped_refptr<DawnControlClientHolder> dawn_control_client)
+-      : dawn_control_client_(std::move(dawn_control_client)) {}
+-
+-  ScopedDawnControlClient(ScopedDawnControlClient&&) = default;
+-  ScopedDawnControlClient& operator=(ScopedDawnControlClient&&) = delete;
+-  ScopedDawnControlClient(const ScopedDawnControlClient&) = delete;
+-  ScopedDawnControlClient& operator=(const ScopedDawnControlClient&) = delete;
+-
+-  ~ScopedDawnControlClient() {
+-    if (dawn_control_client_) {
+-      dawn_control_client_->Destroy();
+-    }
+-  }
+-
+-  DawnControlClientHolder* get() const { return dawn_control_client_.get(); }
+-  DawnControlClientHolder* operator->() const {
+-    return dawn_control_client_.get();
+-  }
+-
+- private:
+-  scoped_refptr<DawnControlClientHolder> dawn_control_client_;
+-};
+-
+-// Ref-counted wrapper around a `wgpu::Device` which ensures it is released
+-// before `DawnControlClientHolder::Destroy()` tears down the underlying WebGPU
+-// channel.
+-class WebGpuContextHolder : public RefCounted<WebGpuContextHolder> {
+- public:
+-  WebGpuContextHolder(ScopedDawnControlClient dawn_control_client,
+-                      wgpu::Device device)
+-      : dawn_control_client_(std::move(dawn_control_client)),
+-        device_(std::move(device)) {}
+-
+-  WebGpuContextHolder(const WebGpuContextHolder&) = delete;
+-  WebGpuContextHolder& operator=(const WebGpuContextHolder&) = delete;
+-
+-  void Flush() const { dawn_control_client_->Flush(); }
+-
+- private:
+-  friend class RefCounted<WebGpuContextHolder>;
+-  ~WebGpuContextHolder() { device_ = nullptr; }
+-
+-  ScopedDawnControlClient dawn_control_client_;
+-  wgpu::Device device_;
+-};
+-
+-void OnWebGpuDeviceRequested(ScopedDawnControlClient dawn_control_client,
+-                             webnn::WebGpuContextHelperOnceCallback callback,
+-                             wgpu::Device device) {
+-  WGPUDevice c_device = device.Get();
+-  auto context_holder = base::MakeRefCounted<WebGpuContextHolder>(
+-      std::move(dawn_control_client), std::move(device));
+-  std::move(callback).Run(webnn::WebGpuContextProperties{
+-      // Explicitly retain `WebGpuContextHolder` within this closure so that the
+-      // underlying GPU command buffer channel and Dawn device remain alive
+-      // throughout the entire lifetime of the WebNN context, while invoking
+-      // Flush() when requested by LiteRT and deferring context provider
+-      // teardown via `DawnControlClientHolder::Destroy()`.
+-      .webgpu_flush = blink::BindRepeating(&WebGpuContextHolder::Flush,
+-                                           std::move(context_holder)),
+-      .wgpu_device = c_device,
+-      .dawn_procs = &dawn::wire::client::GetProcs()});
+-}
+-
+-void OnWebGpuAdapterRequested(ScopedDawnControlClient dawn_control_client,
+-                              webnn::WebGpuContextHelperOnceCallback callback,
+-                              wgpu::Adapter adapter) {
+-  Vector<wgpu::FeatureName> required_features;
+-  // Enable FP16 shader execution.
+-  if (adapter.HasFeature(wgpu::FeatureName::ShaderF16)) {
+-    required_features.push_back(wgpu::FeatureName::ShaderF16);
+-  }
+-  // Enable subgroup operations in compute shaders.
+-  if (adapter.HasFeature(wgpu::FeatureName::Subgroups)) {
+-    required_features.push_back(wgpu::FeatureName::Subgroups);
+-  }
+-  // Enable GPU execution timing queries.
+-  if (adapter.HasFeature(wgpu::FeatureName::TimestampQuery)) {
+-    required_features.push_back(wgpu::FeatureName::TimestampQuery);
+-  }
+-  // Enable subgroup matrix multiplication acceleration.
+-  if (adapter.HasFeature(
+-          wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix)) {
+-    required_features.push_back(
+-        wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix);
+-  }
+-
+-  wgpu::DeviceDescriptor dawn_desc = {};
+-  if (!required_features.empty()) {
+-    dawn_desc.requiredFeatures = required_features.data();
+-    dawn_desc.requiredFeatureCount = required_features.size();
+-  }
+-
+-  // Request the adapter's maximum supported limits instead of default limits.
+-  wgpu::Limits adapter_limits = {};
+-  if (adapter.GetLimits(&adapter_limits) == wgpu::Status::Success) {
+-    dawn_desc.requiredLimits = &adapter_limits;
+-  }
+-
+-  scoped_refptr<DawnControlClientHolder> dawn_control_client_for_flush =
+-      dawn_control_client.get();
+-  auto* device_callback = BindWGPUOnceCallback(
+-      [](ScopedDawnControlClient dawn_control_client,
+-         webnn::WebGpuContextHelperOnceCallback callback,
+-         wgpu::RequestDeviceStatus status, wgpu::Device device,
+-         wgpu::StringView /*message*/) {
+-        if (status != wgpu::RequestDeviceStatus::Success || !device) {
+-          device = nullptr;
+-          std::move(callback).Run(webnn::WebGpuContextProperties());
+-          return;
+-        }
+-        OnWebGpuDeviceRequested(std::move(dawn_control_client),
+-                                std::move(callback), std::move(device));
+-      },
+-      std::move(dawn_control_client), std::move(callback));
+-  adapter.RequestDevice(&dawn_desc, wgpu::CallbackMode::AllowProcessEvents,
+-                        device_callback->UnboundCallback(),
+-                        device_callback->AsUserdata());
+-  adapter = nullptr;
+-  dawn_control_client_for_flush->Flush();
+-}
+-
+-void OnWebGpuContextProviderCreated(
+-    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+-    WebGPUExecutionContextToken execution_context_token,
+-    webnn::WebGpuContextHelperOnceCallback callback,
+-    std::unique_ptr<WebGraphicsContext3DProvider> context_provider) {
+-  if (!context_provider || !context_provider->BindToCurrentSequence()) {
+-    std::move(callback).Run(webnn::WebGpuContextProperties());
+-    return;
+-  }
+-
+-  context_provider->WebGPUInterface()->SetWebGPUExecutionContextToken(
+-      execution_context_token);
+-
+-  ScopedDawnControlClient dawn_control_client(DawnControlClientHolder::Create(
+-      std::move(context_provider), task_runner));
+-  wgpu::Instance instance = dawn_control_client->GetWGPUInstance();
+-  if (!instance) {
+-    std::move(callback).Run(webnn::WebGpuContextProperties());
+-    return;
+-  }
+-
+-  // TODO(crbug.com/524317888): Pass the requested power preference from
+-  // `MLContextOptions` to `dawn_options.powerPreference`.
+-  wgpu::RequestAdapterOptions dawn_options = {};
+-  scoped_refptr<DawnControlClientHolder> dawn_control_client_for_flush =
+-      dawn_control_client.get();
+-  auto* adapter_callback = BindWGPUOnceCallback(
+-      [](ScopedDawnControlClient dawn_control_client,
+-         webnn::WebGpuContextHelperOnceCallback callback,
+-         wgpu::RequestAdapterStatus status, wgpu::Adapter adapter,
+-         wgpu::StringView /*message*/) {
+-        if (status != wgpu::RequestAdapterStatus::Success || !adapter) {
+-          adapter = nullptr;
+-          std::move(callback).Run(webnn::WebGpuContextProperties());
+-          return;
+-        }
+-        OnWebGpuAdapterRequested(std::move(dawn_control_client),
+-                                 std::move(callback), std::move(adapter));
+-      },
+-      std::move(dawn_control_client), std::move(callback));
+-  instance.RequestAdapter(&dawn_options, wgpu::CallbackMode::AllowProcessEvents,
+-                          adapter_callback->UnboundCallback(),
+-                          adapter_callback->AsUserdata());
+-  dawn_control_client_for_flush->Flush();
+-}
+-
+-// Asynchronously creates a WebGPU 3D graphics context provider, requests a GPU
+-// adapter and device with required features (e.g. ShaderF16, Subgroups), and
+-// passes them as WebGpuContextProperties to WebNN for in-renderer LiteRT
+-// execution.
+-void InitializeWebGpuAsyncContext(
+-    const KURL& url,
+-    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+-    WebGPUExecutionContextToken execution_context_token,
+-    webnn::WebGpuContextHelperOnceCallback callback) {
+-  CreateWebGPUGraphicsContext3DProviderAsync(
+-      url, Platform::WebGPUReplyThread::kIOThread, task_runner,
+-      CrossThreadBindOnce(
+-          [](scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+-             WebGPUExecutionContextToken execution_context_token,
+-             webnn::WebGpuContextHelperOnceCallback callback,
+-             std::unique_ptr<WebGraphicsContext3DProvider> provider) {
+-            if (task_runner && !task_runner->RunsTasksInCurrentSequence()) {
+-              PostCrossThreadTask(
+-                  *task_runner, FROM_HERE,
+-                  CrossThreadBindOnce(&OnWebGpuContextProviderCreated,
+-                                      task_runner, execution_context_token,
+-                                      std::move(callback),
+-                                      std::move(provider)));
+-            } else {
+-              OnWebGpuContextProviderCreated(
+-                  task_runner, execution_context_token, std::move(callback),
+-                  std::move(provider));
+-            }
+-          },
+-          task_runner, execution_context_token, std::move(callback)));
+-}
+-#endif  // BUILDFLAG(USE_DAWN)
+-
+-}  // namespace
+-
+-ML::ML(ExecutionContext* execution_context)
+-    : ExecutionContextClient(execution_context),
+-      in_process_context_provider_(execution_context),
+-      webnn_context_provider_(execution_context) {}
++ML::ML(ExecutionContext* context) : ExecutionContextClient(context) {}
+ 
+ void ML::Trace(Visitor* visitor) const {
+-  visitor->Trace(webnn_context_provider_);
+-  visitor->Trace(in_process_context_provider_);
+-  visitor->Trace(in_process_pending_resolvers_);
+-  visitor->Trace(pending_resolvers_);
+   ExecutionContextClient::Trace(visitor);
+   ScriptWrappable::Trace(visitor);
+ }
+ 
+-ScriptPromise<MLContext> ML::createContext(ScriptState* script_state,
+-                                           MLContextOptions* options,
++ScriptPromise<MLContext> ML::createContext(ScriptState*,
++                                           MLContextOptions*,
+                                            ExceptionState& exception_state) {
+-  webnn::ScopedTrace scoped_trace("ML::createContext(MLContextOptions)");
+-  if (!script_state->ContextIsValid()) {
+-    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
+-                                      "Invalid script state");
+-    return EmptyPromise();
+-  }
+-
+-  // Check if it is allowed by Permissions Policy to call WebNN API.
+-  if (!GetExecutionContext()->IsFeatureEnabled(
+-          network::mojom::blink::PermissionsPolicyFeature::kWebNN,
+-          ReportOptions::kReportOnFailure)) {
+-    exception_state.ThrowSecurityError(
+-        "Access to the WebNN API is blocked by Permissions Policy.");
+-    return EmptyPromise();
+-  }
+-
+-  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<MLContext>>(
+-      script_state, exception_state.GetContext());
+-  auto promise = resolver->Promise();
+-
+-  // Ensure `resolver` is rejected if the `CreateWebNNContext()` callback isn't
+-  // run due to a WebNN service connection error.
+-  pending_resolvers_.insert(resolver);
+-
+-  EnsureWebNNServiceConnection();
+-
+-  webnn_context_provider_->CreateWebNNContext(
+-      webnn::mojom::blink::CreateContextOptions::New(
+-          ConvertBlinkDeviceTypeToMojo(options->deviceType()),
+-          ConvertBlinkPowerPreferenceToMojo(options->powerPreference())),
+-      resolver->WrapCallbackInScriptScope(BindOnce(
+-          [](ML* ml, MLContextOptions* options, webnn::ScopedTrace scoped_trace,
+-             ScriptPromiseResolver<MLContext>* resolver,
+-             webnn::mojom::blink::CreateContextResultPtr result) {
+-            ml->pending_resolvers_.erase(resolver);
+-
+-            if (result->is_error()) {
+-              const webnn::mojom::blink::Error& create_context_error =
+-                  *result->get_error();
+-              if (create_context_error.code ==
+-                  webnn::mojom::blink::Error::Code::kFallbackToInProcess) {
+-                // The GPU-process backend has signaled that the request
+-                // should be served by the in-renderer backend.
+-                ml->CreateInProcessContext(resolver, options,
+-                                           std::move(scoped_trace));
+-                return;
+-              }
+-              resolver->RejectWithDOMException(
+-                  WebNNErrorCodeToDOMExceptionCode(create_context_error.code),
+-                  create_context_error.message);
+-              return;
+-            }
+-
+-            resolver->Resolve(MakeGarbageCollected<MLContext>(
+-                resolver->GetExecutionContext(), options->deviceType(),
+-                options->powerPreference(), std::move(result->get_success())));
+-          },
+-          WrapPersistent(this), WrapPersistent(options),
+-          std::move(scoped_trace))));
+-
+-  return promise;
+-}
+-
+-void ML::OnWebNNServiceConnectionError() {
+-  webnn_context_provider_.reset();
+-
+-  HeapHashSet<Member<ScriptPromiseResolver<MLContext>>> resolvers;
+-  resolvers.swap(pending_resolvers_);
+-  for (const auto& resolver : resolvers) {
+-    if (!IsInParallelAlgorithmRunnable(resolver->GetExecutionContext(),
+-                                       resolver->GetScriptState())) {
+-      continue;
+-    }
+-    resolver->RejectWithDOMException(DOMExceptionCode::kUnknownError,
+-                                     "WebNN service connection error.");
+-  }
+-}
+-
+-void ML::EnsureWebNNServiceConnection() {
+-  if (webnn_context_provider_.is_bound()) {
+-    return;
+-  }
+-  GetExecutionContext()->GetBrowserInterfaceBroker().GetInterface(
+-      webnn_context_provider_.BindNewPipeAndPassReceiver(
+-          GetExecutionContext()->GetTaskRunner(TaskType::kMachineLearning)));
+-  // Bind should always succeed because ml.idl is gated on the same feature flag
+-  // as `WebNNContextProvider`.
+-  CHECK(webnn_context_provider_.is_bound());
+-  webnn_context_provider_.set_disconnect_handler(
+-      BindOnce(&ML::OnWebNNServiceConnectionError, WrapWeakPersistent(this)));
+-}
+-
+-void ML::CreateInProcessContext(ScriptPromiseResolver<MLContext>* resolver,
+-                                MLContextOptions* options,
+-                                webnn::ScopedTrace scoped_trace) {
+-  EnsureInProcessServiceConnection();
+-
+-  // Track this resolver in the in-renderer-specific set so that only an
+-  // in-renderer disconnect (not a GPU-process disconnect) can reject it.
+-  in_process_pending_resolvers_.insert(resolver);
+-
+-  // The in_process_context_provider_ remote uses the blink Mojo variant
+-  // (connected via cross-variant pipe to the non-blink receiver), so
+-  // we can use the same callback pattern as the GPU process path.
+-  in_process_context_provider_->CreateWebNNContext(
+-      webnn::mojom::blink::CreateContextOptions::New(
+-          ConvertBlinkDeviceTypeToMojo(options->deviceType()),
+-          ConvertBlinkPowerPreferenceToMojo(options->powerPreference())),
+-      resolver->WrapCallbackInScriptScope(BindOnce(
+-          [](ML* ml, MLContextOptions* options, webnn::ScopedTrace scoped_trace,
+-             ScriptPromiseResolver<MLContext>* resolver,
+-             webnn::mojom::blink::CreateContextResultPtr result) {
+-            ml->in_process_pending_resolvers_.erase(resolver);
+-
+-            if (result->is_error()) {
+-              const webnn::mojom::blink::Error& create_context_error =
+-                  *result->get_error();
+-              resolver->RejectWithDOMException(
+-                  WebNNErrorCodeToDOMExceptionCode(create_context_error.code),
+-                  create_context_error.message);
+-              return;
+-            }
+-
+-            resolver->Resolve(MakeGarbageCollected<MLContext>(
+-                resolver->GetExecutionContext(), options->deviceType(),
+-                options->powerPreference(), std::move(result->get_success())));
+-          },
+-          WrapPersistent(this), WrapPersistent(options),
+-          std::move(scoped_trace))));
+-}
+-
+-void ML::EnsureInProcessServiceConnection() {
+-  if (in_process_context_provider_.is_bound()) {
+-    return;
+-  }
+-
+-  auto task_runner =
+-      GetExecutionContext()->GetTaskRunner(TaskType::kMachineLearning);
+-
+-  // Get a WebNNWeightsFileCreator remote from the browser process to create
+-  // weight files for the in-renderer context provider. The remote is passed
+-  // to the provider as a raw message pipe handle.
+-  mojo::PendingRemote<webnn::mojom::blink::WebNNWeightsFileCreator>
+-      weights_file_creator;
+-  GetExecutionContext()->GetBrowserInterfaceBroker().GetInterface(
+-      weights_file_creator.InitWithNewPipeAndPassReceiver());
+-
+-  // Create the in-renderer context provider via the thin factory.
+-  // The factory returns a raw pipe handle for a WebNNContextProvider remote.
+-  // We wrap it into a blink-variant PendingRemote — this works because blink
+-  // and non-blink Mojo variants use the same wire format.
+-  mojo::ScopedMessagePipeHandle context_provider_pipe =
+-      webnn::CreateInProcessContextProvider(
+-          weights_file_creator.PassPipe(), task_runner,
+-          blink::BindRepeating(&ML::GetWebGpuContextHelper,
+-                               WrapWeakPersistent(this)));
+-  in_process_context_provider_.Bind(
+-      mojo::PendingRemote<webnn::mojom::blink::WebNNContextProvider>(
+-          std::move(context_provider_pipe), 0u),
+-      task_runner);
+-  CHECK(in_process_context_provider_.is_bound());
+-  in_process_context_provider_.set_disconnect_handler(BindOnce(
+-      &ML::OnInProcessServiceConnectionError, WrapWeakPersistent(this)));
+-}
+-
+-void ML::OnInProcessServiceConnectionError() {
+-  in_process_context_provider_.reset();
+-  HeapHashSet<Member<ScriptPromiseResolver<MLContext>>> resolvers;
+-  resolvers.swap(in_process_pending_resolvers_);
+-  for (const auto& resolver : resolvers) {
+-    if (!IsInParallelAlgorithmRunnable(resolver->GetExecutionContext(),
+-                                       resolver->GetScriptState())) {
+-      continue;
+-    }
+-    resolver->RejectWithDOMException(
+-        DOMExceptionCode::kUnknownError,
+-        "In-renderer WebNN service connection error.");
+-  }
+-}
+-
+-void ML::GetWebGpuContextHelper(
+-    scoped_refptr<base::SingleThreadTaskRunner> context_task_runner,
+-    webnn::WebGpuContextHelperOnceCallback callback) {
+-#if !BUILDFLAG(USE_DAWN)
+-  context_task_runner->PostTask(
+-      FROM_HERE,
+-      blink::BindOnce(std::move(callback), webnn::WebGpuContextProperties()));
+-  return;
+-#else
+-  ExecutionContext* execution_context = GetExecutionContext();
+-  if (!execution_context) {
+-    context_task_runner->PostTask(
+-        FROM_HERE,
+-        blink::BindOnce(std::move(callback), webnn::WebGpuContextProperties()));
+-    return;
+-  }
+-
+-  InitializeWebGpuAsyncContext(execution_context->Url(), context_task_runner,
+-                               GetExecutionContextToken(execution_context),
+-                               std::move(callback));
+-#endif  // !BUILDFLAG(USE_DAWN)
+-}
+-
+-// static
+-void ML::InitializeWebGpuContextFromProviderForTesting(
+-    ExecutionContext* execution_context,
+-    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+-    webnn::WebGpuContextHelperOnceCallback callback,
+-    std::unique_ptr<WebGraphicsContext3DProvider> context_provider) {
+-#if !BUILDFLAG(USE_DAWN)
+-  std::move(callback).Run(webnn::WebGpuContextProperties());
+-#else
+-  OnWebGpuContextProviderCreated(
+-      std::move(task_runner), GetExecutionContextToken(execution_context),
+-      std::move(callback), std::move(context_provider));
+-#endif
++  exception_state.ThrowDOMException(DOMExceptionCode::kNotSupportedError,
++                                    "WebNN is not available in WebView3.");
++  return EmptyPromise();
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/ml/ml.h b/third_party/blink/renderer/modules/ml/ml.h
+--- a/third_party/blink/renderer/modules/ml/ml.h
++++ b/third_party/blink/renderer/modules/ml/ml.h
+@@ -5,26 +5,18 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_ML_ML_H_
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_ML_ML_H_
+ 
+-#include <memory>
+-
+-#include "services/webnn/public/cpp/webgpu_context_properties.h"
+-#include "services/webnn/public/mojom/webnn_context_provider.mojom-blink.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
+ #include "third_party/blink/renderer/modules/ml/ml_context.h"
+ #include "third_party/blink/renderer/modules/modules_export.h"
+ #include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
+-#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+-#include "third_party/blink/renderer/platform/heap/member.h"
+ #include "third_party/blink/renderer/platform/heap/visitor.h"
+-#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
+ 
+ namespace blink {
+ 
+ class MLContextOptions;
+ class ScriptState;
+-class WebGraphicsContext3DProvider;
+ 
+ // This class represents the "Machine Learning" object "navigator.ml" used by
+ // the WebNN API. See https://www.w3.org/TR/webnn/#api-ml.
+@@ -45,68 +37,6 @@
+                                          MLContextOptions* option,
+                                          ExceptionState& exception_state);
+ 
+-  static void InitializeWebGpuContextFromProviderForTesting(
+-      ExecutionContext* execution_context,
+-      scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+-      webnn::WebGpuContextHelperOnceCallback callback,
+-      std::unique_ptr<WebGraphicsContext3DProvider> context_provider);
+-
+- private:
+-  // Reset the remote of `WebNNContextProvider` if the remote is cut off from
+-  // its receiver.
+-  void OnWebNNServiceConnectionError();
+-
+-  // There is only one WebNN service running out of renderer process to access
+-  // the hardware accelerated OS machine learning API. Every `navigator.ml`
+-  // object has one `WebNNContextProvider` message pipe to create `WebNNContext`
+-  // mojo interface.
+-  void EnsureWebNNServiceConnection();
+-
+-  // Creates an in-renderer WebNN context provider for CPU inference that
+-  // bypasses the GPU process entirely. The provider is created in the renderer
+-  // process and bound to a local Mojo self-pipe.
+-  void EnsureInProcessServiceConnection();
+-
+-  // Reset the remote of the in-renderer `WebNNContextProvider` if the
+-  // remote is cut off from its receiver.
+-  void OnInProcessServiceConnectionError();
+-
+-  // Creates a WebNN context using the in-renderer backend. Called as a
+-  // fallback when the GPU-process backend signals via
+-  // `Error::Code::kFallbackToInProcess`.
+-  void CreateInProcessContext(ScriptPromiseResolver<MLContext>* resolver,
+-                              MLContextOptions* options,
+-                              webnn::ScopedTrace scoped_trace);
+-
+-  // In-renderer context provider for CPU device, bypassing the GPU process.
+-  // Uses a cross-variant Mojo pipe: the blink-variant remote is connected to
+-  // a non-blink receiver hosting WebNNContextProviderInRenderer. The wire
+-  // format is identical across variants.
+-  HeapMojoRemote<webnn::mojom::blink::WebNNContextProvider>
+-      in_process_context_provider_;
+-
+-  // Resolvers for requests currently in-flight on the in-renderer path.
+-  // Kept separate from `pending_resolvers_` so that a GPU-process disconnect
+-  // does not incorrectly reject in-renderer requests (and vice-versa).
+-  HeapHashSet<Member<ScriptPromiseResolver<MLContext>>>
+-      in_process_pending_resolvers_;
+-
+-  // WebNN support multiple types of neural network inference hardware
+-  // acceleration such as CPU, GPU and ML specialized accelerator, the context
+-  // of webnn in service is used to map different device and represent a state
+-  // of graph execution processes.
+-  HeapMojoRemote<webnn::mojom::blink::WebNNContextProvider>
+-      webnn_context_provider_;
+-
+-  // Initiates asynchronous setup of the WebGPU device for the dedicated context
+-  // worker task runner.
+-  void GetWebGpuContextHelper(
+-      scoped_refptr<base::SingleThreadTaskRunner> context_task_runner,
+-      webnn::WebGpuContextHelperOnceCallback callback);
+-
+-  // Resolvers for requests currently in-flight on the GPU-process
+-  // WebNN backend. Rejected when that Mojo pipe disconnects.
+-  HeapHashSet<Member<ScriptPromiseResolver<MLContext>>> pending_resolvers_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/ml/BUILD.gn b/third_party/blink/renderer/modules/ml/BUILD.gn
+--- a/third_party/blink/renderer/modules/ml/BUILD.gn
++++ b/third_party/blink/renderer/modules/ml/BUILD.gn
+@@ -52,7 +52,6 @@
+     "//gpu/command_buffer/client:webgpu_interface",
+     "//services/webnn/public/cpp",
+     "//services/webnn/public/cpp:buildflags",
+-    "//services/webnn/public/cpp:in_process_context_provider",
+     "//services/webnn/public/mojom:mojom_blink",
+     "//third_party/blink/public/mojom/webnn:webnn_blink",
+     "//third_party/blink/renderer/modules/webgpu",
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -132,9 +132,6 @@
+ #include "services/shape_detection/public/mojom/facedetection_provider.mojom.h"
+ #include "services/shape_detection/public/mojom/shape_detection_service.mojom.h"
+ #include "services/shape_detection/public/mojom/textdetection.mojom.h"
+-#include "services/webnn/host/weights_file_creator_impl.h"
+-#include "services/webnn/public/mojom/features.mojom-features.h"
+-#include "services/webnn/public/mojom/webnn_context_provider.mojom.h"
+ #include "storage/browser/quota/quota_manager.h"
+ #include "storage/browser/quota/quota_manager_proxy.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -305,150 +302,6 @@
+   GetShapeDetectionService()->BindTextDetection(std::move(receiver));
+ }
+ 
+-#if BUILDFLAG(IS_MAC)
+-void InitializeWebNNCacheDirAndRun(base::OnceClosure callback) {
+-  // SwiftShader is disabled by default, so the GPU process runs in this helper.
+-  // When enabled, it runs in the (GPU) helper, which has the same bundle ID.
+-  static const base::NoDestructor<base::FilePath> gpu_helper_app_path(
+-      base::apple::GetInnermostAppBundlePath(
+-          ChildProcessHost::GetChildPath(ChildProcessHost::CHILD_NORMAL)));
+-  webnn::InitializeCacheDirAndRun(*gpu_helper_app_path, std::move(callback));
+-}
+-#endif
+-
+-void BindWebNNContextProvider(
+-    RenderProcessHost* process_host,
+-    WebContents* web_contents,
+-    mojo::PendingReceiver<webnn::mojom::WebNNContextProvider> receiver) {
+-  auto* process_host_impl = static_cast<RenderProcessHostImpl*>(process_host);
+-  BrowserContext* browser_context = process_host_impl->GetBrowserContext();
+-  const bool is_incognito = browser_context->IsOffTheRecord();
+-  const bool are_third_party_cookies_blocked =
+-      !GetContentClient()->browser()->AreThirdPartyCookiesGenerallyAllowed(
+-          browser_context, web_contents);
+-#if BUILDFLAG(IS_MAC)
+-  // Only Core ML uses this cache directory, and Core ML is skipped in both
+-  // modes.
+-  if (!is_incognito && !are_third_party_cookies_blocked) {
+-    InitializeWebNNCacheDirAndRun(base::BindOnce(
+-        &viz::GpuClient::BindWebNNContextProvider,
+-        process_host_impl->GetGpuClient()->GetWeakPtr(), std::move(receiver),
+-        is_incognito, are_third_party_cookies_blocked));
+-    return;
+-  }
+-#endif
+-  process_host_impl->GetGpuClient()->BindWebNNContextProvider(
+-      std::move(receiver), is_incognito, are_third_party_cookies_blocked);
+-}
+-
+-void BindWebNNContextProviderForRenderFrame(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<webnn::mojom::WebNNContextProvider> receiver) {
+-  if (!host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kWebNN)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_WEBNN_CONTEXT_PROVIDER_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  BindWebNNContextProvider(host->GetProcess(),
+-                           WebContents::FromRenderFrameHost(host),
+-                           std::move(receiver));
+-}
+-
+-template <typename WorkerHost>
+-bool IsWebNNPermissionsPolicyBlocked(WorkerHost* host) {
+-  if constexpr (std::is_same_v<WorkerHost, DedicatedWorkerHost>) {
+-    auto* ancestor_render_frame_host = host->GetAncestorRenderFrameHost();
+-    return !ancestor_render_frame_host ||
+-           !ancestor_render_frame_host->IsFeatureEnabled(
+-               network::mojom::PermissionsPolicyFeature::kWebNN);
+-  } else {
+-    // Shared workers and service workers don't have a single parent document
+-    // to inherit permissions policy from. Disable WebNN until the
+-    // permissions policy specification defines behavior for these contexts.
+-    // See https://github.com/w3c/webappsec-permissions-policy/issues/207.
+-    return true;
+-  }
+-}
+-
+-template <typename WorkerHost>
+-void BindWebNNContextProviderForWorker(
+-    WorkerHost* host,
+-    mojo::PendingReceiver<webnn::mojom::WebNNContextProvider> receiver) {
+-  if (IsWebNNPermissionsPolicyBlocked(host)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcessHost(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_WEBNN_CONTEXT_PROVIDER_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  WebContents* web_contents = nullptr;
+-  if constexpr (std::is_same_v<WorkerHost, DedicatedWorkerHost>) {
+-    web_contents =
+-        WebContents::FromRenderFrameHost(host->GetAncestorRenderFrameHost());
+-  }
+-  BindWebNNContextProvider(host->GetProcessHost(), web_contents,
+-                           std::move(receiver));
+-}
+-
+-void BindWebNNWeightsFileCreatorForRenderFrame(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<webnn::mojom::WebNNWeightsFileCreator> receiver) {
+-  if (!host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kWebNN)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_WEBNN_WEIGHTS_FILE_CREATOR_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  const bool is_incognito = host->GetBrowserContext()->IsOffTheRecord();
+-  webnn::WeightsFileCreatorImpl::Create(
+-      std::move(receiver), host->GetLastCommittedOrigin(), is_incognito);
+-}
+-
+-template <typename WorkerHost>
+-url::Origin GetWebNNWorkerOrigin(WorkerHost* host);
+-
+-template <>
+-url::Origin GetWebNNWorkerOrigin<DedicatedWorkerHost>(
+-    DedicatedWorkerHost* host) {
+-  return host->GetWorkerStorageKey().origin();
+-}
+-
+-template <>
+-url::Origin GetWebNNWorkerOrigin<SharedWorkerHost>(SharedWorkerHost* host) {
+-  return host->GetWorkerStorageKey().origin();
+-}
+-
+-template <>
+-url::Origin GetWebNNWorkerOrigin<ServiceWorkerHost>(ServiceWorkerHost* host) {
+-  return host->GetBucketStorageKey().origin();
+-}
+-
+-template <typename WorkerHost>
+-void BindWebNNWeightsFileCreatorForWorker(
+-    WorkerHost* host,
+-    mojo::PendingReceiver<webnn::mojom::WebNNWeightsFileCreator> receiver) {
+-  if (IsWebNNPermissionsPolicyBlocked(host)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcessHost(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_WEBNN_WEIGHTS_FILE_CREATOR_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  const bool is_incognito =
+-      host->GetProcessHost()->GetBrowserContext()->IsOffTheRecord();
+-  webnn::WeightsFileCreatorImpl::Create(
+-      std::move(receiver), GetWebNNWorkerOrigin(host), is_incognito);
+-}
+-
+ void BindTranslationManagerForFrame(
+     RenderFrameHost* host,
+     mojo::PendingReceiver<blink::mojom::TranslationManager> receiver) {
+@@ -1251,13 +1104,6 @@
+   map->Add<handwriting::mojom::HandwritingRecognitionService>(
+       &CreateHandwritingRecognitionService);
+ 
+-  if (base::FeatureList::IsEnabled(
+-          webnn::mojom::features::kWebMachineLearningNeuralNetwork)) {
+-    map->Add<webnn::mojom::WebNNContextProvider>(
+-        &BindWebNNContextProviderForRenderFrame);
+-    map->Add<webnn::mojom::WebNNWeightsFileCreator>(
+-        &BindWebNNWeightsFileCreatorForRenderFrame);
+-  }
+ 
+   map->Add<blink::mojom::WebBluetoothService>(
+       &WebBluetoothServiceImpl::BindIfAllowed);
+@@ -1619,17 +1465,6 @@
+       base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+ 
+-  if (base::FeatureList::IsEnabled(
+-          webnn::mojom::features::kWebMachineLearningNeuralNetwork)) {
+-    // base::Unretained(host->GetProcessHost()) is safe because the map is owned
+-    // by |DedicatedWorkerHost::broker_|.
+-    map->Add<webnn::mojom::WebNNContextProvider>(base::BindRepeating(
+-        &BindWebNNContextProviderForWorker<DedicatedWorkerHost>,
+-        base::Unretained(host)));
+-    map->Add<webnn::mojom::WebNNWeightsFileCreator>(base::BindRepeating(
+-        &BindWebNNWeightsFileCreatorForWorker<DedicatedWorkerHost>,
+-        base::Unretained(host)));
+-  }
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+   map->Add<blink::mojom::DirectSocketsService>(
+@@ -1812,15 +1647,6 @@
+         &SharedWorkerHost::BindPressureService, base::Unretained(host)));
+   }
+ #endif  // BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+-  if (base::FeatureList::IsEnabled(
+-          webnn::mojom::features::kWebMachineLearningNeuralNetwork)) {
+-    map->Add<webnn::mojom::WebNNContextProvider>(base::BindRepeating(
+-        &BindWebNNContextProviderForWorker<SharedWorkerHost>,
+-        base::Unretained(host)));
+-    map->Add<webnn::mojom::WebNNWeightsFileCreator>(base::BindRepeating(
+-        &BindWebNNWeightsFileCreatorForWorker<SharedWorkerHost>,
+-        base::Unretained(host)));
+-  }
+   map->Add<blink::mojom::TranslationManager>(
+       base::BindRepeating(&BindTranslationManagerForWorker<SharedWorkerHost>,
+                           base::Unretained(host)));
+@@ -1946,15 +1772,6 @@
+   map->Add<blink::mojom::AIManager>(base::BindRepeating(
+       &ServiceWorkerHost::BindAIManager, base::Unretained(host)));
+ 
+-  if (base::FeatureList::IsEnabled(
+-          webnn::mojom::features::kWebMachineLearningNeuralNetwork)) {
+-    map->Add<webnn::mojom::WebNNContextProvider>(base::BindRepeating(
+-        &BindWebNNContextProviderForWorker<ServiceWorkerHost>,
+-        base::Unretained(host)));
+-    map->Add<webnn::mojom::WebNNWeightsFileCreator>(base::BindRepeating(
+-        &BindWebNNWeightsFileCreatorForWorker<ServiceWorkerHost>,
+-        base::Unretained(host)));
+-  }
+   map->Add<blink::mojom::TranslationManager>(base::BindRepeating(
+       &BindTranslationManagerForServiceWorker, base::Unretained(host)));
+   map->Add<language_detection::mojom::ContentLanguageDetectionDriver>(
+diff --git a/content/browser/gpu/gpu_process_host_receiver_bindings.cc b/content/browser/gpu/gpu_process_host_receiver_bindings.cc
+--- a/content/browser/gpu/gpu_process_host_receiver_bindings.cc
++++ b/content/browser/gpu/gpu_process_host_receiver_bindings.cc
+@@ -5,7 +5,6 @@
+ // This file exposes services from the browser process to the GPU process.
+ #include "build/build_config.h"
+ #include "content/browser/gpu/gpu_process_host.h"
+-#include "content/browser/webnn/webnn_browser_host_impl.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/content_browser_client.h"
+@@ -41,7 +40,6 @@
+ void GpuProcessHost::BindHostReceiver(
+     mojo::GenericPendingReceiver generic_receiver) {
+   if (auto r = generic_receiver.As<webnn::mojom::WebNNBrowserHost>()) {
+-    WebNNBrowserHostImpl::Create(std::move(r));
+     return;
+   }
+ 
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -323,9 +323,7 @@
+     "//services/viz/public/cpp/gpu",
+     "//services/viz/public/mojom",
+     "//services/webnn:buildflags",
+-    "//services/webnn:webnn_service",
+     "//services/webnn:webnn_switches",
+-    "//services/webnn/host",
+     "//services/webnn/public/mojom",
+     "//skia",
+     "//skia/public/mojom",
+@@ -2300,8 +2298,6 @@
+     "webid/user_info_request.h",
+     "webid/webid_utils.cc",
+     "webid/webid_utils.h",
+-    "webnn/webnn_browser_host_impl.cc",
+-    "webnn/webnn_browser_host_impl.h",
+     "webnn/webnn_introspection_manager_impl.cc",
+     "webnn/webnn_introspection_manager_impl.h",
+     "webrtc/mock_camera_device.cc",
+diff --git a/components/viz/service/gl/gpu_service_impl.cc b/components/viz/service/gl/gpu_service_impl.cc
+--- a/components/viz/service/gl/gpu_service_impl.cc
++++ b/components/viz/service/gl/gpu_service_impl.cc
+@@ -68,7 +68,6 @@
+ #include "media/mojo/services/gpu_mojo_media_client.h"
+ #include "media/mojo/services/mojo_video_encode_accelerator_provider.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+-#include "services/webnn/webnn_context_provider_impl.h"
+ #include "skia/buildflags.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ #include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
+@@ -301,7 +300,6 @@
+   }
+ #endif  // BUILDFLAG(SKIA_USE_DAWN)
+ 
+-  bind_webnn_browser_host_ = std::move(init_params.bind_webnn_browser_host);
+ 
+   weak_ptr_ = weak_ptr_factory_.GetWeakPtr();
+ 
+@@ -365,8 +363,6 @@
+   media_gpu_channel_manager_.reset();
+   gpu_channel_manager_.reset();
+ 
+-  // WebNN must be destroyed before the scheduler is destroyed.
+-  webnn_context_provider_.reset();
+ 
+   // Scheduler must be destroyed before sync point manager is destroyed.
+   owned_scheduler_.reset();
+@@ -695,57 +691,11 @@
+     uint64_t client_tracing_id,
+     bool is_incognito,
+     bool are_third_party_cookies_blocked) {
+-  if (!main_runner_->BelongsToCurrentThread()) {
+-    main_runner_->PostTask(
+-        FROM_HERE, base::BindOnce(&GpuServiceImpl::BindWebNNContextProvider,
+-                                  weak_ptr_, std::move(pending_receiver),
+-                                  client_id, client_tracing_id, is_incognito,
+-                                  are_third_party_cookies_blocked));
+-    return;
+-  }
+-
+-  CreateWebNNContextProviderIfNeeded();
+-
+-  webnn_context_provider_->BindWebNNContextProvider(
+-      std::move(pending_receiver),
+-      {.is_incognito = is_incognito,
+-       .are_third_party_cookies_blocked = are_third_party_cookies_blocked,
+-       .client_id = client_id,
+-       .client_tracing_id = client_tracing_id});
+-}
+-
+-void GpuServiceImpl::CreateWebNNContextProviderIfNeeded() {
+-  if (webnn_context_provider_) {
+-    return;
+-  }
+-
+-  // Bind the WebNNBrowserHost pipe now, on first WebNN use.
+-  mojo::PendingRemote<webnn::mojom::WebNNBrowserHost> webnn_browser_host;
+-  std::move(bind_webnn_browser_host_)
+-      .Run(webnn_browser_host.InitWithNewPipeAndPassReceiver());
+-
+-  webnn_context_provider_ = webnn::WebNNContextProviderImpl::Create(
+-      gpu_feature_info_, gpu_info_, shared_image_manager(),
+-      gpu_channel_manager_->peak_memory_monitor(),
+-      base::BindOnce(&GpuServiceImpl::LoseAllContexts, weak_ptr_),
+-      main_runner(), GetGpuScheduler(), std::move(webnn_browser_host));
+ }
+ 
+ void GpuServiceImpl::BindWebNNServiceIntrospection(
+     mojo::PendingReceiver<webnn::mojom::WebNNServiceIntrospection>
+         pending_receiver) {
+-  if (!main_runner_->BelongsToCurrentThread()) {
+-    main_runner_->PostTask(
+-        FROM_HERE,
+-        base::BindOnce(&GpuServiceImpl::BindWebNNServiceIntrospection,
+-                       weak_ptr_, std::move(pending_receiver)));
+-    return;
+-  }
+-
+-  CreateWebNNContextProviderIfNeeded();
+-
+-  webnn_context_provider_->BindWebNNServiceIntrospection(
+-      std::move(pending_receiver));
+ }
+ 
+ void GpuServiceImpl::GetVideoMemoryUsageStats(
+diff --git a/components/viz/service/gl/gpu_service_impl.h b/components/viz/service/gl/gpu_service_impl.h
+--- a/components/viz/service/gl/gpu_service_impl.h
++++ b/components/viz/service/gl/gpu_service_impl.h
+@@ -85,9 +85,6 @@
+ class MediaGpuChannelManager;
+ }  // namespace media
+ 
+-namespace webnn {
+-class WebNNContextProviderImpl;
+-}  // namespace webnn
+ 
+ namespace viz {
+ 
+@@ -462,7 +459,6 @@
+   bool IsGMBNV12Supported();
+ #endif
+ 
+-  void CreateWebNNContextProviderIfNeeded();
+ 
+   scoped_refptr<base::SingleThreadTaskRunner> main_runner_;
+   scoped_refptr<base::SingleThreadTaskRunner> io_runner_;
+@@ -510,11 +506,6 @@
+ 
+   mojo::SharedRemote<mojom::GpuHost> gpu_host_;
+ 
+-  // Stored from InitParams and run when the WebNNContextProviderImpl is lazily
+-  // created, binding the WebNNBrowserHost pipe on first WebNN use.
+-  base::OnceCallback<void(
+-      mojo::PendingReceiver<webnn::mojom::WebNNBrowserHost>)>
+-      bind_webnn_browser_host_;
+   std::unique_ptr<gpu::GpuChannelManager> gpu_channel_manager_;
+   std::unique_ptr<media::MediaGpuChannelManager> media_gpu_channel_manager_;
+ 
+@@ -550,7 +541,6 @@
+   std::unique_ptr<gpu::DawnContextProvider> dawn_context_provider_;
+ #endif
+ 
+-  std::unique_ptr<webnn::WebNNContextProviderImpl> webnn_context_provider_;
+ 
+   gpu::GpuPersistentCacheCollection persistent_caches_;
+ 
+diff --git a/components/viz/service/BUILD.gn b/components/viz/service/BUILD.gn
+--- a/components/viz/service/BUILD.gn
++++ b/components/viz/service/BUILD.gn
+@@ -310,7 +310,6 @@
+     "//services/metrics/public/mojom",
+     "//services/tracing/public/cpp",
+     "//services/viz/privileged/mojom",
+-    "//services/webnn:webnn_service",
+     "//services/webnn/public/mojom",
+     "//skia",
+     "//skia:skcms",
+diff --git a/content/utility/services.cc b/content/utility/services.cc
+--- a/content/utility/services.cc
++++ b/content/utility/services.cc
+@@ -20,11 +20,8 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/utility/content_utility_client.h"
+ #include "content/public/utility/utility_thread.h"
+-#include "content/services/devtools_media_encoding_service/devtools_media_encoding_service_impl.h"
+-#include "content/services/devtools_media_encoding_service/public/mojom/devtools_media_encoding_service.mojom.h"
+ #include "content/services/resource_broker/public/mojom/resource_broker.mojom.h"
+ #include "content/services/resource_broker/resource_broker_service_impl.h"
+-#include "content/utility/on_device_model/on_device_model_sandbox_init.h"
+ #include "device/vr/buildflags/buildflags.h"
+ #include "media/base/media_switches.h"
+ #include "media/gpu/buildflags.h"
+@@ -37,8 +34,6 @@
+ #endif
+ #include "services/data_decoder/data_decoder_service.h"
+ #include "services/network/network_service.h"
+-#include "services/on_device_model/on_device_model_service.h"
+-#include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
+ #include "services/tracing/public/mojom/tracing_service.mojom.h"
+ #include "services/tracing/tracing_service.h"
+ #include "services/video_capture/public/mojom/video_capture_service.mojom.h"
+@@ -98,11 +93,6 @@
+ #include "media/mojo/services/media_foundation_service_broker.h"  // nogncheck
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+-#include "services/webnn/public/mojom/webnn_compiler_service.mojom.h"  // nogncheck
+-#include "services/webnn/webnn_compiler_service_impl.h"
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+-
+ #if BUILDFLAG(IS_ANDROID)
+ #include "media/mojo/mojom/mediadrm_support.mojom.h"       // nogncheck
+ #include "media/mojo/services/mediadrm_support_service.h"  // nogncheck
+@@ -206,13 +196,6 @@
+       /*delay_initialization_until_set_client=*/true);
+ }
+ 
+-auto RunDevToolsMediaEncodingService(
+-    mojo::PendingReceiver<
+-        devtools_media_encoding_service::mojom::DevToolsMediaEncodingService>
+-        receiver) {
+-  return std::make_unique<DevToolsMediaEncodingServiceImpl>(std::move(receiver));
+-}
+-
+ #if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+ auto RunAudio(mojo::PendingReceiver<audio::mojom::AudioService> receiver) {
+ #if BUILDFLAG(IS_MAC)
+@@ -300,13 +283,6 @@
+       std::move(receiver), base::BindOnce(&EnsureSandboxedWin));
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+-
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+-auto RunWebNNCompilerService(
+-    mojo::PendingReceiver<webnn::mojom::WebNNCompilerService> receiver) {
+-  return std::make_unique<webnn::WebNNCompilerServiceImpl>(std::move(receiver));
+-}
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ auto RunMediaDrmSupportService(
+@@ -356,29 +332,6 @@
+   return service;
+ }
+ 
+-auto RunOnDeviceModel(
+-    mojo::PendingReceiver<on_device_model::mojom::OnDeviceModelService>
+-        receiver) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          sandbox::policy::switches::kNoSandbox)) {
+-    CHECK(on_device_model::WasPreSandboxInitCalled());
+-
+-    // Sandbox must have been properly initialized (see crbug.com/499278708).
+-    auto* sandbox_linux = sandbox::policy::SandboxLinux::GetInstance();
+-    if (sandbox_linux->seccomp_bpf_supported() &&
+-        base::FeatureList::IsEnabled(
+-            sandbox::policy::features::
+-                kOnDeviceModelExecutionMultiThreadedSandbox)) {
+-      CHECK(sandbox_linux->seccomp_bpf_started());
+-    }
+-  }
+-#else
+-  CHECK(on_device_model::WasPreSandboxInitCalled());
+-#endif
+-  return on_device_model::OnDeviceModelService::Create(std::move(receiver));
+-}
+-
+ #if BUILDFLAG(ENABLE_VR) && !BUILDFLAG(IS_ANDROID)
+ auto RunXrDeviceService(
+     mojo::PendingReceiver<device::mojom::XRDeviceService> receiver) {
+@@ -432,7 +385,6 @@
+ }
+ 
+ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
+-  services.Add(RunDevToolsMediaEncodingService);
+ #if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   services.Add(RunAudio);
+ #endif
+@@ -447,12 +399,6 @@
+ 
+ #if BUILDFLAG(ENABLE_OOP_VIDEO_DECODER)
+   services.Add(RunOOPVideoDecoderFactoryProcessService);
+-#endif
+-
+-  services.Add(RunOnDeviceModel);
+-
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+-  services.Add(RunWebNNCompilerService);
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN) || (BUILDFLAG(GOOGLE_CHROME_BRANDING) && \
+diff --git a/content/utility/utility_main.cc b/content/utility/utility_main.cc
+--- a/content/utility/utility_main.cc
++++ b/content/utility/utility_main.cc
+@@ -32,14 +32,16 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/main_function_params.h"
+ #include "content/public/utility/content_utility_client.h"
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "content/utility/on_device_model/on_device_model_sandbox_init.h"
++#include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
++#endif
+ #include "content/utility/utility_thread_impl.h"
+ #include "device/vr/buildflags/buildflags.h"
+ #include "printing/buildflags/buildflags.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
+ #include "sandbox/policy/sandbox.h"
+ #include "sandbox/policy/sandbox_type.h"
+-#include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
+ #include "services/tracing/public/cpp/trace_startup.h"
+ #include "services/video_capture/public/mojom/video_capture_service.mojom.h"
+ 
+@@ -114,10 +116,8 @@
+ #include "base/win/windows_handle_util.h"
+ #include "base/win/windows_version.h"
+ #include "content/utility/sandbox_delegate_data.mojom.h"
+-#include "content/utility/webnn/webnn_sandbox_init.h"
+ #include "sandbox/policy/win/sandbox_warmup.h"
+ #include "sandbox/win/src/sandbox.h"
+-#include "services/webnn/public/mojom/webnn_compiler_service.mojom.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -294,16 +294,6 @@
+       WaitForDebugger(utility_sub_type.empty() ? "Utility" : utility_sub_type);
+     }
+   }
+-
+-  // On Linux and ChromeOS, `PreSandboxInit()` is deferred to `PreSandboxHook()`
+-  // so the broker process can be safely forked before driver warming spawns
+-  // threads. Any threads spawned by `PreSandboxInit()` are then covered by
+-  // Seccomp-BPF via TSYNC.
+-#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
+-  if (utility_sub_type == on_device_model::mojom::OnDeviceModelService::Name_) {
+-    CHECK(on_device_model::PreSandboxInit());
+-  }
+-#endif
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ 
+@@ -485,19 +475,6 @@
+     base::win::EnableHighDPISupport();
+   }
+ 
+-  // WebNN model compilation needs to load the third-party
+-  // execution-provider preload helper before LowerToken() below drops
+-  // the token to USER_LOCKDOWN. See content/utility/webnn/
+-  // webnn_sandbox_init.h for the preload helper and
+-  // content/browser/service_host/utility_sandbox_delegate_win.cc for
+-  // the broker-side sandbox policy.
+-  //
+-  // Regardless of the sandbox status, the ORT environment needs to be
+-  // initialized for WebNN Compiler Utility processes.
+-  if (utility_sub_type == webnn::mojom::WebNNCompilerService::Name_) {
+-    CHECK(webnn::PreSandboxInit());
+-  }
+-
+   if (!sandbox::policy::IsUnsandboxedSandboxType(sandbox_type) &&
+       sandbox_type != sandbox::mojom::Sandbox::kCdm &&
+       sandbox_type != sandbox::mojom::Sandbox::kMediaFoundationCdm) {
+@@ -545,10 +522,6 @@
+ 
+   run_loop.Run();
+ 
+-  if (utility_sub_type == on_device_model::mojom::OnDeviceModelService::Name_) {
+-    CHECK(on_device_model::Shutdown());
+-  }
+-
+ #if defined(LEAK_SANITIZER)
+   // Invoke LeakSanitizer before shutting down the utility thread, to avoid
+   // reporting shutdown-only leaks.
+diff --git a/content/utility/BUILD.gn b/content/utility/BUILD.gn
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -44,10 +44,7 @@
+     "//content/public/common:common_sources",
+     "//content/public/common:content_descriptor_keys",
+     "//content/public/utility:utility_sources",
+-    "//content/services/devtools_media_encoding_service",
+     "//content/services/resource_broker",
+-    "//content/utility/on_device_model:on_device_model_sandbox_init",
+-    "//content/utility/webnn:webnn_sandbox_init",
+     "//device/vr/buildflags",
+     "//media:media_buildflags",
+     "//mojo/public/cpp/bindings",
+@@ -57,9 +54,6 @@
+     "//services/data_decoder:lib",
+     "//services/data_decoder/public/cpp",
+     "//services/network:network_service",
+-    "//services/on_device_model:on_device_model_service",
+-    "//services/on_device_model/public/cpp",
+-    "//services/on_device_model/public/mojom",
+     "//services/screen_ai/buildflags",
+     "//services/service_manager/public/cpp",
+     "//services/service_manager/public/mojom",
+@@ -73,6 +67,13 @@
+     "//third_party/blink/public:blink_headers",
+     "//url",
+   ]
++
++  if (is_linux || is_chromeos) {
++    deps += [
++      "//content/utility/on_device_model:on_device_model_sandbox_init",
++      "//services/on_device_model/public/mojom",
++    ]
++  }
+ 
+   if (enable_device_audio) {
+     deps += [ "//services/audio" ]
+@@ -131,13 +132,6 @@
+     ]
+   }
+ 
+-  if (is_win || is_apple) {
+-    deps += [
+-      "//services/webnn:webnn_service",
+-      "//services/webnn/public/mojom",
+-    ]
+-  }
+-
+   # PAC execution is done in process on Android.
+   if (!is_android) {
+     deps += [ "//services/proxy_resolver:lib" ]

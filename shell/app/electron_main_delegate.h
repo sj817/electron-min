@@ -11,6 +11,7 @@
 #include "base/containers/span.h"
 #include "components/memory_system/memory_system.h"
 #include "content/public/app/content_main_delegate.h"
+#include "electron/buildflags/buildflags.h"
 
 namespace tracing {
 class TracingSamplerProfiler;
@@ -70,7 +71,9 @@ class ElectronMainDelegate : public content::ContentMainDelegate {
   // base content::ContentClient holds raw_ptrs to them, and releasing those
   // after the pointees are freed trips the dangling pointer detector.
   std::unique_ptr<content::ContentClient> content_client_;
+#if !BUILDFLAG(WEBVIEW3_CORE)
   std::unique_ptr<tracing::TracingSamplerProfiler> tracing_sampler_profiler_;
+#endif
 
   memory_system::MemorySystem memory_system_;
 };

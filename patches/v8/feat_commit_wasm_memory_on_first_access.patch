@@ -1,0 +1,726 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: feat: commit Wasm memory on first access on Windows
+
+Windows charges a page when it is committed, not when it is touched, so a module
+that declares 150 MiB and uses 4 costs 150. With --wasm-lazy-commit (x64), large
+guard-region memories stay reserved and the vectored exception handler commits a
+chunk around the first access. System calls cannot take such a fault, so handing
+out a raw pointer commits the range first; see include/v8-wasm-lazy-commit.h.
+
+diff --git a/include/v8-wasm-lazy-commit.h b/include/v8-wasm-lazy-commit.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c62a3c5a15e2fe5a02b9f2ec4a5bdb6d408f1df5
+--- /dev/null
++++ b/include/v8-wasm-lazy-commit.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_WASM_LAZY_COMMIT_H_
++#define V8_WASM_LAZY_COMMIT_H_
++
++#include <stddef.h>
++
++#include <memory>
++
++#include "v8-local-handle.h"  // NOLINT(build/include_directory)
++#include "v8config.h"         // NOLINT(build/include_directory)
++
++namespace v8 {
++
++class ArrayBufferBase;
++class BackingStore;
++
++/**
++ * With --wasm-lazy-commit (Windows x64 only), the pages of a large WebAssembly
++ * memory are committed when they are first accessed. Code that runs in user mode
++ * does not notice this. A system call does: if it is given a pointer to a page
++ * that has not been accessed yet, it fails with ERROR_NOACCESS.
++ *
++ * Therefore ArrayBuffer::Data() and ArrayBuffer::GetBackingStore() commit the
++ * whole memory, which is always correct but gives up the saving. The functions
++ * below keep it. They can be used with any buffer, and without the flag they are
++ * equivalent to the functions they replace.
++ */
++
++/**
++ * Returns buffer->Data(), after committing only `length` bytes at `offset`.
++ * System calls may access that range and nothing else.
++ */
++V8_EXPORT void* GetArrayBufferDataForRange(Local<ArrayBufferBase> buffer,
++                                           size_t offset, size_t length);
++
++/**
++ * Returns buffer->GetBackingStore() without committing anything. Pass the range
++ * to CommitWasmMemoryRange() before it is used in a system call.
++ */
++V8_EXPORT std::shared_ptr<BackingStore> GetBackingStoreForUserModeAccess(
++    Local<ArrayBufferBase> buffer);
++
++/**
++ * Makes `length` bytes at `start` usable in system calls. Does nothing if they
++ * do not belong to a WebAssembly memory. The caller must be allowed to read
++ * them.
++ */
++V8_EXPORT void CommitWasmMemoryRange(const void* start, size_t length);
++
++}  // namespace v8
++
++#endif  // V8_WASM_LAZY_COMMIT_H_
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 10a3529bc290704f1642a6500571f6829b21c628..b24312063db5ac6ff160fa81fc984666ee71f3d7 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -33,6 +33,7 @@
+ #include "include/v8-template.h"
+ #include "include/v8-unwinder-state.h"
+ #include "include/v8-util.h"
++#include "include/v8-wasm-lazy-commit.h"
+ #include "include/v8-wasm.h"
+ #include "src/api/api-arguments.h"
+ #include "src/api/api-inl.h"
+@@ -4382,8 +4383,26 @@ void v8::BackingStore::EmptyDeleter(void* data, size_t length,
+   DCHECK_NULL(deleter_data);
+ }
+ 
+-std::shared_ptr<v8::BackingStore> v8::ArrayBufferBase::GetBackingStore() {
+-  auto self = Utils::OpenDirectHandle(this);
++// Raw pointers to a buffer leave V8 through {ArrayBufferBase::Data} and
++// {ArrayBufferBase::GetBackingStore}. The embedder may pass them to system
++// calls, which cannot access the missing pages of a lazily committed Wasm
++// memory, so both commit all of it. {BackingStore::Data} does not have to: every
++// {BackingStore} of a Wasm memory comes from {GetBackingStore} or from
++// {GetBackingStoreForUserModeAccess}. {ArrayBufferView::GetContents} does not
++// commit anything either. Its only user is Blink, which accesses the contents
++// in user mode, with one exception that calls {CommitWasmMemoryRange}.
++namespace {
++V8_INLINE void CommitWholeBuffer(void* data) {
++#if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  if (V8_UNLIKELY(i::trap_handler::HasLazyMemory())) {
++    i::trap_handler::CommitLazyMemory(reinterpret_cast<uintptr_t>(data),
++                                      std::numeric_limits<size_t>::max());
++  }
++#endif
++}
++
++std::shared_ptr<v8::BackingStore> GetBackingStoreWithoutCommit(
++    i::DirectHandle<i::JSArrayBuffer> self) {
+   std::shared_ptr<i::BackingStore> backing_store = self->GetBackingStore();
+   if (!backing_store) {
+     backing_store = i::BackingStore::EmptyBackingStore(self->is_shared());
+@@ -4391,9 +4410,44 @@ std::shared_ptr<v8::BackingStore> v8::ArrayBufferBase::GetBackingStore() {
+   std::shared_ptr<i::BackingStoreBase> bs_base = backing_store;
+   return std::static_pointer_cast<v8::BackingStore>(bs_base);
+ }
++}  // namespace
++
++void CommitWasmMemoryRange(const void* start, size_t length) {
++#if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  if (V8_UNLIKELY(i::trap_handler::HasLazyMemory())) {
++    i::trap_handler::CommitLazyMemory(reinterpret_cast<uintptr_t>(start),
++                                      length);
++  }
++#endif
++}
++
++void* GetArrayBufferDataForRange(Local<ArrayBufferBase> buffer, size_t offset,
++                                 size_t length) {
++  auto self = Utils::OpenDirectHandle(*buffer);
++  void* data = self->backing_store();
++  const size_t byte_length = self->GetByteLength();
++  if (offset < byte_length) {
++    CommitWasmMemoryRange(static_cast<uint8_t*>(data) + offset,
++                          std::min(length, byte_length - offset));
++  }
++  return data;
++}
++
++std::shared_ptr<v8::BackingStore> GetBackingStoreForUserModeAccess(
++    Local<ArrayBufferBase> buffer) {
++  return GetBackingStoreWithoutCommit(Utils::OpenDirectHandle(*buffer));
++}
++
++std::shared_ptr<v8::BackingStore> v8::ArrayBufferBase::GetBackingStore() {
++  auto self = Utils::OpenDirectHandle(this);
++  CommitWholeBuffer(self->backing_store());
++  return GetBackingStoreWithoutCommit(self);
++}
+ 
+ void* v8::ArrayBufferBase::Data() const {
+-  return Utils::OpenDirectHandle(this)->backing_store();
++  void* data = Utils::OpenDirectHandle(this)->backing_store();
++  CommitWholeBuffer(data);
++  return data;
+ }
+ 
+ bool v8::ArrayBufferBase::IsResizableByUserJavaScript() const {
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index e1eed881b7be870c8da615ee7066f285e3672e9e..7d9dc6e9f608963c9e4690bf40f9046d9ee8d150 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2357,6 +2357,10 @@ DEFINE_BOOL_READONLY(wasm_memory64_trap_handling, false,
+ #endif  // V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_RISCV64
+         // || V8_TARGET_ARCH_LOONG64
+ 
++DEFINE_BOOL(wasm_lazy_commit, false,
++            "Commit the pages of large Wasm memories when they are first "
++            "accessed (only has an effect on Windows x64)")
++
+ #ifdef V8_ENABLE_DRUMBRAKE
+ // DrumBrake flags.
+ DEFINE_EXPERIMENTAL_FEATURE(wasm_jitless,
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index c1421b7d71e6308ca4f82a56cdf28033f55660ec..ac689c53914eb0b392c2389e343223c05aa86c59 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -741,6 +741,9 @@ uint32_t ComputeFlagListHash() {
+         flag.PointsTo(&v8_flags.initial_heap_size)) {
+       continue;
+     }
++#if V8_ENABLE_WEBASSEMBLY
++    if (flag.PointsTo(&v8_flags.wasm_lazy_commit)) continue;
++#endif  // V8_ENABLE_WEBASSEMBLY
+ 
+     // The following flags are implied by --predictable (some negated).
+     if (flag.PointsTo(&v8_flags.concurrent_sparkplug) ||
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+index 84af921051aa45235449eb59e6da048386485063..934d2374c60c96e3265cdb229ec603c415179440 100644
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -445,12 +445,26 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+       (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
+        (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling))};
+ 
+-  auto TryAllocate = [isolate, initial_pages, wasm_memory, shared,
+-                      has_guard_regions](size_t maximum_pages) {
++  size_t committed_pages = initial_pages;
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  // Leave most of a large memory to the exception handler. Guard regions imply
++  // that the handler is installed.
++  const size_t initial_size = initial_pages * wasm::kWasmPageSize;
++  const bool lazy_commit = v8_flags.wasm_lazy_commit && has_guard_regions &&
++                           initial_size > trap_handler::kMinLazyMemorySize &&
++                           trap_handler::HasCommitBudget(initial_size);
++  if (lazy_commit) {
++    committed_pages =
++        trap_handler::kLazyMemoryInitialCommit / wasm::kWasmPageSize;
++  }
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
++  auto TryAllocate = [isolate, initial_pages, committed_pages, wasm_memory,
++                      shared, has_guard_regions](size_t maximum_pages) {
+     auto result = TryAllocateAndPartiallyCommitMemory(
+         isolate, initial_pages * wasm::kWasmPageSize,
+-        maximum_pages * wasm::kWasmPageSize, wasm::kWasmPageSize, initial_pages,
+-        maximum_pages, wasm_memory, shared, has_guard_regions);
++        maximum_pages * wasm::kWasmPageSize, wasm::kWasmPageSize,
++        committed_pages, maximum_pages, wasm_memory, shared, has_guard_regions);
+     if (result && shared) {
+       result->type_specific_data_.shared_wasm_memory_data =
+           new SharedWasmMemoryData();
+@@ -484,6 +498,17 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+       V8::FatalProcessOutOfMemory(
+           isolate, "Failed to register memory with the trap handler");
+     }
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++    if (lazy_commit) {
++      trap_handler::SetLazyCommitFailureHandler([] {
++        V8::FatalProcessOutOfMemory(nullptr, "Committing Wasm memory");
++      });
++      trap_handler::MakeCoveredMemoryLazy(
++          reinterpret_cast<uintptr_t>(backing_store->buffer_start()),
++          initial_size);
++      backing_store->set_flag(kIsLazilyCommitted);
++    }
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   }
+ 
+   return backing_store;
+@@ -543,6 +568,8 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+   //   permissions set to kReadWrite;
+   //     * This is guaranteed by incrementing {byte_length_} after changing the
+   //       permissions.
++  // For a lazily committed memory, read this as the memory that the exception
++  // handler makes accessible.
+   DCHECK(is_wasm_memory());
+   max_pages = std::min(max_pages, byte_capacity_ / wasm::kWasmPageSize);
+ 
+@@ -567,9 +594,19 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+   size_t new_length = new_pages * wasm::kWasmPageSize;
+ 
+   // Try to adjust the permissions on the memory.
+-  std::shared_ptr<PageAllocator> page_allocator = get_page_allocator();
+-  if (!i::SetPermissions(page_allocator.get(), buffer_start_, new_length,
+-                         PageAllocator::kReadWrite)) {
++  bool success;
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  if (has_flag(kIsLazilyCommitted)) {
++    success = trap_handler::GrowLazyMemory(
++        reinterpret_cast<uintptr_t>(buffer_start_), new_length);
++  } else  // NOLINT(readability/braces)
++#endif    // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  {
++    std::shared_ptr<PageAllocator> page_allocator = get_page_allocator();
++    success = i::SetPermissions(page_allocator.get(), buffer_start_, new_length,
++                                PageAllocator::kReadWrite);
++  }
++  if (!success) {
+     // This is a nondeterministic failure; mark as such in the WasmEngine (for
+     // differential fuzzing).
+     wasm::WasmEngine::set_had_nondeterminism();
+diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
+index 151c9a4521eaaeaf0b158ba5c1d2ddec7c3d0392..c1417d5a614d474c632358257e5c8960de129342 100644
+--- a/src/objects/backing-store.h
++++ b/src/objects/backing-store.h
+@@ -245,7 +245,10 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+     kHasGuardRegions,
+     kGloballyRegistered,
+     kCustomDeleter,
+-    kEmptyDeleter
++    kEmptyDeleter,
++    // Pages of this Wasm memory are committed when they are first accessed, see
++    // --wasm-lazy-commit and {trap_handler::MakeCoveredMemoryLazy}.
++    kIsLazilyCommitted
+   };
+ 
+   BackingStore(void* buffer_start, size_t byte_length, size_t max_byte_length,
+diff --git a/src/trap-handler/handler-inside-win.cc b/src/trap-handler/handler-inside-win.cc
+index d68022e83796620e726aa194c9c067f4c4881ecc..81e7fb7ecf30551ebc0cbac3ca46737d9a9b2dee 100644
+--- a/src/trap-handler/handler-inside-win.cc
++++ b/src/trap-handler/handler-inside-win.cc
+@@ -63,6 +63,90 @@ extern char probe_memory_continuation[] asm(
+     "v8_simulator_probe_memory_continuation");
+ #endif  // V8_TRAP_HANDLER_VIA_SIMULATOR
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++namespace {
++
++// Commits a chunk of {memory} that contains {addr}. The caller must hold the
++// {CoveredMemoryRecordsLock}.
++TH_DISABLE_ASAN bool CommitChunk(CoveredMemoryRecord* memory, uintptr_t addr) {
++  // Four chunks of each size from 64 KiB, which is also the size of a Wasm
++  // page, up to 4 MiB. That keeps the last chunk within about a quarter of what
++  // was committed before it, and the number of exceptions small.
++  constexpr uint32_t kMinChunkShift = 16;
++  constexpr uint32_t kMaxChunkShift = 22;
++  constexpr uint32_t kChunksPerSize = 4;
++
++  uint32_t shift = kMinChunkShift + memory->lazy_commit_count / kChunksPerSize;
++  if (shift > kMaxChunkShift) shift = kMaxChunkShift;
++  const size_t offset = addr - memory->base;
++
++  while (true) {
++    // Aligned chunks serve ascending and descending accesses equally well. Never
++    // commit anything beyond the accessible part: Wasm code relies on out of
++    // bounds accesses to fault.
++    const size_t begin = offset >> shift << shift;
++    size_t size = size_t{1} << shift;
++    if (size > memory->accessible_size - begin) {
++      size = memory->accessible_size - begin;
++    }
++    // Pages that are already committed, for example by a thread that faulted at
++    // the same time, keep their contents.
++    if (VirtualAlloc(reinterpret_cast<void*>(memory->base + begin), size,
++                     MEM_COMMIT, PAGE_READWRITE) != nullptr) {
++      ++memory->lazy_commit_count;
++      return true;
++    }
++    if (shift == kMinChunkShift) return false;
++    shift = kMinChunkShift;
++  }
++}
++
++// Handles an access to a missing page of a lazily committed memory. Returns
++// true if the faulting instruction should be executed again.
++TH_DISABLE_ASAN bool TryCommitMissingPage(const EXCEPTION_RECORD* record) {
++  // For EXCEPTION_ACCESS_VIOLATION, ExceptionInformation[0] is 0 for reads, 1
++  // for writes and 8 for execution, ExceptionInformation[1] is the address.
++  if (record->NumberParameters < 2) return false;
++  if (record->ExceptionInformation[0] > 1) return false;
++  const uintptr_t addr =
++      static_cast<uintptr_t>(record->ExceptionInformation[1]);
++
++  // Do not skip this if {HasLazyMemory()} is false: another thread may have
++  // committed the last missing pages after this thread faulted.
++
++  // The faulting code may be about to call GetLastError().
++  const DWORD last_error = GetLastError();
++
++  // Hitting the commit limit makes Windows extend the page file, if it may,
++  // which takes a moment. Neither the lock nor the guard is held while waiting.
++  constexpr int kMaxAttempts = 10;
++  constexpr DWORD kRetryDelayMs = 50;
++  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
++    if (attempt > 0) Sleep(kRetryDelayMs);
++
++    TrapHandlerGuard active_guard;
++    CoveredMemoryRecordsLock lock_holder;
++    CoveredMemoryRecord* memory = FindLazyMemory(addr);
++    if (memory == nullptr) return false;
++    if (CommitChunk(memory, addr)) {
++      SetLastError(last_error);
++      return true;
++    }
++  }
++
++  // Resuming would only fault again. This is an exception raised by an ordinary
++  // instruction of this thread, not an asynchronous signal, so it is possible to
++  // report the error from here like any other failure to allocate.
++  if (void (*handler)() =
++          gLazyCommitFailureHandler.load(std::memory_order_relaxed)) {
++    handler();
++  }
++  IMMEDIATE_CRASH();
++}
++
++}  // namespace
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+ bool TryHandleWasmTrap(EXCEPTION_POINTERS* exception) {
+   // VectoredExceptionHandlers need extreme caution. Do as little as possible
+   // to determine if the exception should be handled or not. Exceptions can be
+@@ -92,6 +176,10 @@ bool TryHandleWasmTrap(EXCEPTION_POINTERS* exception) {
+   // Check if it is safe to handle the signal.
+   if (TrapHandlerGuard::IsActiveOnCurrentThread()) return false;
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  if (TryCommitMissingPage(exception->ExceptionRecord)) return true;
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+   // Activate the trap handler guard on this thread to avoid nested faults.
+   TrapHandlerGuard active_guard;
+ 
+diff --git a/src/trap-handler/handler-outside-win.cc b/src/trap-handler/handler-outside-win.cc
+index da1690c3ace969b6fc812232736e8d236128b611..bf76ab60401af882bdb28b6164836238de4a1858 100644
+--- a/src/trap-handler/handler-outside-win.cc
++++ b/src/trap-handler/handler-outside-win.cc
+@@ -23,6 +23,7 @@
+ #include <windows.h>
+ 
+ #include "src/trap-handler/handler-inside-win.h"
++#include "src/trap-handler/trap-handler-internal.h"
+ #include "src/trap-handler/trap-handler.h"
+ 
+ namespace v8 {
+@@ -54,6 +55,119 @@ void RemoveTrapHandler() {
+   g_registered_handler = nullptr;
+ }
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
++namespace {
++
++// Wasm pages are the granularity at which the exception handler commits.
++constexpr size_t kWasmPageSize = size_t{64} << 10;
++// How much to commit without releasing the lock.
++constexpr size_t kMaxCommitStep = size_t{16} << 20;
++
++bool Commit(uintptr_t address, size_t size) {
++  return VirtualAlloc(reinterpret_cast<void*>(address), size, MEM_COMMIT,
++                      PAGE_READWRITE) != nullptr;
++}
++
++// The caller must hold the {CoveredMemoryRecordsLock}.
++CoveredMemoryRecord* FindRecord(uintptr_t base) {
++  CoveredMemoryRecord* current = gCoveredMemoryRecordsHead;
++  while (current != nullptr && current->base != base) current = current->next;
++  TH_CHECK(current != nullptr);
++  return current;
++}
++
++}  // namespace
++
++bool HasCommitBudget(size_t size) {
++  MEMORYSTATUSEX status;
++  status.dwLength = sizeof(status);
++  return GlobalMemoryStatusEx(&status) && status.ullAvailPageFile >= size;
++}
++
++void MakeCoveredMemoryLazy(uintptr_t base, size_t accessible_size) {
++  TH_CHECK(g_is_trap_handler_enabled);
++  TH_CHECK(base % kWasmPageSize == 0);
++  TH_CHECK(accessible_size % kWasmPageSize == 0);
++
++  TrapHandlerGuard active_guard;
++  CoveredMemoryRecordsLock lock;
++  CoveredMemoryRecord* memory = FindRecord(base);
++  TH_CHECK(memory->lazy_state == CoveredMemoryRecord::kNotLazy);
++  TH_CHECK(accessible_size <= memory->size);
++  memory->accessible_size = accessible_size;
++  memory->lazy_state = CoveredMemoryRecord::kLazy;
++  gLazyMemoryCount.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool GrowLazyMemory(uintptr_t base, size_t new_accessible_size) {
++  TH_CHECK(new_accessible_size % kWasmPageSize == 0);
++
++  TrapHandlerGuard active_guard;
++  CoveredMemoryRecordsLock lock;
++  CoveredMemoryRecord* memory = FindRecord(base);
++  TH_CHECK(memory->lazy_state != CoveredMemoryRecord::kNotLazy);
++  TH_CHECK(new_accessible_size >= memory->accessible_size);
++  TH_CHECK(new_accessible_size <= memory->size);
++  const size_t delta = new_accessible_size - memory->accessible_size;
++  if (delta == 0) return true;
++
++  const bool commit_now =
++      memory->lazy_state == CoveredMemoryRecord::kFullyCommitted ||
++      delta <= kMinLazyMemorySize || !HasCommitBudget(delta);
++  // This is a single call because pages beyond the accessible part must not
++  // stay committed if it fails: Wasm code relies on them to fault.
++  if (commit_now && !Commit(base + memory->accessible_size, delta)) {
++    return false;
++  }
++  memory->accessible_size = new_accessible_size;
++  return true;
++}
++
++void CommitLazyMemory(uintptr_t address, size_t size) {
++  if (!HasLazyMemory() || size == 0) return;
++  const uintptr_t end =
++      size > UINTPTR_MAX - address ? UINTPTR_MAX : address + size;
++
++  // This is about to be used, so the cheapest way to make sure that it is
++  // committed is to use it: the exception handler does the rest. One access
++  // per Wasm page is enough, see {CommitChunk}.
++  if (size <= kMaxTouchedMemorySize) {
++    for (uintptr_t next = address; next < end;
++         next = (next | (kWasmPageSize - 1)) + 1) {
++      static_cast<void>(*reinterpret_cast<const volatile uint8_t*>(next));
++    }
++    return;
++  }
++
++  TrapHandlerGuard active_guard;
++  for (uintptr_t next = address;;) {
++    CoveredMemoryRecordsLock lock;
++    CoveredMemoryRecord* memory = FindLazyMemory(address);
++    if (memory == nullptr) return;
++    if (memory->lazy_state == CoveredMemoryRecord::kFullyCommitted) return;
++    const uintptr_t accessible_end = memory->base + memory->accessible_size;
++    const uintptr_t commit_end = end < accessible_end ? end : accessible_end;
++    if (next >= commit_end) {
++      if (address == memory->base && commit_end == accessible_end) {
++        memory->lazy_state = CoveredMemoryRecord::kFullyCommitted;
++        gLazyMemoryCount.fetch_sub(1, std::memory_order_relaxed);
++      }
++      return;
++    }
++    const size_t remaining = commit_end - next;
++    const size_t step = remaining < kMaxCommitStep ? remaining : kMaxCommitStep;
++    if (!Commit(next, step)) return;
++    next += step;
++  }
++}
++
++void SetLazyCommitFailureHandler(void (*handler)()) {
++  gLazyCommitFailureHandler.store(handler, std::memory_order_relaxed);
++}
++
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+ #endif  // V8_TRAP_HANDLER_SUPPORTED
+ 
+ }  // namespace trap_handler
+diff --git a/src/trap-handler/handler-outside.cc b/src/trap-handler/handler-outside.cc
+index 1858e0cc42be995b48085236660e0c866be52c34..f0cc0624fcb7e36c65ca6431f27d548cc923e501 100644
+--- a/src/trap-handler/handler-outside.cc
++++ b/src/trap-handler/handler-outside.cc
+@@ -292,6 +292,11 @@ bool RegisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+   if (new_record == nullptr) return false;
+   new_record->base = base;
+   new_record->size = reserved_size;
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  new_record->lazy_state = CoveredMemoryRecord::kNotLazy;
++  new_record->lazy_commit_count = 0;
++  new_record->accessible_size = 0;
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ 
+   TrapHandlerGuard active_guard;
+ 
+@@ -346,6 +351,11 @@ void UnregisterCoveredMemory(uintptr_t base, size_t reserved_size) {
+     } else {
+       gCoveredMemoryRecordsHead = current->next;
+     }
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++    if (current->lazy_state == CoveredMemoryRecord::kLazy) {
++      gLazyMemoryCount.fetch_sub(1, std::memory_order_relaxed);
++    }
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   }
+   free(current);
+ }
+diff --git a/src/trap-handler/handler-shared.cc b/src/trap-handler/handler-shared.cc
+index 6c7fa62f5023e81456f36c4a8b912149857c6047..1acb4f7f4352f74e58ed08aaff82841fc8ca7de6 100644
+--- a/src/trap-handler/handler-shared.cc
++++ b/src/trap-handler/handler-shared.cc
+@@ -36,6 +36,23 @@ SandboxRecord* gSandboxRecordsHead = nullptr;
+ CoveredMemoryRecord* gCoveredMemoryRecordsHead = nullptr;
+ std::atomic_size_t gRecoveredTrapCount = {0};
+ std::atomic<uintptr_t> gLandingPad = {0};
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++std::atomic<size_t> gLazyMemoryCount = {0};
++std::atomic<void (*)()> gLazyCommitFailureHandler = {nullptr};
++
++CoveredMemoryRecord* FindLazyMemory(uintptr_t addr) {
++  for (CoveredMemoryRecord* current = gCoveredMemoryRecordsHead;
++       current != nullptr; current = current->next) {
++    if (addr >= current->base && addr - current->base < current->size) {
++      const bool is_lazy =
++          current->lazy_state != CoveredMemoryRecord::kNotLazy &&
++          addr - current->base < current->accessible_size;
++      return is_lazy ? current : nullptr;
++    }
++  }
++  return nullptr;
++}
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ 
+ #if !defined(__cpp_lib_atomic_value_initialization) || \
+     __cpp_lib_atomic_value_initialization < 201911L
+diff --git a/src/trap-handler/trap-handler-internal.h b/src/trap-handler/trap-handler-internal.h
+index 77764f1c6f57674d322bd99d33f397eb93c5d298..a1a7edc2af85b26ef4a9551ece3aa6e6b4b27494 100644
+--- a/src/trap-handler/trap-handler-internal.h
++++ b/src/trap-handler/trap-handler-internal.h
+@@ -101,6 +101,20 @@ struct CoveredMemoryRecord {
+   uintptr_t base;
+   size_t size;
+   CoveredMemoryRecord* next;
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++  enum LazyState : uint8_t {
++    // Not registered with {MakeCoveredMemoryLazy}.
++    kNotLazy,
++    // Pages in [base, base + accessible_size) may be missing.
++    kLazy,
++    // Was {kLazy}; everything is committed now and stays so when growing.
++    kFullyCommitted
++  };
++  LazyState lazy_state;
++  // Number of chunks committed by the exception handler.
++  uint32_t lazy_commit_count;
++  size_t accessible_size;
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
+ };
+ 
+ class SandboxRecordsLock {
+@@ -132,6 +146,15 @@ extern std::atomic_size_t gRecoveredTrapCount;
+ 
+ extern std::atomic<uintptr_t> gLandingPad;
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++extern std::atomic<void (*)()> gLazyCommitFailureHandler;
++
++// Returns the memory that was passed to {MakeCoveredMemoryLazy} and whose
++// accessible part contains {addr}, or nullptr. The caller must hold the
++// {CoveredMemoryRecordsLock}.
++TH_DISABLE_ASAN CoveredMemoryRecord* FindLazyMemory(uintptr_t addr);
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+ // Searches the fault location table for an entry matching fault_addr. If found,
+ // returns true, otherwise, returns false.
+ TH_DISABLE_ASAN bool IsFaultAddressCovered(uintptr_t fault_addr);
+diff --git a/src/trap-handler/trap-handler.h b/src/trap-handler/trap-handler.h
+index fa4fc80c9c283e292d547053a91b9d486b92067b..5b5ea9127b9bdf92185d3cb2494c51d8dc1255ee 100644
+--- a/src/trap-handler/trap-handler.h
++++ b/src/trap-handler/trap-handler.h
+@@ -52,6 +52,15 @@ namespace v8::internal::trap_handler {
+ #define V8_TRAP_HANDLER_SUPPORTED false
+ #endif
+ 
++// Whether covered memory can be committed on first access, see
++// {MakeCoveredMemoryLazy}.
++#if V8_TRAP_HANDLER_SUPPORTED && V8_OS_WIN && V8_HOST_ARCH_X64 && \
++    V8_TARGET_ARCH_X64
++#define V8_LAZY_MEMORY_COMMIT_SUPPORTED true
++#else
++#define V8_LAZY_MEMORY_COMMIT_SUPPORTED false
++#endif
++
+ #if V8_OS_ANDROID && V8_TRAP_HANDLER_SUPPORTED
+ // It would require some careful security review before the trap handler
+ // can be enabled on Android.  Android may do unexpected things with signal
+@@ -141,6 +150,70 @@ bool TH_EXPORT_PRIVATE RegisterCoveredMemory(uintptr_t base,
+ void TH_EXPORT_PRIVATE UnregisterCoveredMemory(uintptr_t base,
+                                                size_t reserved_size);
+ 
++#if V8_LAZY_MEMORY_COMMIT_SUPPORTED
++// Lazily committed memory.
++//
++// Windows charges a page against the system commit limit when it is committed,
++// not when it is touched, so a Wasm memory that declares far more than it uses
++// is expensive. Such a memory can instead stay reserved: the exception handler
++// commits a chunk around the first access to a missing page and resumes the
++// faulting instruction. This works for any user-mode access (Wasm code, JS
++// typed arrays, memcpy in C++). It does not work for kernel-mode accesses: a
++// system call that is given a pointer to a missing page fails with
++// ERROR_NOACCESS. {CommitLazyMemory} must be called before a pointer can reach
++// a system call.
++
++// Only memories bigger than this are worth the exceptions. A single
++// memory.grow up to this size is committed right away.
++constexpr size_t kMinLazyMemorySize = size_t{1} << 20;
++// The part of a lazily committed memory to commit up front.
++constexpr size_t kLazyMemoryInitialCommit = size_t{256} << 10;
++// {CommitLazyMemory} accesses ranges up to this size, which costs next to
++// nothing if they are committed already. It must not exceed
++// {kMinLazyMemorySize}, such that whole memories take the other path.
++constexpr size_t kMaxTouchedMemorySize = kMinLazyMemorySize;
++
++/// The number of memories that may have missing pages.
++TH_EXPORT_PRIVATE extern std::atomic<size_t> gLazyMemoryCount;
++
++inline bool HasLazyMemory() {
++  return gLazyMemoryCount.load(std::memory_order_relaxed) != 0;
++}
++
++/// Whether the system could currently commit {size} more bytes. Checked before
++/// leaving memory uncommitted, such that allocating or growing a memory that
++/// can never be backed keeps failing right away.
++bool TH_EXPORT_PRIVATE HasCommitBudget(size_t size);
++
++/// Marks a registered memory region as lazily committed. Everything in
++/// [base, base + accessible_size) that is not committed yet must be reserved;
++/// both values must be multiples of 64 KiB. Accesses beyond that range are
++/// handled as before.
++void TH_EXPORT_PRIVATE MakeCoveredMemoryLazy(uintptr_t base,
++                                             size_t accessible_size);
++
++/// Extends the accessible part of a memory passed to {MakeCoveredMemoryLazy}.
++/// Returns false, without changing anything, if the new part had to be
++/// committed and could not.
++bool TH_EXPORT_PRIVATE GrowLazyMemory(uintptr_t base,
++                                      size_t new_accessible_size);
++
++/// Commits the pages of [address, address + size) that belong to a lazily
++/// committed memory; does nothing for any other memory. The range is clamped to
++/// the accessible part. If it covers the whole memory then the memory stops
++/// being lazy: later growth is committed right away, because whoever holds the
++/// pointer may use it together with the new length.
++/// If the system is out of memory, the pages of a range bigger than
++/// {kMaxTouchedMemorySize} stay missing: user-mode accesses still try to commit
++/// them, system calls fail. Smaller ranges are committed by accessing them, so
++/// the process terminates as for any other access.
++void TH_EXPORT_PRIVATE CommitLazyMemory(uintptr_t address, size_t size);
++
++/// Sets the function that is called, on the faulting thread and in the
++/// exception handler, if a page cannot be committed. It should not return.
++void TH_EXPORT_PRIVATE SetLazyCommitFailureHandler(void (*handler)());
++#endif  // V8_LAZY_MEMORY_COMMIT_SUPPORTED
++
+ // Initially false, set to true if when trap handlers are enabled. Never goes
+ // back to false then.
+ TH_EXPORT_PRIVATE extern bool g_is_trap_handler_enabled;
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4136,6 +4136,7 @@
+     # The following headers cannot be platform-specific. The include validation
+     # of `gn gen $dir --check` requires all header files to be available on all
+     # platforms.
++    "include/v8-wasm-lazy-commit.h",
+     "include/v8-wasm-trap-handler-posix.h",
+     "include/v8-wasm-trap-handler-win.h",
+   ]

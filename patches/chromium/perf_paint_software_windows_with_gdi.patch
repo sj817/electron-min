@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: paint software-rendered windows with GDI
+
+With --disable-gpu, opaque windows keep their redirection bitmap and are blitted
+with GDI, which needs neither a WARP D3D11 device nor a swap chain. The memory
+that carries pixels from Skia to the window is freed when nothing has painted
+for three seconds or the window is hidden. Render pass lists start smaller.
+
+diff --git a/components/viz/common/quads/render_pass_internal.cc b/components/viz/common/quads/render_pass_internal.cc
+index 4b119653fbf0b6ac2b7238c357a537ce7a4b4ca4..84044fa0801399419c5eafd3dbd57d9f23bdbeeb 100644
+--- a/components/viz/common/quads/render_pass_internal.cc
++++ b/components/viz/common/quads/render_pass_internal.cc
+@@ -18,8 +18,10 @@
+ 
+ namespace viz {
+ namespace {
+-const size_t kDefaultNumSharedQuadStatesToReserve = 32;
+-const size_t kDefaultNumQuadsToReserve = 128;
++// WebView3: a quarter of upstream's 32 and 128. The lists double when full, and
++// every surface keeps at least one frame's worth of them alive.
++const size_t kDefaultNumSharedQuadStatesToReserve = 8;
++const size_t kDefaultNumQuadsToReserve = 32;
+ }  // namespace
+ 
+ RenderPassInternal::RenderPassInternal()
+diff --git a/components/viz/service/display_embedder/output_device_backing.cc b/components/viz/service/display_embedder/output_device_backing.cc
+index a15e4669ba637363e047e0e5414d16e0002a0bc1..3a5af6ff9fdb25ec1f6bf2b9b8747b3765d16891 100644
+--- a/components/viz/service/display_embedder/output_device_backing.cc
++++ b/components/viz/service/display_embedder/output_device_backing.cc
+@@ -20,6 +20,10 @@ namespace {
+ // bitmap for it.
+ constexpr size_t kMaxBitmapSizeBytes = 4 * (16384 * 8192);
+ 
++// How long after the last paint the paint memory is kept. Longer than a caret
++// blink, so a focused text field does not recreate it for every frame.
++constexpr base::TimeDelta kIdleReleaseDelay = base::Seconds(3);
++
+ constexpr DXGI_FORMAT kDXGISwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+ 
+ // Finds the size in bytes to hold |viewport_size| pixels. If |viewport_size| is
+@@ -204,4 +208,41 @@ OutputDeviceBacking::GetOrCreateStagingTexture() {
+   return d3d11_staging_texture_;
+ }
+ 
++void OutputDeviceBacking::DidPaint() {
++  last_paint_ = base::TimeTicks::Now();
++  if (!idle_timer_.IsRunning()) {
++    idle_timer_.Start(FROM_HERE, kIdleReleaseDelay, this,
++                      &OutputDeviceBacking::OnIdleTimer);
++  }
++}
++
++void OutputDeviceBacking::OnIdleTimer() {
++  // Paints only move |last_paint_|, so the timer is not reset for every frame.
++  const base::TimeDelta remaining =
++      last_paint_ + kIdleReleaseDelay - base::TimeTicks::Now();
++  if (remaining.is_positive()) {
++    idle_timer_.Start(FROM_HERE, remaining, this,
++                      &OutputDeviceBacking::OnIdleTimer);
++    return;
++  }
++  ReleasePaintMemory();
++}
++
++void OutputDeviceBacking::ReleasePaintMemory() {
++  idle_timer_.Stop();
++  for (OutputDeviceBacking::Client* client : clients_) {
++    client->ReleaseCanvas();
++  }
++  region_ = {};
++  created_shm_bytes_ = 0;
++
++  if (d3d11_staging_texture_) {
++    d3d11_staging_texture_.Reset();
++    // D3D11 defers destruction until the context is flushed.
++    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
++    d3d11_device_->GetImmediateContext(&context);
++    context->Flush();
++  }
++}
++
+ }  // namespace viz
+diff --git a/components/viz/service/display_embedder/output_device_backing.h b/components/viz/service/display_embedder/output_device_backing.h
+index f644b8abf06535423603aeccaccdf6a8d6a670c0..f06752343434f398b60a90ba7d4b59e95440cff3 100644
+--- a/components/viz/service/display_embedder/output_device_backing.h
++++ b/components/viz/service/display_embedder/output_device_backing.h
+@@ -15,6 +15,8 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/unsafe_shared_memory_region.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "components/viz/service/viz_service_export.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+@@ -76,7 +78,19 @@ class VIZ_SERVICE_EXPORT OutputDeviceBacking {
+   // in pixels.
+   gfx::Size GetMaxViewportSize() const;
+ 
++  // The shared region and the staging texture only carry pixels from Skia to
++  // the window; nothing reads them between paints. Clients report each paint,
++  // and once no client has painted for a while both are released. The next
++  // paint recreates them.
++  void DidPaint();
++
++  // Releases them now, e.g. because a window was hidden. Must not be called
++  // while a client is painting.
++  void ReleasePaintMemory();
++
+  private:
++  void OnIdleTimer();
++
+   std::vector<raw_ptr<Client>> clients_;
+   base::UnsafeSharedMemoryRegion region_;
+   size_t created_shm_bytes_ = 0;
+@@ -87,6 +101,9 @@ class VIZ_SERVICE_EXPORT OutputDeviceBacking {
+   Microsoft::WRL::ComPtr<IDXGIFactory2> dxgi_factory_;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_staging_texture_;
+   Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp_device_;
++
++  base::TimeTicks last_paint_;
++  base::OneShotTimer idle_timer_;
+ };
+ 
+ }  // namespace viz
+diff --git a/components/viz/service/display_embedder/software_output_device_win.cc b/components/viz/service/display_embedder/software_output_device_win.cc
+index 78486eaa993ee7ffd5188b31503de7dda1158297..6f8f80aa20a856b3e30d5d87af09112f5eaba028 100644
+--- a/components/viz/service/display_embedder/software_output_device_win.cc
++++ b/components/viz/service/display_embedder/software_output_device_win.cc
+@@ -81,6 +81,11 @@ void SoftwareOutputDeviceWinDirect::EndPaintDelegated(
+                 canvas_->getTotalMatrix());
+ 
+   ::ReleaseDC(hwnd(), hdc);
++  backing_->DidPaint();
++}
++
++void SoftwareOutputDeviceWinDirect::DiscardBackbuffer() {
++  backing_->ReleasePaintMemory();
+ }
+ 
+ const gfx::Size& SoftwareOutputDeviceWinDirect::GetViewportPixelSize() const {
+@@ -189,7 +194,11 @@ std::unique_ptr<SoftwareOutputDevice> CreateSoftwareOutputDeviceWin(
+     HWND& child_hwnd) {
+   child_hwnd = NULL;
+ 
+-  if (features::ShouldRemoveRedirectionBitmap()) {
++  // Decided per window: with --disable-gpu, opaque windows keep their
++  // redirection bitmap (see CalculateWindowStylesFromInitParams()) and are
++  // painted with GDI, which needs neither a WARP device nor a swap chain.
++  if (features::ShouldRemoveRedirectionBitmap() &&
++      (::GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) {
+     return std::make_unique<SoftwareOutputDeviceWinSwapChain>(hwnd, child_hwnd,
+                                                               backing);
+   }
+diff --git a/components/viz/service/display_embedder/software_output_device_win.h b/components/viz/service/display_embedder/software_output_device_win.h
+index aaaae4128fe96cdb8e266939bda770860fda1d44..933b225f03af3f0bd2cd50f14843dc51aa81211b 100644
+--- a/components/viz/service/display_embedder/software_output_device_win.h
++++ b/components/viz/service/display_embedder/software_output_device_win.h
+@@ -37,6 +37,7 @@ class VIZ_SERVICE_EXPORT SoftwareOutputDeviceWinDirect
+   SkCanvas* BeginPaintDelegated() override;
+   void EndPaintDelegated(const gfx::Rect& damage_rect) override;
+   void NotifyClientResized() override;
++  void DiscardBackbuffer() override;
+ 
+   // OutputDeviceBacking::Client implementation.
+   const gfx::Size& GetViewportPixelSize() const override;
+diff --git a/components/viz/service/display_embedder/software_output_device_win_swapchain.cc b/components/viz/service/display_embedder/software_output_device_win_swapchain.cc
+index 9cacb1986b713238fdc8b686d46610ea952975b8..ce63ce2e0be290153c4677eb17821896d82a71ae 100644
+--- a/components/viz/service/display_embedder/software_output_device_win_swapchain.cc
++++ b/components/viz/service/display_embedder/software_output_device_win_swapchain.cc
+@@ -265,6 +265,7 @@ void SoftwareOutputDeviceWinSwapChain::EndPaintDelegated(
+       .DirtyRectsCount = 1, .pDirtyRects = &damage_rect_win};
+   hr = dxgi_swapchain_->Present1(0, 0, &present_parameters);
+   d3d11_staging_texture_.Reset();
++  output_backing_->DidPaint();
+   // DXGI_STATUS_OCCLUDED does not indicate anything wrong with the present;
+   // only that the window is not visible at present time.
+   if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) {
+@@ -278,6 +279,10 @@ void SoftwareOutputDeviceWinSwapChain::NotifyClientResized() {
+   output_backing_->ClientResized();
+ }
+ 
++void SoftwareOutputDeviceWinSwapChain::DiscardBackbuffer() {
++  output_backing_->ReleasePaintMemory();
++}
++
+ void SoftwareOutputDeviceWinSwapChain::ReleaseCanvas() {
+   // |sk_canvas_| is the only thing we retain that relies on the shared staging
+   // texture from OutputDeviceBacking. We don't expect this be called between
+diff --git a/components/viz/service/display_embedder/software_output_device_win_swapchain.h b/components/viz/service/display_embedder/software_output_device_win_swapchain.h
+index 63520b70e8e9aec8ea24df78a72a653507343fc4..79f43f1adb6094ab9833ca505cd422b394d41815 100644
+--- a/components/viz/service/display_embedder/software_output_device_win_swapchain.h
++++ b/components/viz/service/display_embedder/software_output_device_win_swapchain.h
+@@ -38,6 +38,7 @@ class VIZ_SERVICE_EXPORT SoftwareOutputDeviceWinSwapChain
+   SkCanvas* BeginPaintDelegated() override;
+   void EndPaintDelegated(const gfx::Rect& rect) override;
+   void NotifyClientResized() override;
++  void DiscardBackbuffer() override;
+ 
+   // OutputDeviceBacking::Client implementation.
+   const gfx::Size& GetViewportPixelSize() const override;
+diff --git a/ui/views/widget/widget.h b/ui/views/widget/widget.h
+index 81790b14db51dc8ea7cc32318e971be8be9558c5..91df77e16075e348ea3b1dedd6146c255e2ff26f 100644
+--- a/ui/views/widget/widget.h
++++ b/ui/views/widget/widget.h
+@@ -371,6 +371,10 @@ class VIEWS_EXPORT Widget : public internal::NativeWidgetDelegate,
+     // on Windows.
+     WindowOpacity opacity = WindowOpacity::kInferred;
+ 
++    // Windows only: the widget starts out opaque but shows a DWM backdrop
++    // through its content, so its pixels must reach DWM with their alpha.
++    bool needs_alpha_surface = false;
++
+     bool accept_events = true;
+ 
+     // Whether drag and drop should be enabled for this widget. If nullopt, it
+diff --git a/ui/views/widget/widget_hwnd_utils.cc b/ui/views/widget/widget_hwnd_utils.cc
+index c7be11d5e9cad3652ff9dd65532d9b58c11dac5b..b8141d64d637d0cac035d97147287b4aba30bfa8 100644
+--- a/ui/views/widget/widget_hwnd_utils.cc
++++ b/ui/views/widget/widget_hwnd_utils.cc
+@@ -36,7 +36,13 @@ WindowStyles CalculateWindowStylesFromInitParams(
+                          .ex_style = 0,
+                          .class_style = CS_DBLCLKS};
+ 
+-  if (features::ShouldRemoveRedirectionBitmap()) {
++  // --disable-gpu ("disable-gpu" is content::switches::kDisableGpu): an opaque
++  // window keeps its redirection bitmap, so software frames are blitted with GDI
++  // instead of going through a swap chain on a WARP D3D11 device.
++  const bool paint_with_gdi =
++      !is_translucent && !params.needs_alpha_surface &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("disable-gpu");
++  if (features::ShouldRemoveRedirectionBitmap() && !paint_with_gdi) {
+     styles.ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+   }
+ 

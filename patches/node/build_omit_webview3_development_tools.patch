@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: omit development tools from Windows WebView3
+
+Exclude Amaro, the test and benchmark runners, the debugger and V8
+profiling scripts before js2c. Reject unsupported runtime options.
+
+diff --git a/src/node.cc b/src/node.cc
+--- a/src/node.cc
++++ b/src/node.cc
+@@ -368,16 +368,24 @@
+   }
+ 
+   if (first_argv == "inspect") {
++#ifdef NODE_WEBVIEW3_RUNTIME
++    env->ThrowError("The Node debugger is unavailable in WebView3");
++    return MaybeLocal<Value>();
++#else
+     return StartExecution(env, "internal/main/inspect");
++#endif
+   }
+ 
+   if (per_process::cli_options->print_help) {
+     return StartExecution(env, "internal/main/print_help");
+   }
+ 
++#ifndef NODE_WEBVIEW3_RUNTIME
+   if (env->options()->prof_process) {
+     return StartExecution(env, "internal/main/prof_process");
+   }
++
++#endif
+ 
+   // -e/--eval without -i/--interactive
+   if (env->options()->has_eval_string && !env->options()->force_repl) {
+@@ -388,6 +396,7 @@
+     return StartExecution(env, "internal/main/check_syntax");
+   }
+ 
++#ifndef NODE_WEBVIEW3_RUNTIME
+   if (env->options()->bench_runner) {
+     return StartExecution(env, "internal/main/bench_runner");
+   }
+@@ -395,6 +404,8 @@
+   if (env->options()->test_runner) {
+     return StartExecution(env, "internal/main/test_runner");
+   }
++
++#endif
+ 
+   if (env->options()->watch_mode) {
+     return StartExecution(env, "internal/main/watch_mode");
+diff --git a/src/node_options.cc b/src/node_options.cc
+--- a/src/node_options.cc
++++ b/src/node_options.cc
+@@ -304,6 +304,15 @@
+ 
+ void EnvironmentOptions::CheckOptions(std::vector<std::string>* errors,
+                                       std::vector<std::string>* argv) {
++#ifdef NODE_WEBVIEW3_RUNTIME
++  if (test_runner || experimental_bench || has_bench_options || prof_process) {
++    errors->push_back("Test, benchmark and profiler tools are unavailable in WebView3");
++  }
++  if (strip_types || experimental_strip_private_modules ||
++      input_type == "commonjs-typescript" || input_type == "module-typescript") {
++    errors->push_back("TypeScript support is unavailable in WebView3");
++  }
++#endif
+   if (!input_type.empty()) {
+     if (input_type != "commonjs" && input_type != "module" &&
+         input_type != "commonjs-typescript" &&
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -503,8 +503,7 @@
+ // Keep the bootstrap set and Electron's own --only-js bundles directly mapped.
+ bool CompressBuiltin(std::string_view name) {
+   return !only_js &&
+-         (name == "internal_deps_amaro_dist_internal" ||
+-          name == "internal_deps_acorn_acorn_dist_acorn" ||
++         (name == "internal_deps_acorn_acorn_dist_acorn" ||
+           name == "internal_deps_minimatch_index" ||
+           name == "internal_deps_undici_undici" ||
+           name == "internal_http2_core" ||
+@@ -1049,6 +1048,10 @@
+ 
+     return JS2C(js_it->second, FileList(), std::string(), output);
+   } else {
++#if defined(WEBVIEW3_COMPRESS_BUILTINS)
++  // The profiler scripts are normally the only embedded ES modules.
++  file_map.try_emplace(".mjs");
++#endif
+   // Should have exactly 3 types: `.js`, `.mjs` and `.gypi`.
+   assert(file_map.size() == 3);
+   auto gypi_it = file_map.find(".gypi");
+diff --git a/unofficial.gni b/unofficial.gni
+--- a/unofficial.gni
++++ b/unofficial.gni
+@@ -17,6 +17,9 @@
+ 
+   config("node_features") {
+     defines = []
++    if (is_win && webview3_core) {
++      defines += [ "NODE_WEBVIEW3_RUNTIME" ]
++    }
+     if (is_component_build) {
+       defines += [
+         "USING_UV_SHARED",
+@@ -585,6 +588,34 @@
+                                       "js" ],
+                                     "list lines")
+ 
++  if (is_win && webview3_core) {
++    assert(!node_use_amaro && !node_enable_inspector)
++    # Filter before staging AND before js2c constructs its source map. Keep the
++    # TS support check and the public inspector error stubs used by applications.
++    node_deps_files -= filter_include(node_deps_files, [
++                                       "deps/amaro/*",
++                                       "deps/v8/tools/*",
++                                     ])
++    node_library_files -= filter_include(node_library_files, [
++                                           "lib/bench.js",
++                                           "lib/bench/*",
++                                           "lib/test.js",
++                                           "lib/test/*",
++                                           "lib/internal/bench_runner/*",
++                                           "lib/internal/debugger/*",
++                                           "lib/internal/inspector/*",
++                                           "lib/internal/inspector_async_hook.js",
++                                           "lib/internal/inspector_network_tracking.js",
++                                           "lib/internal/main/bench_runner.js",
++                                           "lib/internal/main/inspect.js",
++                                           "lib/internal/main/prof_process.js",
++                                           "lib/internal/main/test_runner.js",
++                                           "lib/internal/test/*",
++                                           "lib/internal/test_runner/*",
++                                           "lib/internal/v8_prof_polyfill.js",
++                                         ])
++  }
++
+   fs_files = [
+     "lib/internal/fs/cp/cp-sync.js",
+     "lib/internal/fs/cp/cp.js",

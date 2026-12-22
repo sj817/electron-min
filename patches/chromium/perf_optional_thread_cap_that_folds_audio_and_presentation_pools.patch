@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: perf: optional thread cap that folds audio and presentation pools
+
+With --webview3-lean-threads=N every thread group is capped at N and the
+audio and presentation groups, which each keep an idle worker alive from
+startup, are not started; their tasks run in the foreground group. The
+switch is read in Start() because the browser creates its pool before the
+embedder has finished its command line. Without the switch nothing changes.
+
+diff --git a/base/task/thread_pool/thread_pool_impl.cc b/base/task/thread_pool/thread_pool_impl.cc
+index 3a6feb10f6..2c5bfb32f9 100644
+--- a/base/task/thread_pool/thread_pool_impl.cc
++++ b/base/task/thread_pool/thread_pool_impl.cc
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/debug/leak_annotations.h"
+ #include "base/feature_list.h"
+@@ -18,6 +19,7 @@
+ #include "base/message_loop/message_pump.h"
+ #include "base/message_loop/message_pump_type.h"
+ #include "base/metrics/field_trial_params.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/system/sys_info.h"
+ #include "base/task/scoped_set_task_priority_for_current_thread.h"
+@@ -72,6 +74,22 @@ constexpr size_t kMaxBestEffortTasks = 2;
+ // internal edge case.
+ bool g_synchronous_thread_start_for_testing = false;
+ 
++// WebView3: --webview3-lean-threads=N caps every thread group at N threads and
++// folds the presentation and audio groups (each of which keeps an idle worker
++// alive from startup) into the foreground group. 0 or absent: upstream sizing.
++size_t LeanThreadCap() {
++  if (!CommandLine::InitializedForCurrentProcess()) {
++    return 0;
++  }
++  size_t cap = 0;
++  if (!StringToSizeT(CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++                         "webview3-lean-threads"),
++                     &cap)) {
++    return 0;
++  }
++  return cap;
++}
++
+ }  // namespace
+ 
+ ThreadPoolImpl::ThreadPoolImpl(std::string_view histogram_label)
+@@ -152,11 +170,24 @@ ThreadPoolImpl::~ThreadPoolImpl() {
+   audio_thread_group_.reset();
+ }
+ 
+-void ThreadPoolImpl::Start(const ThreadPoolInstance::InitParams& init_params,
++void ThreadPoolImpl::Start(const ThreadPoolInstance::InitParams& params,
+                            WorkerThreadObserver* worker_thread_observer) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(!started_);
+ 
++  ThreadPoolInstance::InitParams init_params = params;
++  // Read here, not in the constructor: the browser creates its pool before the
++  // embedder has finished setting up the command line.
++  if (const size_t cap = LeanThreadCap()) {
++    // Not started yet; nothing can be running on them.
++    presentation_thread_group_.reset();
++    audio_thread_group_.reset();
++    init_params.max_num_foreground_threads =
++        std::min(init_params.max_num_foreground_threads, cap);
++    init_params.max_num_utility_threads =
++        std::min(init_params.max_num_utility_threads, cap);
++  }
++
+   inherit_task_importance_by_default_ =
+       FeatureList::IsEnabled(kInheritTaskImportanceByDefault);
+ 
+@@ -243,17 +274,21 @@ void ThreadPoolImpl::Start(const ThreadPoolInstance::InitParams& init_params,
+         /*may_block_threshold_for_testing=*/{});
+   }
+ 
+-  presentation_thread_group_.get()->Start(
+-      foreground_threads, 0, init_params.suggested_reclaim_time,
+-      service_thread_task_runner, worker_thread_observer, worker_environment,
+-      g_synchronous_thread_start_for_testing,
+-      /*may_block_threshold_for_testing=*/{});
++  if (presentation_thread_group_) {
++    presentation_thread_group_.get()->Start(
++        foreground_threads, 0, init_params.suggested_reclaim_time,
++        service_thread_task_runner, worker_thread_observer, worker_environment,
++        g_synchronous_thread_start_for_testing,
++        /*may_block_threshold_for_testing=*/{});
++  }
+ 
+-  audio_thread_group_.get()->Start(
+-      audio_threads, 0, init_params.suggested_reclaim_time,
+-      service_thread_task_runner, worker_thread_observer, worker_environment,
+-      g_synchronous_thread_start_for_testing,
+-      /*may_block_threshold_for_testing=*/{});
++  if (audio_thread_group_) {
++    audio_thread_group_.get()->Start(
++        audio_threads, 0, init_params.suggested_reclaim_time,
++        service_thread_task_runner, worker_thread_observer, worker_environment,
++        g_synchronous_thread_start_for_testing,
++        /*may_block_threshold_for_testing=*/{});
++  }
+ 
+   if (background_thread_group_) {
+     background_thread_group_.get()->Start(
+@@ -284,8 +319,12 @@ void ThreadPoolImpl::BeginRestrictedTasks() {
+   if (background_thread_group_) {
+     background_thread_group_->SetMaxTasks(1);
+   }
+-  presentation_thread_group_->SetMaxTasks(1);
+-  audio_thread_group_->SetMaxTasks(1);
++  if (presentation_thread_group_) {
++    presentation_thread_group_->SetMaxTasks(1);
++  }
++  if (audio_thread_group_) {
++    audio_thread_group_->SetMaxTasks(1);
++  }
+ }
+ 
+ void ThreadPoolImpl::EndRestrictedTasks() {
+@@ -296,8 +335,12 @@ void ThreadPoolImpl::EndRestrictedTasks() {
+   if (background_thread_group_) {
+     background_thread_group_->ResetMaxTasks();
+   }
+-  presentation_thread_group_->ResetMaxTasks();
+-  audio_thread_group_->ResetMaxTasks();
++  if (presentation_thread_group_) {
++    presentation_thread_group_->ResetMaxTasks();
++  }
++  if (audio_thread_group_) {
++    audio_thread_group_->ResetMaxTasks();
++  }
+ }
+ 
+ bool ThreadPoolImpl::PostDelayedTask(const Location& from_here,
+@@ -422,8 +465,12 @@ void ThreadPoolImpl::Shutdown() {
+   if (background_thread_group_) {
+     background_thread_group_->OnShutdownStarted();
+   }
+-  presentation_thread_group_->OnShutdownStarted();
+-  audio_thread_group_->OnShutdownStarted();
++  if (presentation_thread_group_) {
++    presentation_thread_group_->OnShutdownStarted();
++  }
++  if (audio_thread_group_) {
++    audio_thread_group_->OnShutdownStarted();
++  }
+ 
+   task_tracker_->CompleteShutdown();
+ }
+@@ -480,8 +527,12 @@ void ThreadPoolImpl::JoinForTesting() {
+   if (background_thread_group_) {
+     background_thread_group_->JoinForTesting();
+   }
+-  presentation_thread_group_->JoinForTesting();
+-  audio_thread_group_->JoinForTesting();
++  if (presentation_thread_group_) {
++    presentation_thread_group_->JoinForTesting();
++  }
++  if (audio_thread_group_) {
++    audio_thread_group_->JoinForTesting();
++  }
+ #if DCHECK_IS_ON()
+   join_for_testing_returned_.Set();
+ #endif
+@@ -692,11 +743,11 @@ ThreadGroup* ThreadPoolImpl::GetThreadGroup(ThreadType thread_type,
+     return utility_thread_group_.get();
+   }
+ 
+-  if (thread_type >= ThreadType::kAudioProcessing) {
++  if (thread_type >= ThreadType::kAudioProcessing && audio_thread_group_) {
+     return audio_thread_group_.get();
+   }
+ 
+-  if (thread_type >= ThreadType::kPresentation) {
++  if (thread_type >= ThreadType::kPresentation && presentation_thread_group_) {
+     return presentation_thread_group_.get();
+   }
+ 
+@@ -727,8 +778,12 @@ void ThreadPoolImpl::UpdateCanRunPolicy(CanRunPolicy can_run_policy) {
+   if (background_thread_group_) {
+     background_thread_group_->DidUpdateCanRunPolicy();
+   }
+-  presentation_thread_group_->DidUpdateCanRunPolicy();
+-  audio_thread_group_->DidUpdateCanRunPolicy();
++  if (presentation_thread_group_) {
++    presentation_thread_group_->DidUpdateCanRunPolicy();
++  }
++  if (audio_thread_group_) {
++    audio_thread_group_->DidUpdateCanRunPolicy();
++  }
+   single_thread_task_runner_manager_.DidUpdateCanRunPolicy();
+ }
+ 

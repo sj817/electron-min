@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: fix: create MediaInternals without device audio
+
+Streams log to MediaInternals from the IO thread, but it must be created on the
+UI thread. InitializeAudio() did that; with enable_device_audio=false nothing
+does, and the first <audio> element to play crashed the browser process.
+
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -1749,6 +1749,11 @@
+     audio::Service::GetInProcessTaskRunner()->StartWithTaskRunner(
+         audio_manager_->GetTaskRunner());
+   }
++#else
++  // Streams log to it from the IO thread, but it has to be created here: its
++  // base class registers for render process notifications. Without this the
++  // first <audio> element to play crashes the browser process.
++  MediaInternals::GetInstance();
+ #endif
+   audio_system_ = CreateAudioSystemForAudioService();
+   CHECK(audio_system_);

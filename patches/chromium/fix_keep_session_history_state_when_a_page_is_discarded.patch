@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: fix: keep session history state when a page is discarded
+
+WebContents::Discard() replaces the document and ends the process before the
+timer that reports scroll and form state fires. Report it first, and do not let
+the empty document that is left behind overwrite it.
+
+diff --git a/content/renderer/render_frame_impl.cc b/content/renderer/render_frame_impl.cc
+index 5828ccbd0f0a5efeee9c4bff17155a10ef68e655..08875b728cd034ff62e88f097e9fb57e18cb98bd 100644
+--- a/content/renderer/render_frame_impl.cc
++++ b/content/renderer/render_frame_impl.cc
+@@ -6045,6 +6045,12 @@ void RenderFrameImpl::SendUpdateState() {
+   if (GetWebFrame()->GetCurrentHistoryItem().IsNull()) {
+     return;
+   }
++  // The empty document left behind by a discard has no state of its own, and
++  // sending any would overwrite what the reload is going to restore.
++  const blink::WebDocumentLoader* loader = GetWebFrame()->GetDocumentLoader();
++  if (loader && loader->IsForDiscard()) {
++    return;
++  }
+ 
+   GetFrameHost()->UpdateState(GetWebFrame()->CurrentHistoryItemToPageState());
+ }
+diff --git a/third_party/blink/renderer/bindings/core/v8/script_controller.cc b/third_party/blink/renderer/bindings/core/v8/script_controller.cc
+index db452751e08489e9b4947854b389d3b7186f07b9..136560f81cd226631f13387d3102972185685269 100644
+--- a/third_party/blink/renderer/bindings/core/v8/script_controller.cc
++++ b/third_party/blink/renderer/bindings/core/v8/script_controller.cc
+@@ -211,6 +211,10 @@ void ScriptController::UpdateDocument() {
+ void ScriptController::DiscardFrame() {
+   LocalFrame* frame = window_->GetFrame();
+   DCHECK(frame);
++  // Scroll and form state reach the browser on a timer. Send what is still
++  // waiting while the document it describes exists: the process normally dies
++  // before that timer fires, and the reload needs it.
++  frame->Client()->NotifyCurrentHistoryItemChanged();
+   auto* previous_document_loader = frame->Loader().GetDocumentLoader();
+   DCHECK(previous_document_loader);
+   auto params =

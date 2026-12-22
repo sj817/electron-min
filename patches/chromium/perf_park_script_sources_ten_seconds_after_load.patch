@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 14:00:00 +0000
+Subject: perf: park script sources ten seconds after load
+
+The first ParkableString pass waits 60 seconds because a browser renderer may be
+short-lived. A desktop app window is not, and its script sources are the
+largest block of the renderer's heap.
+
+diff --git a/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc b/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+index ffb22b017fe5f800312d548742389fbfc95e1394..dcb81fbd21eb92e8300e654c9a42b690601f7f18 100644
+--- a/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
++++ b/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+@@ -427,9 +427,21 @@ void ParkableStringManager::AgeStringsAndPark(
+   // we need to age and park strings after the renderer becomes idle, meaning
+   // that this has to run when the idle tasks are not. As a consequence, it
+   // is important to make sure that this will not reschedule tasks forever.
+-  bool reschedule = HasPendingWork() && can_make_progress;
+-  if (reschedule)
++  //
++  // The first pass runs early here, while objects from page load that hold
++  // references to the strings may still await garbage collection. Failing then
++  // is not final, so try a few more times, further apart.
++  if (can_make_progress) {
++    stalled_passes_ = 0;
++  }
++  bool reschedule = HasPendingWork() &&
++                    (can_make_progress || stalled_passes_ < kMaxStalledPasses);
++  if (reschedule) {
++    if (!can_make_progress) {
++      ++stalled_passes_;
++    }
+     ScheduleAgingTaskIfNeeded();
++  }
+ }
+ 
+ void ParkableStringManager::ScheduleAgingTaskIfNeeded() {
+@@ -446,6 +458,8 @@ void ParkableStringManager::ScheduleAgingTaskIfNeeded() {
+   if (!first_string_aging_was_delayed_) {
+     delay = kFirstParkingDelay;
+     first_string_aging_was_delayed_ = true;
++  } else if (stalled_passes_ > 0) {
++    delay = kStalledRetryInterval;
+   }
+ 
+   PostDelayedMemoryReductionTask(
+diff --git a/third_party/blink/renderer/platform/bindings/parkable_string_manager.h b/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
+index b61f19c58e92056fc3f4449f431c8bd3f3329ddd..7df59d4cf225399115f13808cc0a473303c629f0 100644
+--- a/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
++++ b/third_party/blink/renderer/platform/bindings/parkable_string_manager.h
+@@ -98,7 +98,7 @@ class PLATFORM_EXPORT ParkableStringManager : public RAILModeObserver,
+   // use-case. The spare renderer might have a long lifetime on first addition
+   // of a parkable string but it does not indicate a higher chance of the
+   // renderer staying alive for a long time.
+-  constexpr static base::TimeDelta kFirstParkingDelay{base::Seconds(60)};
++  constexpr static base::TimeDelta kFirstParkingDelay{base::Seconds(10)};
+ 
+   static const char* kAllocatorDumpName;
+ 
+@@ -203,12 +203,16 @@ class PLATFORM_EXPORT ParkableStringManager : public RAILModeObserver,
+   // memory usage, particularly as reading and decompressing strings is
+   // typically very cheap.
+   constexpr static base::TimeDelta kAgingInterval = base::Seconds(2);
++  // Retries after a pass that could not park anything.
++  constexpr static base::TimeDelta kStalledRetryInterval = base::Seconds(15);
++  constexpr static int kMaxStalledPasses = 8;
+   constexpr static base::TimeDelta kLessAggressiveAgingInterval =
+       base::Seconds(10);
+ 
+   bool backgrounded_ = false;
+   RAILMode rail_mode_ = RAILMode::kDefault;
+   bool has_pending_aging_task_ = false;
++  int stalled_passes_ = 0;
+   bool has_posted_unparking_time_accounting_task_ = false;
+   base::TimeDelta total_unparking_time_;
+   base::TimeDelta total_disk_write_time_;

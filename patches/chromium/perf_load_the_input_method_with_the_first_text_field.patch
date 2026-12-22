@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: load the input method with the first text field
+
+Activating TSF at startup loads the user's input method into the browser
+process, about 3 MiB with a third-party one. Do it when a client that accepts
+text first has focus, or when a pen is used. --disable-features=DeferTextServices
+restores the old behavior.
+
+diff --git a/content/browser/renderer_host/input/stylus_handwriting_controller_win.cc b/content/browser/renderer_host/input/stylus_handwriting_controller_win.cc
+index 66e36a994e6e6ffae15e05e3ef7ed82a2b830ad0..2936750456077b7245031cdc4a67f35c81429676 100644
+--- a/content/browser/renderer_host/input/stylus_handwriting_controller_win.cc
++++ b/content/browser/renderer_host/input/stylus_handwriting_controller_win.cc
+@@ -119,6 +119,8 @@ StylusHandwritingControllerWin::GetThreadManager() {
+     return g_thread_manager_instance_for_testing;
+   }
+ 
++  // Handwriting goes through TSF, so a pen is a reason to activate it.
++  ui::TSFBridge::InitializeIfDeferred();
+   return ui::TSFBridge::GetInstance()
+              ? ui::TSFBridge::GetInstance()->GetThreadManager()
+              : nullptr;
+diff --git a/ui/base/ime/init/input_method_initializer.cc b/ui/base/ime/init/input_method_initializer.cc
+index ce9d6fe86735bf47165325ca03607b3079da77d4..5d2d9e2620166170ab9f0cd815f984bd73dcd9f7 100644
+--- a/ui/base/ime/init/input_method_initializer.cc
++++ b/ui/base/ime/init/input_method_initializer.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/base/ime/init/input_method_initializer.h"
+ 
++#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/trace_event/trace_event.h"
+@@ -19,10 +20,20 @@
+ 
+ namespace ui {
+ 
++#if BUILDFLAG(IS_WIN)
++// WebView3: load the user's input method when a text field first has focus
++// instead of at startup. See TSFBridge::DeferInitialize().
++BASE_FEATURE(kDeferTextServices, base::FEATURE_ENABLED_BY_DEFAULT);
++#endif
++
+ void InitializeInputMethod() {
+   TRACE_EVENT0("startup", "ui::InitializeInputMethod");
+ #if BUILDFLAG(IS_WIN)
+-  TSFBridge::Initialize();
++  if (base::FeatureList::IsEnabled(kDeferTextServices)) {
++    TSFBridge::DeferInitialize();
++  } else {
++    TSFBridge::Initialize();
++  }
+ #endif
+ }
+ 
+diff --git a/ui/base/ime/win/input_method_win_tsf.cc b/ui/base/ime/win/input_method_win_tsf.cc
+index 02b6fbc1d51dddafb4bf13d0ea84dea867ebe717..e0a041c3ddc8c2a72644d02706f671bf7ac8b5a0 100644
+--- a/ui/base/ime/win/input_method_win_tsf.cc
++++ b/ui/base/ime/win/input_method_win_tsf.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "ui/base/ime/win/input_method_win_tsf.h"
+ 
++#include <windows.h>
++
++#include <imm.h>
++
+ #include "ui/base/ime/text_input_client.h"
+ #include "ui/base/ime/virtual_keyboard_controller.h"
+ #include "ui/base/ime/win/tsf_bridge.h"
+@@ -37,7 +41,13 @@ InputMethodWinTSF::InputMethodWinTSF(
+     HWND attached_window_handle)
+     : InputMethodWinBase(ime_key_event_dispatcher, attached_window_handle),
+       tsf_event_observer_(new TSFEventObserver()),
+-      tsf_event_router_(new TSFEventRouter(tsf_event_observer_.get())) {}
++      tsf_event_router_(new TSFEventRouter(tsf_event_observer_.get())) {
++  // Before the window is first activated, which is when IMM would load an input
++  // method on its own.
++  if (ui::TSFBridge::IsInitializeDeferred()) {
++    DisableImmContext();
++  }
++}
+ 
+ InputMethodWinTSF::~InputMethodWinTSF() {
+   // A pointer to |this| might have been passed to ui::TSFBridge::GetInstance()
+@@ -61,12 +71,58 @@ InputMethodWinTSF::~InputMethodWinTSF() {
+   }
+ }
+ 
++void InputMethodWinTSF::DisableImmContext() {
++  if (!imm_context_disabled_) {
++    imm_context_disabled_ =
++        ::ImmAssociateContextEx(attached_window_handle_, nullptr, 0);
++  }
++}
++
++void InputMethodWinTSF::RestoreImmContext() {
++  if (imm_context_disabled_) {
++    imm_context_disabled_ = false;
++    ::ImmAssociateContextEx(attached_window_handle_, nullptr, IACE_DEFAULT);
++  }
++}
++
++bool InputMethodWinTSF::MaybeAttachDeferredTSF(const TextInputClient* client) {
++  if (!tsf_attach_pending_ ||
++      (!ui::TSFBridge::GetInstance() &&
++       client->GetTextInputType() == TEXT_INPUT_TYPE_NONE)) {
++    return false;
++  }
++  tsf_attach_pending_ = false;
++  RestoreImmContext();
++  ui::TSFBridge::InitializeIfDeferred();
++  if (!ui::TSFBridge::GetInstance()) {
++    return false;
++  }
++  tsf_event_router_->SetManager(
++      ui::TSFBridge::GetInstance()->GetThreadManager().Get());
++  ui::TSFBridge::GetInstance()->SetImeKeyEventDispatcher(
++      InputMethodBase::ime_key_event_dispatcher());
++  return true;
++}
++
+ void InputMethodWinTSF::OnFocus() {
+   InputMethodBase::OnFocus();
+   if (!ui::TSFBridge::GetInstance()) {
+     // TSFBridge can be null for tests.
++    if (ui::TSFBridge::IsInitializeDeferred()) {
++      DisableImmContext();
++      tsf_attach_pending_ = true;
++      // The client may have been focused before the window.
++      TextInputClient* const client = GetTextInputClient();
++      if (client && IsWindowFocused(client) && MaybeAttachDeferredTSF(client)) {
++        ui::TSFBridge::GetInstance()->SetFocusedClient(attached_window_handle_,
++                                                       client);
++      }
++    } else {
++      RestoreImmContext();
++    }
+     return;
+   }
++  RestoreImmContext();
+   tsf_event_router_->SetManager(
+       ui::TSFBridge::GetInstance()->GetThreadManager().Get());
+   ui::TSFBridge::GetInstance()->SetImeKeyEventDispatcher(
+@@ -75,6 +131,7 @@ void InputMethodWinTSF::OnFocus() {
+ 
+ void InputMethodWinTSF::OnBlur() {
+   InputMethodBase::OnBlur();
++  tsf_attach_pending_ = false;
+   if (!ui::TSFBridge::GetInstance()) {
+     // TSFBridge can be null for tests.
+     return;
+@@ -117,8 +174,16 @@ bool InputMethodWinTSF::OnUntranslatedIMEMessage(
+ 
+ void InputMethodWinTSF::OnTextInputTypeChanged(TextInputClient* client) {
+   InputMethodBase::OnTextInputTypeChanged(client);
+-  if (!ui::TSFBridge::GetInstance() || !IsTextInputClientFocused(client) ||
+-      !IsWindowFocused(client)) {
++  if (!IsTextInputClientFocused(client) || !IsWindowFocused(client)) {
++    return;
++  }
++  if (MaybeAttachDeferredTSF(client)) {
++    // Also synchronizes the text input type.
++    ui::TSFBridge::GetInstance()->SetFocusedClient(attached_window_handle_,
++                                                   client);
++    return;
++  }
++  if (!ui::TSFBridge::GetInstance()) {
+     return;
+   }
+   ui::TSFBridge::GetInstance()->CancelComposition();
+@@ -142,11 +207,12 @@ void InputMethodWinTSF::CancelComposition(const TextInputClient* client) {
+ }
+ 
+ void InputMethodWinTSF::DetachTextInputClient(TextInputClient* client) {
++  // Also without a TSFBridge, or OnFocus() would use |client| after it is gone.
++  InputMethodWinBase::DetachTextInputClient(client);
+   if (!ui::TSFBridge::GetInstance()) {
+-    // TSFBridge can be null for tests.
++    // TSFBridge can be null for tests, or not needed yet.
+     return;
+   }
+-  InputMethodWinBase::DetachTextInputClient(client);
+   ui::TSFBridge::GetInstance()->RemoveFocusedClient(client);
+ }
+ 
+@@ -156,7 +222,8 @@ void InputMethodWinTSF::OnInputLocaleChanged() {
+ 
+ bool InputMethodWinTSF::IsInputLocaleCJK() const {
+   if (!ui::TSFBridge::GetInstance()) {
+-    return false;
++    return ui::TSFBridge::IsInitializeDeferred() &&
++           ui::TSFBridge::IsKeyboardLayoutCJK();
+   }
+ 
+   return ui::TSFBridge::GetInstance()->IsInputLanguageCJK();
+@@ -178,6 +245,10 @@ void InputMethodWinTSF::OnWillChangeFocusedClient(
+ void InputMethodWinTSF::OnDidChangeFocusedClient(
+     TextInputClient* focused_before,
+     TextInputClient* focused) {
++  if (focused && IsWindowFocused(focused) &&
++      IsTextInputClientFocused(focused)) {
++    MaybeAttachDeferredTSF(focused);
++  }
+   if (ui::TSFBridge::GetInstance() && IsWindowFocused(focused) &&
+       IsTextInputClientFocused(focused)) {
+     ui::TSFBridge::GetInstance()->SetFocusedClient(attached_window_handle_,
+diff --git a/ui/base/ime/win/input_method_win_tsf.h b/ui/base/ime/win/input_method_win_tsf.h
+index c67ec04f08f060ac6917ae2271765f10d3ee44f3..cb6470e377a34189f56fcf97284037956c69367b 100644
+--- a/ui/base/ime/win/input_method_win_tsf.h
++++ b/ui/base/ime/win/input_method_win_tsf.h
+@@ -49,6 +49,20 @@ class COMPONENT_EXPORT(UI_BASE_IME_WIN) InputMethodWinTSF
+  private:
+   void ConfirmCompositionText();
+ 
++  // While TSF is not active yet (see TSFBridge::DeferInitialize()), keeps the
++  // system's IMM fallback from loading an input method for this window and from
++  // composing text when nothing on the page accepts it.
++  void DisableImmContext();
++  void RestoreImmContext();
++
++  // If this window got focus before there was a TSFBridge, does what OnFocus()
++  // had to skip as soon as there is one, and creates it if |client| accepts
++  // text. Returns true if it did; TSF does not know |client| yet then.
++  bool MaybeAttachDeferredTSF(const TextInputClient* client);
++
++  bool imm_context_disabled_ = false;
++  bool tsf_attach_pending_ = false;
++
+   class TSFEventObserver;
+ 
+   // TSF event router and observer.
+diff --git a/ui/base/ime/win/tsf_bridge.cc b/ui/base/ime/win/tsf_bridge.cc
+index f8ac7fd8054243a9d60a796264e6728f126e1d72..ffb0d36a31164d259601aeabeb9c7e5c20db5775 100644
+--- a/ui/base/ime/win/tsf_bridge.cc
++++ b/ui/base/ime/win/tsf_bridge.cc
+@@ -407,12 +407,7 @@ void TSFBridgeImpl::RemoveImeKeyEventDispatcher(
+ }
+ 
+ bool TSFBridgeImpl::IsInputLanguageCJK() {
+-  // See the following article about how LANGID in HKL is determined.
+-  // https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
+-  LANGID lang_locale =
+-      PRIMARYLANGID(LOWORD(HandleToLong(GetKeyboardLayout(0))));
+-  return lang_locale == LANG_CHINESE || lang_locale == LANG_JAPANESE ||
+-         lang_locale == LANG_KOREAN;
++  return IsKeyboardLayoutCJK();
+ }
+ 
+ TextInputClient* TSFBridgeImpl::GetFocusedTextInputClient() const {
+@@ -697,6 +692,9 @@ TSFBridgeImpl::TSFDocument* TSFBridgeImpl::GetAssociatedDocument() {
+   return &it->second;
+ }
+ 
++// Only touched on the UI thread.
++bool g_initialize_deferred = false;
++
+ base::ThreadLocalOwnedPointer<TSFBridge>& GetThreadLocalTSFBridge() {
+   static base::NoDestructor<base::ThreadLocalOwnedPointer<TSFBridge>>
+       tsf_bridge;
+@@ -726,6 +724,38 @@ HRESULT TSFBridge::Initialize() {
+   return hr;
+ }
+ 
++// static
++void TSFBridge::DeferInitialize() {
++  if (base::CurrentUIThread::IsSet() && !GetThreadLocalTSFBridge().Get()) {
++    g_initialize_deferred = true;
++  }
++}
++
++// static
++bool TSFBridge::IsInitializeDeferred() {
++  return g_initialize_deferred;
++}
++
++// static
++bool TSFBridge::InitializeIfDeferred() {
++  if (!g_initialize_deferred) {
++    return false;
++  }
++  // Cleared first: activation can pump messages and reenter.
++  g_initialize_deferred = false;
++  return SUCCEEDED(Initialize());
++}
++
++// static
++bool TSFBridge::IsKeyboardLayoutCJK() {
++  // See the following article about how LANGID in HKL is determined.
++  // https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
++  LANGID lang_locale =
++      PRIMARYLANGID(LOWORD(HandleToLong(GetKeyboardLayout(0))));
++  return lang_locale == LANG_CHINESE || lang_locale == LANG_JAPANESE ||
++         lang_locale == LANG_KOREAN;
++}
++
+ // static
+ void TSFBridge::InitializeForTesting() {
+   if (!base::CurrentUIThread::IsSet()) {
+@@ -746,6 +776,7 @@ void TSFBridge::ReplaceThreadLocalTSFBridge(
+ // static
+ void TSFBridge::Shutdown() {
+   TRACE_EVENT0("ime", "TSFBridge::Shutdown");
++  g_initialize_deferred = false;
+   ReplaceThreadLocalTSFBridge(nullptr);
+ }
+ 
+diff --git a/ui/base/ime/win/tsf_bridge.h b/ui/base/ime/win/tsf_bridge.h
+index c72d9732a56fb14f5bf796cd2730d239c0222498..c385f6e2d8f1461e925c33ba4ada263110441615 100644
+--- a/ui/base/ime/win/tsf_bridge.h
++++ b/ui/base/ime/win/tsf_bridge.h
+@@ -44,6 +44,20 @@ class COMPONENT_EXPORT(UI_BASE_IME_WIN) TSFBridge {
+   // GetInstance().
+   static HRESULT Initialize();
+ 
++  // Activating TSF loads the user's text service (input method) into this
++  // process: about 3 MiB plus some memory for every thread with a third-party
++  // one. DeferInitialize() only records that this thread wants a bridge;
++  // InputMethodWinTSF creates it with InitializeIfDeferred() once a client that
++  // accepts text has focus. GetInstance() returns null until then.
++  static void DeferInitialize();
++  static bool IsInitializeDeferred();
++  // Returns true if this call created the instance. Does nothing unless
++  // initialization is deferred, and does not retry after a failure.
++  static bool InitializeIfDeferred();
++
++  // Same as the instance method of the same name, usable without an instance.
++  static bool IsKeyboardLayoutCJK();
++
+   // Sets the thread local instance for testing only. Must be called before
+   // any calls to GetInstance().
+   static void InitializeForTesting();

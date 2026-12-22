@@ -674,6 +674,68 @@ Returns:
 Emitted when the renderer process unexpectedly disappears.  This is normally
 because it was crashed or killed.
 
+Not emitted when the page is [discarded](#contentsdiscard).
+
+#### Event: 'will-discard'
+
+Returns:
+
+* `details` Event\<\>
+  * `reason` string - `api` for [`contents.discard()`](#contentsdiscard),
+    `hidden` for the `discardWhenHidden` web preference.
+  * `hasUserInput` boolean - Whether the user typed or changed something in the
+    page since it loaded. Loading the page again brings back the contents of
+    plain form fields at most.
+
+Emitted before a hidden page is discarded. Calling `event.preventDefault()`
+keeps the page; it is not asked for again until the window has been shown and
+hidden once more.
+
+A page with user input is only discarded for `discardWhenHidden` if something
+listens to this event.
+
+The page is gone as soon as the listeners return, so what they send to it is
+lost. To let the page save something first, prevent the discard and call
+[`contents.discard()`](#contentsdiscard) when it is done:
+
+```js
+const { app, BrowserWindow, ipcMain } = require('electron')
+
+app.whenReady().then(() => {
+  const win = new BrowserWindow({ webPreferences: { discardWhenHidden: 300 } })
+  win.webContents.on('will-discard', (event) => {
+    if (event.reason === 'api') return
+    event.preventDefault()
+    win.webContents.send('save-draft')
+  })
+  ipcMain.on('draft-saved', (event) => event.sender.discard())
+})
+```
+
+#### Event: 'discard-refused'
+
+Returns:
+
+* `details` Event\<\>
+  * `reason` string - Can be `api` or `hidden`, as in
+    [`will-discard`](#event-will-discard).
+  * `message` string - Why the page has to stay, such as
+    `it has a WebRTC connection`. Meant for logs; the texts can change.
+
+Emitted when a page was to be discarded but stays. For `discardWhenHidden` this
+can happen about once a minute while the reason persists.
+
+#### Event: 'did-discard'
+
+Returns:
+
+* `details` Event\<\>
+  * `reason` string - Can be `api` or `hidden`, as in
+    [`will-discard`](#event-will-discard).
+
+Emitted when the page has been discarded. Its renderer process is exiting or
+gone, unless another page uses it.
+
 #### Event: 'unresponsive'
 
 <!--
@@ -3600,6 +3662,65 @@ painting requirement such as capture or picture-in-picture. Call this only
 for pages the application knows can pause. Background work such as a call,
 recording or synchronization can still depend on timers. Resume the page
 before waiting for JavaScript work or IPC replies.
+
+#### `contents.discard()`
+
+Returns `Promise<boolean>` - Resolves with `true` when the page has been
+discarded, or already was, and with `false` if it has to stay.
+
+Discards the page: its renderer process ends and gives back all of its memory.
+The `WebContents`, its session history, title and window stay. The app gets
+[`will-discard`](#event-will-discard) and [`did-discard`](#event-did-discard),
+but no `render-process-gone`. The page gets `beforeunload`, `pagehide` and
+`unload` events. A `beforeunload` handler that would keep the page from being
+closed keeps it from being discarded, without a dialog or a
+`will-prevent-unload` event. If the page has to stay, the app gets
+[`discard-refused`](#event-discard-refused) with the reason.
+
+Showing, restoring or focusing the window loads the page again, like going back
+to it in the session history: the URL, `history.state`, the scroll positions
+and the contents of form fields come back. JavaScript state, text in
+`contenteditable` elements, password fields, fields with `autocomplete="off"`
+and fields that scripts create after the page has loaded do not. Preload scripts
+run again, all load events are emitted again, and `document.wasDiscarded` is
+`true`. Until the page has painted, its area shows the background color it had
+before.
+
+Only pages in a hidden or minimized window, or in a hidden `WebContentsView`,
+can be discarded. They have to stay while they
+
+* are loading, crashed, or show a `POST` result, a PDF, `about:` or `blob:` URL
+* play sound, record, are captured or in picture-in-picture
+* have a WebRTC connection, or use a USB, Bluetooth, HID or serial device or the
+  location
+* contain a `<webview>`, or DevTools or [`contents.debugger`](debugger.md) are
+  attached
+* have `backgroundThrottling` disabled
+* run in a process with a shared worker, a running service worker or a visible
+  page
+
+Offscreen pages and the guest pages of `<webview>` cannot be discarded.
+
+While the page is discarded:
+
+* `contents.send()`, `contents.postMessage()`, `contents.executeJavaScript()` and
+  `contents.executeJavaScriptInIsolatedWorld()` load it again, even if it stays
+  hidden. Messages are delivered after `did-finish-load`, in order, so that none
+  are lost. Other methods that need the renderer, such as `contents.insertCSS()`,
+  reject.
+* the methods of [`contents.mainFrame`](web-frame-main.md) fail as for any
+  disposed frame. The object itself becomes valid again with the page, and
+  handlers registered with `contents.ipc` and `contents.mainFrame.ipc` stay.
+* `contents.setPageFrozen()` returns `false`, and
+  `contents.setBackgroundThrottling(false)` loads the page again.
+
+To do this automatically, use the `discardWhenHidden`
+[web preference](structures/web-preferences.md).
+
+#### `contents.isDiscarded()`
+
+Returns `boolean` - Whether the page has been [discarded](#contentsdiscard) and
+is not being loaded again yet.
 
 #### `contents.getColorScheme()`
 

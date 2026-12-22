@@ -312,6 +312,8 @@ NativeWindowViews::NativeWindowViews(const int32_t base_window_id,
     params.activatable = InitParams::Activatable::kNo;
 
 #if BUILDFLAG(IS_WIN)
+  params.needs_alpha_surface =
+      !background_material().empty() && background_material() != "none";
   if (parent)
     params.parent = parent->GetNativeWindow();
 

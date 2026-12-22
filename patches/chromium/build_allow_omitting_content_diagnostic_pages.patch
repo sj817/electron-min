@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: build: allow Windows embedders to omit content diagnostic WebUIs
+
+Remove the page controllers, internal Mojo endpoints, startup registration
+and shared page sources together. Keep the underlying web platform and
+the trace report types used by the background tracing manager.
+
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -107,6 +107,10 @@
+ 
+ if (is_ios) {
+   import("//build/config/apple/mobile_config.gni")  # For `target_platform`
++}
++
++declare_args() {
++  content_internal_pages = true
+ }
+ 
+ source_set("browser") {
+@@ -3677,6 +3681,43 @@
+     deps += [ "//components/vrp_flags" ]
+     public_deps += [ "//components/vrp_flags:mojom" ]
+   }
++
++  if (!content_internal_pages) {
++    assert(is_win && !enable_vr)
++    defines += [ "CONTENT_WITHOUT_INTERNAL_PAGES" ]
++    sources -= filter_include(sources, [
++                               "gpu/gpu_internals_ui.*",
++                               "indexed_db/indexed_db_internals_ui.*",
++                               "media/media_internals_handler.*",
++                               "media/media_internals_proxy.*",
++                               "media/media_internals_ui.*",
++                               "metrics/histograms_internals_ui.*",
++                               "metrics/histograms_monitor.*",
++                               "network/network_errors_listing_ui.*",
++                               "process_internals/*",
++                               "quota/quota_internals_ui.*",
++                               "service_worker/service_worker_internals_ui.*",
++                               "tracing/traces_internals/traces_internals_handler.*",
++                               "tracing/traces_internals/traces_internals_ui.*",
++                               "tracing/tracing_ui.*",
++                               "ukm_internals_ui.*",
++                               "webrtc/webrtc_internals_message_handler.*",
++                               "webrtc/webrtc_internals_ui.*",
++                               "webui/content_web_ui_configs.*",
++                               "webui/shared_resources_data_source.*",
++                             ])
++    deps -= [
++      "//components/ukm/debug:util",
++      "//content/browser/indexed_db:internals_mojo_bindings",
++      "//content/browser/process_internals:mojo_bindings",
++      "//content/browser/resources",
++      "//content/browser/resources/media:resources",
++      "//content/browser/tracing:resources",
++      "//content/browser/webrtc/resources",
++      "//mojo/public/js:resources",
++      "//ui/webui/resources",
++    ]
++  }
+ }
+ 
+ if (is_android) {
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -34,12 +34,20 @@
+ #include "content/browser/cross_origin_storage/cross_origin_storage_manager_impl.h"
+ #include "content/browser/declarative_performance_observer/declarative_performance_observer.h"
+ #include "content/browser/device_posture/device_posture_provider_impl.h"
++#if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
++#include "content/browser/indexed_db/indexed_db_internals.mojom.h"
++#include "content/browser/indexed_db/indexed_db_internals_ui.h"
++#include "content/browser/process_internals/process_internals.mojom.h"
++#include "content/browser/process_internals/process_internals_ui.h"
++#include "content/browser/quota/quota_internals_ui.h"
++#include "content/browser/tracing/traces_internals/traces_internals.mojom.h"
++#include "content/browser/tracing/traces_internals/traces_internals_ui.h"
++#include "storage/browser/quota/quota_internals.mojom.h"
++#endif
+ #include "content/browser/eye_dropper_chooser_impl.h"
+ #include "content/browser/handwriting/handwriting_recognition_service_factory.h"
+ #include "content/browser/haptics/haptics_service_impl.h"
+ #include "content/browser/image_capture/image_capture_impl.h"
+-#include "content/browser/indexed_db/indexed_db_internals.mojom.h"
+-#include "content/browser/indexed_db/indexed_db_internals_ui.h"
+ #include "content/browser/keyboard_lock/keyboard_lock_service_impl.h"
+ #include "content/browser/loader/content_security_notifier.h"
+ #include "content/browser/media/media_web_contents_observer.h"
+@@ -49,10 +57,7 @@
+ #include "content/browser/picture_in_picture/picture_in_picture_service_impl.h"
+ #include "content/browser/preloading/anchor_element_interaction_host_impl.h"
+ #include "content/browser/preloading/speculation_rules/speculation_host_impl.h"
+-#include "content/browser/process_internals/process_internals.mojom.h"
+-#include "content/browser/process_internals/process_internals_ui.h"
+ #include "content/browser/quota/quota_context.h"
+-#include "content/browser/quota/quota_internals_ui.h"
+ #include "content/browser/renderer_host/clipboard_host_impl.h"
+ #include "content/browser/renderer_host/file_utilities_host_impl.h"
+ #include "content/browser/renderer_host/media/document_media_stream_host_tracker.h"
+@@ -66,8 +71,6 @@
+ #include "content/browser/service_worker/service_worker_host.h"
+ #include "content/browser/speech/speech_recognition_dispatcher_host.h"
+ #include "content/browser/storage_access/storage_access_handle.h"
+-#include "content/browser/tracing/traces_internals/traces_internals.mojom.h"
+-#include "content/browser/tracing/traces_internals/traces_internals_ui.h"
+ #include "content/browser/wake_lock/wake_lock_service_impl.h"
+ #include "content/browser/web_contents/file_chooser_impl.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
+@@ -139,7 +142,6 @@
+ #include "services/webnn/host/weights_file_creator_impl.h"
+ #include "services/webnn/public/mojom/features.mojom-features.h"
+ #include "services/webnn/public/mojom/webnn_context_provider.mojom.h"
+-#include "storage/browser/quota/quota_internals.mojom.h"
+ #include "storage/browser/quota/quota_manager.h"
+ #include "storage/browser/quota/quota_manager_proxy.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -1587,6 +1589,7 @@
+   map->Add<device::mojom::VRService>(
+       &EmptyBinderForFrame<device::mojom::VRService>);
+ #endif
++#if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+   RegisterWebUIControllerInterfaceBinder<storage::mojom::IdbInternalsHandler,
+                                          indexed_db::IndexedDBInternalsUI>(map);
+   RegisterWebUIControllerInterfaceBinder<::mojom::ProcessInternalsHandler,
+@@ -1598,6 +1601,7 @@
+       traces_internals::mojom::TracesInternalsHandlerFactory,
+       TracesInternalsUI>(map);
+ #endif
++#endif  // !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+ #if BUILDFLAG(ENABLE_VR)
+   RegisterWebUIControllerInterfaceBinder<webxr::mojom::WebXrInternalsHandler,
+                                          WebXrInternalsUI>(map);
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -776,11 +776,13 @@
+     screenlock_monitor_ = std::make_unique<ScreenlockMonitor>(
+         std::move(screenlock_monitor_source));
+   }
++#if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+   {
+     TRACE_EVENT0("startup",
+                  "BrowserMainLoop::Subsystem:ContentWebUIController");
+     RegisterContentWebUIConfigs();
+   }
++#endif  // !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+ 
+   {
+     TRACE_EVENT0("startup", "BrowserMainLoop::Subsystem:OnlineStateObserver");
+diff --git a/content/browser/webui/url_data_manager_backend.cc b/content/browser/webui/url_data_manager_backend.cc
+--- a/content/browser/webui/url_data_manager_backend.cc
++++ b/content/browser/webui/url_data_manager_backend.cc
+@@ -85,6 +85,7 @@
+ }  // namespace
+ 
+ URLDataManagerBackend::URLDataManagerBackend() {
++#if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+   {
+     // Add a shared data source for chrome://resources.
+     auto* source = new WebUIDataSourceImpl(kChromeUIResourcesHost);
+@@ -98,6 +99,7 @@
+     PopulateSharedResourcesDataSource(source);
+     AddDataSource(source);  // Takes ownership.
+   }
++#endif  // !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+ }
+ 
+ URLDataManagerBackend::~URLDataManagerBackend() = default;

@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: components: isolate cookie and model features from browser counters
+
+Windows WebView3 runtime source slice.
+
+diff --git a/components/browsing_data/core/browsing_data_utils.cc b/components/browsing_data/core/browsing_data_utils.cc
+--- a/components/browsing_data/core/browsing_data_utils.cc
++++ b/components/browsing_data/core/browsing_data_utils.cc
+@@ -427,17 +427,4 @@
+   return std::nullopt;
+ }
+ 
+-bool IsHttpsCookieSourceScheme(net::CookieSourceScheme cookie_source_scheme) {
+-  switch (cookie_source_scheme) {
+-    case net::CookieSourceScheme::kSecure:
+-      return true;
+-    case net::CookieSourceScheme::kNonSecure:
+-      return false;
+-    case net::CookieSourceScheme::kUnset:
+-      // Older cookies don't have a source scheme. Associate them with https
+-      // since the majority of pageloads are https.
+-      return true;
+-  }
+-}
+-
+ }  // namespace browsing_data
+diff --git a/components/browsing_data/core/browsing_data_utils.h b/components/browsing_data/core/browsing_data_utils.h
+--- a/components/browsing_data/core/browsing_data_utils.h
++++ b/components/browsing_data/core/browsing_data_utils.h
+@@ -12,7 +12,7 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "components/browsing_data/core/counters/browsing_data_counter.h"
+-#include "net/cookies/cookie_constants.h"
++#include "components/browsing_data/core/cookie_source.h"
+ 
+ namespace browsing_data {
+ 
+@@ -167,8 +167,6 @@
+ std::optional<BrowsingDataType> GetDataTypeFromDeletionPreference(
+     std::string_view pref_name);
+ 
+-bool IsHttpsCookieSourceScheme(net::CookieSourceScheme cookie_source_scheme);
+-
+ }  // namespace browsing_data
+ 
+ #endif  // COMPONENTS_BROWSING_DATA_CORE_BROWSING_DATA_UTILS_H_
+diff --git a/components/browsing_data/core/cookie_source.h b/components/browsing_data/core/cookie_source.h
+new file mode 100644
+--- /dev/null
++++ b/components/browsing_data/core/cookie_source.h
+@@ -0,0 +1,27 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_BROWSING_DATA_CORE_COOKIE_SOURCE_H_
++#define COMPONENTS_BROWSING_DATA_CORE_COOKIE_SOURCE_H_
++
++#include "net/cookies/cookie_constants.h"
++
++namespace browsing_data {
++
++inline bool IsHttpsCookieSourceScheme(net::CookieSourceScheme cookie_source_scheme) {
++  switch (cookie_source_scheme) {
++    case net::CookieSourceScheme::kSecure:
++      return true;
++    case net::CookieSourceScheme::kNonSecure:
++      return false;
++    case net::CookieSourceScheme::kUnset:
++      // Older cookies don't have a source scheme. Associate them with https
++      // since the majority of pageloads are https.
++      return true;
++  }
++}
++
++}  // namespace browsing_data
++
++#endif  // COMPONENTS_BROWSING_DATA_CORE_COOKIE_SOURCE_H_
+diff --git a/components/browsing_data/core/features.cc b/components/browsing_data/core/features.cc
+--- a/components/browsing_data/core/features.cc
++++ b/components/browsing_data/core/features.cc
+@@ -5,7 +5,6 @@
+ #include "components/browsing_data/core/features.h"
+ 
+ #include "build/build_config.h"
+-#include "components/history/core/browser/features.h"
+ 
+ namespace browsing_data::features {
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/components/browsing_data/core/BUILD.gn b/components/browsing_data/core/BUILD.gn
+--- a/components/browsing_data/core/BUILD.gn
++++ b/components/browsing_data/core/BUILD.gn
+@@ -6,7 +6,24 @@
+   import("//build/config/android/rules.gni")
+ }
+ 
++source_set("cookie_source") {
++  sources = [ "cookie_source.h" ]
++  public_deps = [ "//net" ]
++}
++
++source_set("model_features") {
++  sources = [
++    "features.cc",
++    "features.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
+ static_library("core") {
++  public_deps = [
++    ":cookie_source",
++    ":model_features",
++  ]
+   sources = [
+     "browsing_data_policies_utils.cc",
+     "browsing_data_policies_utils.h",
+@@ -24,8 +41,6 @@
+     "counters/passwords_counter.h",
+     "counters/sync_tracker.cc",
+     "counters/sync_tracker.h",
+-    "features.cc",
+-    "features.h",
+     "history_notice_utils.cc",
+     "history_notice_utils.h",
+     "pref_names.cc",
+diff --git a/components/browsing_data/content/BUILD.gn b/components/browsing_data/content/BUILD.gn
+--- a/components/browsing_data/content/BUILD.gn
++++ b/components/browsing_data/content/BUILD.gn
+@@ -26,7 +26,7 @@
+ 
+   deps = [
+     "//base",
+-    "//components/browsing_data/core",
++    "//components/browsing_data/core:cookie_source",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/common",
+     "//components/no_state_prefetch/browser",
+diff --git a/components/content_settings/browser/BUILD.gn b/components/content_settings/browser/BUILD.gn
+--- a/components/content_settings/browser/BUILD.gn
++++ b/components/content_settings/browser/BUILD.gn
+@@ -12,7 +12,7 @@
+   deps = [
+     "//base",
+     "//components/browsing_data/content",
+-    "//components/browsing_data/core",
++    "//components/browsing_data/core:model_features",
+     "//components/content_settings/common:mojom",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/browser:cookie_settings",
+diff --git a/components/browsing_data/content/browsing_data_model.cc b/components/browsing_data/content/browsing_data_model.cc
+--- a/components/browsing_data/content/browsing_data_model.cc
++++ b/components/browsing_data/content/browsing_data_model.cc
+@@ -18,7 +18,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "components/browsing_data/content/browsing_data_quota_helper.h"
+ #include "components/browsing_data/content/shared_worker_info.h"
+-#include "components/browsing_data/core/browsing_data_utils.h"
++#include "components/browsing_data/core/cookie_source.h"
+ #include "components/services/storage/public/mojom/storage_usage_info.mojom.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"

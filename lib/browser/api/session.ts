@@ -89,11 +89,13 @@ if (process._linkedBinding('electron_common_features').isExtensionsEnabled()) {
   );
 }
 
-Session.prototype.registerLocalAIHandler = function (handler: UtilityProcess | null) {
-  // We need to unwrap the userland `ForkUtilityProcess` object and get the underlying
-  // `ElectronInternal.UtilityProcessWrapper` before we call the C++ function
-  return this._registerLocalAIHandler(handler !== null ? (handler as any)._unwrapHandle() : null);
-};
+if (process._linkedBinding('electron_common_features').isPromptAPIEnabled()) {
+  Session.prototype.registerLocalAIHandler = function (handler: UtilityProcess | null) {
+    // We need to unwrap the userland `ForkUtilityProcess` object and get the underlying
+    // `ElectronInternal.UtilityProcessWrapper` before we call the C++ function
+    return this._registerLocalAIHandler(handler !== null ? (handler as any)._unwrapHandle() : null);
+  };
+}
 
 export default {
   fromPartition,

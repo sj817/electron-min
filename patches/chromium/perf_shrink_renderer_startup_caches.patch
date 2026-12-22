@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: shrink renderer startup caches
+
+The small string cache is 256 KiB per thread and startup alone fills it; use 32.
+Look for Media Foundation when a renderer asks for audio codecs instead of
+starting it.
+
+diff --git a/media/mojo/services/gpu_mojo_media_client_win.cc b/media/mojo/services/gpu_mojo_media_client_win.cc
+index 9716800e4975555346b772fbc0780714aa043751..6b69fbdfb0cb5290b60ad753281b9783b93ffeb2 100644
+--- a/media/mojo/services/gpu_mojo_media_client_win.cc
++++ b/media/mojo/services/gpu_mojo_media_client_win.cc
+@@ -101,9 +101,17 @@ class GpuMojoMediaClientWin final : public GpuMojoMediaClient {
+     }
+ #endif  // BUILDFLAG (ENABLE_PLATFORM_AC3_EAC3_AUDIO)
+ 
+-    if (base::win::GetVersion() >= base::win::Version::WIN11_22H2 &&
+-        InitializeMediaFoundation()) {
+-      audio_configs.emplace_back(AudioCodec::kAAC, AudioCodecProfile::kXHE_AAC);
++    // Every renderer asks for this at start-up. Only look whether Media
++    // Foundation is installed (it is missing on Windows N); decoders load and
++    // start it when they are created. A sandbox may hide the file.
++    if (base::win::GetVersion() >= base::win::Version::WIN11_22H2) {
++      base::ScopedAllowBlocking allow_blocking;
++      if (base::PathExists(base::PathService::CheckedGet(base::DIR_SYSTEM)
++                               .AppendASCII("mfplat.dll")) ||
++          InitializeMediaFoundation()) {
++        audio_configs.emplace_back(AudioCodec::kAAC,
++                                   AudioCodecProfile::kXHE_AAC);
++      }
+     }
+ 
+     return audio_configs;
+diff --git a/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc b/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
+index 6b2e93cd79d2b842a793a9a277661ed62fde0c71..215957b1df74d176e211278745270cd17085c748 100644
+--- a/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
++++ b/third_party/blink/renderer/platform/wtf/text/atomic_string_table.cc
+@@ -43,8 +43,9 @@ constexpr StringImpl::size_type kSmallStringLengthLimit = 16;
+ // Consider doing this from an idle task if memory becomes an issue.
+ // Alternatively, use the cache only for the main thread.
+ struct alignas(64) SmallStringCache {
+-  // The cache size is 2^13 = 8192 entries (256 KB per thread).
+-  static constexpr size_t kLogSize = 13;
++  // The cache size is 2^10 = 1024 entries (32 KB per thread). WebView3: upstream
++  // uses 2^13, which start-up alone fills up in every renderer.
++  static constexpr size_t kLogSize = 10;
+   static constexpr size_t kSize = 1 << kLogSize;
+   static constexpr size_t kHashShift = 64 - kLogSize;
+ 

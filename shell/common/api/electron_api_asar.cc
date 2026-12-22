@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -93,6 +94,8 @@ class Archive : public node::ObjectWrap {
     NODE_SET_PROTOTYPE_METHOD(tpl, "copyFileOut", &Archive::CopyFileOut);
     NODE_SET_PROTOTYPE_METHOD(tpl, "getFdAndValidateIntegrityLater",
                               &Archive::GetFD);
+    NODE_SET_PROTOTYPE_METHOD(tpl, "readExternalAsciiString",
+                              &Archive::ReadExternalAsciiString);
 
     return tpl;
   }
@@ -311,6 +314,56 @@ class Archive : public node::ObjectWrap {
 
     args.GetReturnValue().Set(gin::ConvertToV8(
         isolate, wrap->archive_ ? wrap->archive_->GetUnsafeFD() : -1));
+  }
+
+  // External string data that lives in the archive's read-only mapping. Holds
+  // the archive so the mapping outlives every string made from it.
+  class MappedAsciiResource final
+      : public v8::String::ExternalOneByteStringResource {
+   public:
+    MappedAsciiResource(std::shared_ptr<asar::Archive> archive,
+                        base::span<const uint8_t> bytes)
+        : archive_(std::move(archive)), bytes_(bytes) {}
+    const char* data() const override {
+      return reinterpret_cast<const char*>(bytes_.data());
+    }
+    size_t length() const override { return bytes_.size(); }
+
+   private:
+    std::shared_ptr<asar::Archive> archive_;
+    base::span<const uint8_t> bytes_;
+  };
+
+  // readExternalAsciiString(offset, size): the packed file's contents as a
+  // string whose characters stay in the archive's file-backed mapping rather
+  // than on the V8 heap -- source files read by the module loaders are kept
+  // alive by V8 for lazy compilation and Function.prototype.toString. Only for
+  // pure-ASCII data, where UTF-8 and Latin-1 agree; otherwise undefined, and
+  // the caller decodes a copy as before.
+  static void ReadExternalAsciiString(
+      const v8::FunctionCallbackInfo<v8::Value>& args) {
+    auto* isolate = args.GetIsolate();
+    auto* wrap = node::ObjectWrap::Unwrap<Archive>(args.This());
+    if (!wrap->archive_ || !args[0]->IsNumber() || !args[1]->IsUint32())
+      return;
+    const double offset = args[0].As<v8::Number>()->Value();
+    if (!(offset >= 0) || offset > static_cast<double>(1ull << 53))
+      return;
+    const base::span<const uint8_t> bytes = wrap->archive_->MappedBytes(
+        static_cast<uint64_t>(offset), args[1].As<v8::Uint32>()->Value());
+    if (bytes.empty() ||
+        bytes.size() > static_cast<size_t>(v8::String::kMaxLength) ||
+        !base::IsStringASCII(base::as_string_view(bytes))) {
+      return;
+    }
+    auto resource = std::make_unique<MappedAsciiResource>(wrap->archive_, bytes);
+    v8::Local<v8::String> result;
+    // On success V8 owns the resource and disposes of it with the string.
+    if (v8::String::NewExternalOneByte(isolate, resource.get())
+            .ToLocal(&result)) {
+      resource.release();
+      args.GetReturnValue().Set(result);
+    }
   }
 
   std::shared_ptr<asar::Archive> archive_;

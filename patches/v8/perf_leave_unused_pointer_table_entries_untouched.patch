@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 18:00:00 +0000
+Subject: perf: leave unused pointer table entries untouched
+
+Building the freelist of a new 64 KiB segment wrote every entry. Let a
+zero-filled entry mean "the next one is free too", so that the pages of entries
+that were never used stay untouched, and make sweeping skip them.
+
+diff --git a/src/sandbox/compactible-external-entity-table-inl.h b/src/sandbox/compactible-external-entity-table-inl.h
+index edf3ab3c98dc595ffc29ea7f579af823c4442a2e..2f9dbc9842747feb520ba7d6411a98a40a41a360 100644
+--- a/src/sandbox/compactible-external-entity-table-inl.h
++++ b/src/sandbox/compactible-external-entity-table-inl.h
+@@ -188,7 +188,17 @@ bool CompactibleExternalEntityTable<Entry, size>::SweepAndCompactSegment(
+     (*current_freelist_length)++;
+   };
+ 
++  const uint32_t first_untouched = space->FirstUntouched(segment);
+   for (uint32_t i = segment.last_entry(); i >= segment.first_entry(); i--) {
++    if (i >= first_untouched && i < segment.last_entry()) {
++      // Never used entries already link to each other and to the last entry.
++      DCHECK_EQ(i + 1, segment.last_entry());
++      DCHECK_EQ(*current_freelist_head, segment.last_entry());
++      *current_freelist_length += segment.last_entry() - first_untouched;
++      *current_freelist_head = first_untouched;
++      i = first_untouched;
++      continue;
++    }
+     const auto payload = Base::at(i).GetRawPayload();
+     if (payload.ContainsEvacuationEntry()) {
+       SYNCHRONIZATION_POINT_TEST_ONLY("SweepAndCompactSegment_EvacuationEntry");
+@@ -230,6 +240,7 @@ bool CompactibleExternalEntityTable<Entry, size>::SweepAndCompactSegment(
+   if (segment_is_empty || segment_will_be_evacuated) {
+     *current_freelist_head = previous_freelist_head;
+     *current_freelist_length = previous_freelist_length;
++    space->untouched_.erase(segment.number());
+     return true;
+   }
+   return false;
+diff --git a/src/sandbox/cppheap-pointer-table-inl.h b/src/sandbox/cppheap-pointer-table-inl.h
+index 8821fae1b7b40d2c1bc6d4f906d64655693102ff..32f5725673cd7ec72cbbe7147049bb9af515ca75 100644
+--- a/src/sandbox/cppheap-pointer-table-inl.h
++++ b/src/sandbox/cppheap-pointer-table-inl.h
+@@ -136,6 +136,10 @@ void CppHeapPointerTableEntry::MakeFreelistEntry(uint32_t next_entry_index) {
+                  std::memory_order_relaxed);
+ }
+ 
++bool CppHeapPointerTableEntry::IsNeverUsed() const {
++  return payload_.load(std::memory_order_relaxed).IsZero();
++}
++
+ std::optional<uint32_t> CppHeapPointerTableEntry::GetNextFreelistEntryIndex()
+     const {
+   auto payload = payload_.load(std::memory_order_relaxed);
+diff --git a/src/sandbox/cppheap-pointer-table.cc b/src/sandbox/cppheap-pointer-table.cc
+index b3523b55bd7b86556461a2deab982de37b8be067..4afef50adddba445e9a1a603bbd62b7882f58891 100644
+--- a/src/sandbox/cppheap-pointer-table.cc
++++ b/src/sandbox/cppheap-pointer-table.cc
+@@ -23,6 +23,7 @@ uint32_t CppHeapPointerTable::SweepAndCompact(Space* space,
+   base::MutexGuard guard(&space->mutex_);
+   // Same for the invalidated fields mutex.
+   base::MutexGuard invalidated_fields_guard(&space->invalidated_fields_mutex_);
++  space->TrimUntouched();
+ 
+   // There must not be any entry allocations while the table is being swept as
+   // that would not be safe. Set the freelist to this special marker value to
+diff --git a/src/sandbox/cppheap-pointer-table.h b/src/sandbox/cppheap-pointer-table.h
+index 096bfded7256634ffc40e86a3ebefa04805ada8a..596d00af72eee7e38ad1f7b0756dc7859fbec4f2 100644
+--- a/src/sandbox/cppheap-pointer-table.h
++++ b/src/sandbox/cppheap-pointer-table.h
+@@ -75,6 +75,10 @@ struct CppHeapPointerTableEntry {
+   // for efficient entry allocation, see TryAllocateEntryFromFreelist.
+   inline std::optional<uint32_t> GetNextFreelistEntryIndex() const;
+ 
++  // Whether this entry is still zero-filled. Table memory starts out that way,
++  // and no entry in use looks like this. See InitializeUntouchedFreeList().
++  inline bool IsNeverUsed() const;
++
+   // Make this entry an evacuation entry containing the address of the handle to
+   // the entry being evacuated.
+   inline void MakeEvacuationEntry(Address handle_location);
+@@ -123,6 +127,7 @@ struct CppHeapPointerTableEntry {
+     using Base::HasMarkBitSet;
+     using Base::IsTaggedWith;
+     using Base::IsTaggedWithTagIn;
++    using Base::IsZero;
+     using Base::kTagAndMarkBitMask;
+     using Base::SetMarkBit;
+ 
+diff --git a/src/sandbox/external-entity-table-inl.h b/src/sandbox/external-entity-table-inl.h
+index c7392e83949a1678a5bec2eb73db33677d9c5d8a..2ffdb9cb3b3f72333e9943f26970ed3f963b6fa2 100644
+--- a/src/sandbox/external-entity-table-inl.h
++++ b/src/sandbox/external-entity-table-inl.h
+@@ -39,6 +39,31 @@ uint32_t ExternalEntityTable<Entry, size>::Space::num_segments() {
+   return static_cast<uint32_t>(segments_.size());
+ }
+ 
++template <typename Entry, size_t size>
++void ExternalEntityTable<Entry, size>::Space::TrimUntouched() {
++  mutex_.AssertHeld();
++  const FreelistHead freelist = freelist_head_.load(std::memory_order_relaxed);
++  if (freelist.is_empty()) {
++    untouched_.clear();
++    return;
++  }
++  for (auto it = untouched_.begin(); it != untouched_.end();) {
++    const uint32_t last =
++        Segment::At(it->first * static_cast<uint32_t>(kSegmentSize))
++            .last_entry();
++    // The freelist is sorted, so everything in front of its head is in use.
++    it->second = std::max(it->second, freelist.next());
++    it = it->second < last ? std::next(it) : untouched_.erase(it);
++  }
++}
++
++template <typename Entry, size_t size>
++uint32_t ExternalEntityTable<Entry, size>::Space::FirstUntouched(
++    Segment segment) const {
++  const auto it = untouched_.find(segment.number());
++  return it == untouched_.end() ? segment.last_entry() : it->second;
++}
++
+ template <typename Entry, size_t size>
+ bool ExternalEntityTable<Entry, size>::Space::Contains(uint32_t index) {
+   base::MutexGuard guard(&mutex_);
+@@ -75,6 +100,7 @@ void ExternalEntityTable<Entry, size>::TearDownSpace(Space* space) {
+     this->FreeTableSegment(segment);
+   }
+   space->segments_.clear();
++  space->untouched_.clear();
+ }
+ 
+ template <typename Entry, size_t size>
+@@ -119,6 +145,7 @@ void ExternalEntityTable<Entry, size>::DetachSpaceFromReadOnlySegments(
+   DCHECK_EQ(space->segments_.size(), segments_used);
+   USE(segments_used);
+   space->segments_.clear();
++  space->untouched_.clear();
+ }
+ 
+ template <typename Entry, size_t size>
+@@ -224,6 +251,11 @@ bool ExternalEntityTable<Entry, size>::TryAllocateEntryFromFreelist(
+   // (e.g. if a freelist entry has been overwritten with another type of entry).
+   Entry& freelist_entry = this->at(freelist.next());
+   auto maybe_next_freelist_entry = freelist_entry.GetNextFreelistEntryIndex();
++  if (!maybe_next_freelist_entry && freelist_entry.IsNeverUsed()) {
++    // See InitializeUntouchedFreeList(). As above, this may also be an entry
++    // that was just claimed by another thread, in which case the CAS fails.
++    maybe_next_freelist_entry = freelist.next() + 1;
++  }
+   uint32_t next_freelist_entry = maybe_next_freelist_entry.value_or(0);
+   FreelistHead new_freelist(next_freelist_entry, freelist.length() - 1);
+   DCHECK_IMPLIES(new_freelist.is_empty(), new_freelist.next() == 0);
+@@ -252,21 +284,46 @@ ExternalEntityTable<Entry, size>::TryExtend(Space* space) {
+     auto next_segment_base = this->AllocateReadOnlySegment();
+     Segment next_segment = Segment::From(next_segment_base);
+     CHECK_LT(next_segment.last_entry(), kEndOfReadOnlyIndex);
+-    FreelistHead freelist = Base::InitializeFreeList(next_segment);
++    FreelistHead freelist =
++        this->read_only_segments_reused()
++            ? Base::InitializeFreeList(next_segment)
++            : InitializeUntouchedFreeList(space, next_segment);
+     Extend(space, next_segment, freelist);
+     DCHECK(!freelist.is_empty());
+     return freelist;
+   }
+ 
+-  // Allocate the new segment.
+-  auto extended = this->TryAllocateAndInitializeSegment();
+-  if (!extended) return {};
++  // Allocate the new segment. Its memory comes straight from the OS.
++  auto segment_base = this->TryAllocateSegment();
++  if (!segment_base) return {};
+ 
+-  auto [segment, freelist_head] = *extended;
++  Segment segment = Segment::From(*segment_base);
++  FreelistHead freelist_head = InitializeUntouchedFreeList(space, segment);
+   Extend(space, segment, freelist_head);
+   return freelist_head;
+ }
+ 
++template <typename Entry, size_t size>
++typename ExternalEntityTable<Entry, size>::FreelistHead
++ExternalEntityTable<Entry, size>::InitializeUntouchedFreeList(Space* space,
++                                                              Segment segment) {
++  space->mutex_.AssertHeld();
++  if constexpr (!kLazyFreelists) return Base::InitializeFreeList(segment);
++
++  DCHECK(this->at(segment.first_entry()).IsNeverUsed());
++  {
++    auto write_range = this->GetWritableRange(segment);
++    write_range.rbegin()->MakeFreelistEntry(0);
++  }
++  // The freelist was empty, so all older segments are used up. Forgetting them
++  // here matters: this segment may lie in front of them, and then the freelist
++  // head no longer tells that their entries are in use.
++  DCHECK_EQ(space->freelist_length(), 0);
++  space->untouched_.clear();
++  space->untouched_[segment.number()] = segment.first_entry();
++  return FreelistHead(segment.first_entry(), kEntriesPerSegment);
++}
++
+ template <typename Entry, size_t size>
+ void ExternalEntityTable<Entry, size>::Extend(Space* space, Segment segment,
+                                               FreelistHead freelist) {
+@@ -302,6 +359,7 @@ uint32_t ExternalEntityTable<Entry, size>::GenericSweep(Space* space,
+   // allocate entries at this point, but some of the methods we call on the
+   // space assert that the lock is held.
+   base::MutexGuard guard(&space->mutex_);
++  space->TrimUntouched();
+ 
+   // There must not be any entry allocations while the table is being swept as
+   // that would not be safe. Set the freelist to this special marker value to
+@@ -322,8 +380,19 @@ uint32_t ExternalEntityTable<Entry, size>::GenericSweep(Space* space,
+     uint32_t previous_freelist_length = current_freelist_length;
+ 
+     // Process every entry in this segment, again going top to bottom.
++    const uint32_t last_entry = segment.last_entry();
++    const uint32_t first_untouched = space->FirstUntouched(segment);
+     auto write_range = this->GetWritableRange(segment);
+     for (auto it = write_range.rbegin(); it != write_range.rend(); ++it) {
++      if (it.index() >= first_untouched && it.index() < last_entry) {
++        // Never used entries already link to each other and to the last entry.
++        if (it.index() == first_untouched) {
++          DCHECK_EQ(current_freelist_head, last_entry);
++          current_freelist_head = first_untouched;
++          current_freelist_length += last_entry - first_untouched;
++        }
++        continue;
++      }
+       if (!it->IsMarked()) {
+         it->MakeFreelistEntry(current_freelist_head);
+         current_freelist_head = it.index();
+@@ -352,6 +421,7 @@ uint32_t ExternalEntityTable<Entry, size>::GenericSweep(Space* space,
+     DCHECK_GE(segment.number(), kNumReadOnlySegments);
+     this->FreeTableSegment(segment);
+     space->segments_.erase(segment);
++    space->untouched_.erase(segment.number());
+   }
+ 
+   FreelistHead new_freelist(current_freelist_head, current_freelist_length);
+@@ -369,10 +439,13 @@ void ExternalEntityTable<Entry, size>::IterateEntriesIn(Space* space,
+   DCHECK(space->BelongsTo(this));
+ 
+   base::MutexGuard guard(&space->mutex_);
++  space->TrimUntouched();
+   for (auto segment : space->segments_) {
+-    for (uint32_t i = segment.first_entry(); i <= segment.last_entry(); i++) {
++    const uint32_t first_untouched = space->FirstUntouched(segment);
++    for (uint32_t i = segment.first_entry(); i < first_untouched; i++) {
+       callback(i);
+     }
++    callback(segment.last_entry());
+   }
+ }
+ 
+diff --git a/src/sandbox/external-entity-table.h b/src/sandbox/external-entity-table.h
+index 7b719c588910896526bc09859a9462c01c89d30e..248f17b44c7076fbad740dbb51d757e71fafd43d 100644
+--- a/src/sandbox/external-entity-table.h
++++ b/src/sandbox/external-entity-table.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SANDBOX_EXTERNAL_ENTITY_TABLE_H_
+ #define V8_SANDBOX_EXTERNAL_ENTITY_TABLE_H_
+ 
++#include <map>
+ #include <set>
+ 
+ #include "include/v8-platform.h"
+@@ -62,6 +63,10 @@ class V8_EXPORT_PRIVATE ExternalEntityTable
+   static constexpr size_t kEntrySize = Base::kEntrySize;
+   static constexpr size_t kNumReadOnlySegments = 64 * KB / kSegmentSize;
+ 
++  // Whether new segments keep never used entries zero-filled, which saves about
++  // 0.4 MB per process. See InitializeUntouchedFreeList().
++  static constexpr bool kLazyFreelists = true;
++
+   // A collection of segments in an external entity table.
+   //
+   // For the purpose of memory management, a table is partitioned into segments
+@@ -148,6 +153,23 @@ class V8_EXPORT_PRIVATE ExternalEntityTable
+     // The collection of segments belonging to this space.
+     std::set<Segment> segments_;
+ 
++    // Segments that end in entries which were never used, by segment number.
++    // The value is the first such entry; they extend up to, but do not include,
++    // the segment's last entry. Their memory is still zero-filled and must not
++    // be accessed, so that the OS does not have to provide pages for it.
++    //
++    // Allocation does not update this: as the freelist is sorted, the entries
++    // in use follow from its head (see TrimUntouched()). Guarded by |mutex_|.
++    std::map<uint32_t, uint32_t> untouched_;
++
++    // Removes the entries that have been allocated since from |untouched_|.
++    // The caller must lock the mutex.
++    void TrimUntouched();
++
++    // Returns the first never used entry of |segment|, or its last entry if
++    // there is none.
++    uint32_t FirstUntouched(Segment segment) const;
++
+     // Whether this is the internal RO space, which has special semantics:
+     // - read-only page permissions after initialization,
+     // - the space is not swept since slots are live by definition,
+@@ -194,6 +216,11 @@ class V8_EXPORT_PRIVATE ExternalEntityTable
+   // allocated segment. Fails if there is no space left.
+   std::optional<FreelistHead> TryExtend(Space* space);
+ 
++  // Creates the freelist for a zero-filled segment without touching most of it:
++  // a zero-filled entry on the freelist links to the entry following it, so
++  // only the last entry has to be written.
++  FreelistHead InitializeUntouchedFreeList(Space* space, Segment segment);
++
+   // Sweeps the given space.
+   //
+   // This will free all unmarked entries to the freelist and unmark all live
+diff --git a/src/sandbox/external-pointer-table-inl.h b/src/sandbox/external-pointer-table-inl.h
+index b9f2433b729912e31daca2f9092a9446c5a2363e..b737083a56e6718681f770b28811ed525ed705a8 100644
+--- a/src/sandbox/external-pointer-table-inl.h
++++ b/src/sandbox/external-pointer-table-inl.h
+@@ -102,6 +102,10 @@ void ExternalPointerTableEntry::MakeFreelistEntry(uint32_t next_entry_index) {
+   payload_.store(new_payload, std::memory_order_relaxed);
+ }
+ 
++bool ExternalPointerTableEntry::IsNeverUsed() const {
++  return payload_.load(std::memory_order_relaxed).IsZero();
++}
++
+ std::optional<uint32_t> ExternalPointerTableEntry::GetNextFreelistEntryIndex()
+     const {
+   auto payload = payload_.load(std::memory_order_relaxed);
+diff --git a/src/sandbox/external-pointer-table.cc b/src/sandbox/external-pointer-table.cc
+index e13ed315e47514a9560a3b172ea952bed5820008..c5f962f4438360c184dde8ce10f2e1138a533695 100644
+--- a/src/sandbox/external-pointer-table.cc
++++ b/src/sandbox/external-pointer-table.cc
+@@ -98,6 +98,7 @@ uint32_t ExternalPointerTable::EvacuateAndSweepAndCompact(Space* space,
+   base::MutexGuard guard(&space->mutex_);
+   // Same for the invalidated fields mutex.
+   base::MutexGuard invalidated_fields_guard(&space->invalidated_fields_mutex_);
++  space->TrimUntouched();
+ 
+   // There must not be any entry allocations while the table is being swept as
+   // that would not be safe. Set the freelist to this special marker value to
+@@ -121,6 +122,9 @@ uint32_t ExternalPointerTable::EvacuateAndSweepAndCompact(Space* space,
+ 
+     std::swap(from_space->segments_, from_space_segments);
+     DCHECK(from_space->segments_.empty());
++    from_space->TrimUntouched();
++    space->untouched_.merge(from_space->untouched_);
++    DCHECK(from_space->untouched_.empty());
+ 
+     CompactionResult from_space_compaction =
+         FinishCompaction(from_space, counter);
+diff --git a/src/sandbox/external-pointer-table.h b/src/sandbox/external-pointer-table.h
+index 35d14ee35d2113bd5d09b3f6a00ad3cc32544031..3dccb6214552141022dc4d7607ea4d90fa9aa4c1 100644
+--- a/src/sandbox/external-pointer-table.h
++++ b/src/sandbox/external-pointer-table.h
+@@ -83,6 +83,10 @@ struct ExternalPointerTableEntry {
+   // for efficient entry allocation, see TryAllocateEntryFromFreelist.
+   inline std::optional<uint32_t> GetNextFreelistEntryIndex() const;
+ 
++  // Whether this entry is still zero-filled. Table memory starts out that way,
++  // and no entry in use looks like this. See InitializeUntouchedFreeList().
++  inline bool IsNeverUsed() const;
++
+   // Make this entry an evacuation entry containing the address of the handle to
+   // the entry being evacuated.
+   inline void MakeEvacuationEntry(Address handle_location);
+diff --git a/src/sandbox/js-dispatch-table-inl.h b/src/sandbox/js-dispatch-table-inl.h
+index 7e95aa3ab62659716b94d759cfdeb606c5d3f080..8929b2277e8bab0e95d23795c7d482767c5d71d6 100644
+--- a/src/sandbox/js-dispatch-table-inl.h
++++ b/src/sandbox/js-dispatch-table-inl.h
+@@ -28,7 +28,7 @@ namespace internal {
+ void JSDispatchEntry::MakeJSDispatchEntry(Address object, Address entrypoint,
+                                           uint16_t parameter_count,
+                                           bool mark_as_alive) {
+-  DCHECK(IsFreelistEntry());
++  DCHECK(IsFreelistOrUninitializedEntry());
+   DCHECK_NE(entrypoint, kNullAddress);
+   DCHECK_EQ(object & kHeapObjectTag, 0);
+ #if V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
+@@ -359,6 +359,12 @@ bool JSDispatchEntry::IsFreelistOrUninitializedEntry() const {
+ #endif
+ }
+ 
++bool JSDispatchEntry::IsNeverUsed() const {
++  // The parameter count of freelist entries makes |encoded_word_| non-zero.
++  return entrypoint_.load(std::memory_order_relaxed) == kNullAddress &&
++         encoded_word_.load(std::memory_order_relaxed) == 0;
++}
++
+ std::optional<uint32_t> JSDispatchEntry::GetNextFreelistEntryIndex() const {
+ #ifdef V8_TARGET_ARCH_64_BIT
+   auto entrypoint = entrypoint_.load(std::memory_order_relaxed);
+diff --git a/src/sandbox/js-dispatch-table.h b/src/sandbox/js-dispatch-table.h
+index 207ce105e872c1a799df67f518cd7a555d6b4bac..785bcec6dbfe2db79a4b99e8ca270a746c4d41d8 100644
+--- a/src/sandbox/js-dispatch-table.h
++++ b/src/sandbox/js-dispatch-table.h
+@@ -69,6 +69,10 @@ struct JSDispatchEntry {
+   // for efficient entry allocation, see TryAllocateEntryFromFreelist.
+   inline std::optional<uint32_t> GetNextFreelistEntryIndex() const;
+ 
++  // Whether this entry is still zero-filled. Table memory starts out that way,
++  // and no entry in use looks like this. See InitializeUntouchedFreeList().
++  inline bool IsNeverUsed() const;
++
+   // Mark this entry as alive during garbage collection.
+   inline void Mark();
+ 
+diff --git a/src/sandbox/segmented-table.cc b/src/sandbox/segmented-table.cc
+index 8d31f5bb993c9e7bb9454301499856514298d3ea..18a82533aa6cb321a52ae25ae945cc1ead330521 100644
+--- a/src/sandbox/segmented-table.cc
++++ b/src/sandbox/segmented-table.cc
+@@ -146,6 +146,7 @@ SegmentedTableBase::SegmentBase SegmentedTableBase::AllocateReadOnlySegment() {
+ }
+ 
+ uint32_t SegmentedTableBase::ResetReadOnlySegments() {
++  read_only_segments_reused_ = true;
+   return std::exchange(read_only_segments_used_, 0);
+ }
+ 
+diff --git a/src/sandbox/segmented-table.h b/src/sandbox/segmented-table.h
+index c4e813fc0b284c45efcac36a1a1eac2cd3c6d14e..d5c9b9d55b05051837c5627999cdf937df767e03 100644
+--- a/src/sandbox/segmented-table.h
++++ b/src/sandbox/segmented-table.h
+@@ -98,6 +98,10 @@ class V8_EXPORT_PRIVATE SegmentedTableBase {
+   // Returns the number of read-only segments allocated and in-use.
+   uint32_t read_only_segments_used() const { return read_only_segments_used_; }
+ 
++  // Whether read-only segments were handed out before and may therefore contain
++  // old entries when they are allocated again.
++  bool read_only_segments_reused() const { return read_only_segments_reused_; }
++
+  private:
+   // Helpers to toggle the first segment's permissions between kRead (sealed)
+   // and kReadWrite (unsealed).
+@@ -115,6 +119,9 @@ class V8_EXPORT_PRIVATE SegmentedTableBase {
+   VirtualAddressSpace* vas_ = nullptr;
+   // Used to keep track of actually used RO segments.
+   uint32_t read_only_segments_used_ = 0;
++  // Lives in the padding here: the size of the table is part of the ABI, see
++  // Internals::kExternalEntityTableSize.
++  bool read_only_segments_reused_ = false;
+   // RO reservation size.
+   size_t read_only_reservation_size_ = 0;
+ };
+diff --git a/src/sandbox/tagged-payload.h b/src/sandbox/tagged-payload.h
+index 75b0158d0dea04869e9c3b3b02397db1f768ceb9..4228db2d98780603c012f937427a6351fa49e1ca 100644
+--- a/src/sandbox/tagged-payload.h
++++ b/src/sandbox/tagged-payload.h
+@@ -122,6 +122,9 @@ struct TaggedPayload {
+     return !ContainsFreelistLink() && !ContainsEvacuationEntry();
+   }
+ 
++  // Whether all bits are zero, as in table memory that was never written.
++  bool IsZero() const { return encoded_word_ == 0; }
++
+   bool operator==(TaggedPayload other) const {
+     return encoded_word_ == other.encoded_word_;
+   }
+diff --git a/src/sandbox/trusted-pointer-table-inl.h b/src/sandbox/trusted-pointer-table-inl.h
+index 3efd2970d0a645899f2f2c331800ec39d282a02d..540c45512f130eba720cacd44d25bbf641098abd 100644
+--- a/src/sandbox/trusted-pointer-table-inl.h
++++ b/src/sandbox/trusted-pointer-table-inl.h
+@@ -110,6 +110,10 @@ bool TrustedPointerTableEntry::IsFreelistEntry() const {
+   return payload.ContainsFreelistLink();
+ }
+ 
++bool TrustedPointerTableEntry::IsNeverUsed() const {
++  return payload_.load(std::memory_order_relaxed).IsZero();
++}
++
+ std::optional<uint32_t> TrustedPointerTableEntry::GetNextFreelistEntryIndex()
+     const {
+   return payload_.load(std::memory_order_relaxed).ExtractFreelistLink();
+diff --git a/src/sandbox/trusted-pointer-table.h b/src/sandbox/trusted-pointer-table.h
+index c83f9b168b77f06d456b39c041836cf1c17eec78..40fac49b7d4e4566f3fb8314b642683a2d2fafbb 100644
+--- a/src/sandbox/trusted-pointer-table.h
++++ b/src/sandbox/trusted-pointer-table.h
+@@ -81,6 +81,10 @@ struct TrustedPointerTableEntry {
+   // for efficient entry allocation, see TryAllocateEntryFromFreelist.
+   inline std::optional<uint32_t> GetNextFreelistEntryIndex() const;
+ 
++  // Whether this entry is still zero-filled. Table memory starts out that way,
++  // and no entry in use looks like this. See InitializeUntouchedFreeList().
++  inline bool IsNeverUsed() const;
++
+   // Mark this entry as alive during garbage collection.
+   inline void Mark();
+ 

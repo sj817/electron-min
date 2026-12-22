@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: blink: drop Web Audio DSP, stream adapters and HRTF data
+
+Windows WebView3 runtime source slice.
+
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -472,13 +472,10 @@
+     "audio/audio_array.h",
+     "audio/audio_bus.cc",
+     "audio/audio_bus.h",
+-    "audio/audio_callback_metric_reporter.cc",
+     "audio/audio_callback_metric_reporter.h",
+     "audio/audio_channel.cc",
+     "audio/audio_channel.h",
+-    "audio/audio_destination.cc",
+     "audio/audio_destination.h",
+-    "audio/audio_destination_uma_reporter.cc",
+     "audio/audio_destination_uma_reporter.h",
+     "audio/audio_frame_stats_accumulator.cc",
+     "audio/audio_frame_stats_accumulator.h",
+@@ -487,9 +484,7 @@
+     "audio/audio_source_provider_client.h",
+     "audio/audio_utilities.cc",
+     "audio/audio_utilities.h",
+-    "audio/biquad.cc",
+     "audio/biquad.h",
+-    "audio/cone_effect.cc",
+     "audio/cone_effect.h",
+     "audio/cpu/arm/vector_math_neon.h",
+     "audio/cpu/x86/vector_math_avx.cc",
+@@ -498,54 +493,31 @@
+     "audio/cpu/x86/vector_math_sse.cc",
+     "audio/cpu/x86/vector_math_sse.h",
+     "audio/cpu/x86/vector_math_x86.h",
+-    "audio/delay.cc",
+     "audio/delay.h",
+     "audio/denormal_disabler.h",
+-    "audio/direct_convolver.cc",
+     "audio/direct_convolver.h",
+-    "audio/distance_effect.cc",
+     "audio/distance_effect.h",
+-    "audio/down_sampler.cc",
+     "audio/down_sampler.h",
+-    "audio/dynamics_compressor.cc",
+     "audio/dynamics_compressor.h",
+-    "audio/equal_power_panner.cc",
+     "audio/equal_power_panner.h",
+-    "audio/fft_convolver.cc",
+     "audio/fft_convolver.h",
+-    "audio/fft_frame.cc",
+     "audio/fft_frame.h",
+-    "audio/hrtf_database.cc",
+     "audio/hrtf_database.h",
+-    "audio/hrtf_database_loader.cc",
+     "audio/hrtf_database_loader.h",
+-    "audio/hrtf_elevation.cc",
+     "audio/hrtf_elevation.h",
+-    "audio/hrtf_kernel.cc",
+     "audio/hrtf_kernel.h",
+-    "audio/hrtf_panner.cc",
+     "audio/hrtf_panner.h",
+-    "audio/iir_filter.cc",
+     "audio/iir_filter.h",
+     "audio/media_multi_channel_resampler.cc",
+     "audio/media_multi_channel_resampler.h",
+-    "audio/panner.cc",
+     "audio/panner.h",
+-    "audio/push_pull_fifo.cc",
+     "audio/push_pull_fifo.h",
+-    "audio/reverb.cc",
+     "audio/reverb.h",
+-    "audio/reverb_accumulation_buffer.cc",
+     "audio/reverb_accumulation_buffer.h",
+-    "audio/reverb_convolver.cc",
+     "audio/reverb_convolver.h",
+-    "audio/reverb_convolver_stage.cc",
+     "audio/reverb_convolver_stage.h",
+-    "audio/simple_fft_convolver.cc",
+     "audio/simple_fft_convolver.h",
+-    "audio/stereo_panner.cc",
+     "audio/stereo_panner.h",
+-    "audio/up_sampler.cc",
+     "audio/up_sampler.h",
+     "audio/vector_math.cc",
+     "audio/vector_math.h",
+@@ -1412,12 +1384,10 @@
+     "mediastream/media_stream_source.h",
+     "mediastream/media_stream_track_platform.cc",
+     "mediastream/media_stream_track_platform.h",
+-    "mediastream/media_stream_web_audio_source.cc",
+     "mediastream/media_stream_web_audio_source.h",
+     "mediastream/transferred_media_stream_component.cc",
+     "mediastream/transferred_media_stream_component.h",
+     "mediastream/webaudio_destination_consumer.h",
+-    "mediastream/webaudio_media_stream_source.cc",
+     "mediastream/webaudio_media_stream_source.h",
+     "mediastream/webrtc_uma_histograms.cc",
+     "mediastream/webrtc_uma_histograms.h",
+@@ -1894,7 +1864,6 @@
+   deps = [
+     ":character_property_data",
+     ":font_rust_support",
+-    ":rustfft_ffi",
+     "//base:base_static",
+     "//base/allocator:buildflags",
+     "//build:chromecast_buildflags",
+@@ -2052,13 +2021,7 @@
+ 
+   if (current_cpu == "x86" || current_cpu == "x64") {
+     deps += [ ":blink_x86_avx" ]
+-    sources += [ "audio/cpu/x86/delay_sse2.cc" ]
+     allow_circular_includes_from += [ ":blink_x86_avx" ]
+-  }
+-
+-  if (current_cpu == "arm64" || current_cpu == "arm64e" ||
+-      current_cpu == "arm") {
+-    sources += [ "audio/cpu/arm/delay_neon.cc" ]
+   }
+ 
+   if (rtc_use_h265) {
+diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc b/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
+@@ -65,7 +65,6 @@
+ #include "third_party/blink/renderer/modules/mediastream/processed_local_audio_source.h"
+ #include "third_party/blink/renderer/modules/mediastream/transferred_media_stream_track.h"
+ #include "third_party/blink/renderer/modules/mediastream/user_media_client.h"
+-#include "third_party/blink/renderer/modules/mediastream/webaudio_media_stream_audio_sink.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/heap/persistent.h"
+@@ -73,7 +72,7 @@
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_track.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_component.h"
+-#include "third_party/blink/renderer/platform/mediastream/media_stream_web_audio_source.h"
++#include "third_party/blink/renderer/platform/audio/audio_source_provider.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
+ #include "third_party/blink/renderer/platform/webrtc/peer_connection_remote_audio_source.h"
+@@ -169,28 +168,6 @@
+ 
+ bool ConstraintsHaveImageCapture(const MediaTrackConstraints* constraints) {
+   return ConstraintsSatisfyCondition(ConstraintSetHasImageCapture, constraints);
+-}
+-
+-// Caller must take the ownership of the returned |WebAudioSourceProvider|
+-// object.
+-std::unique_ptr<WebAudioSourceProvider>
+-CreateWebAudioSourceFromMediaStreamTrack(
+-    MediaStreamComponent* component,
+-    int context_sample_rate,
+-    base::TimeDelta platform_buffer_duration,
+-    uint32_t render_quantum_frames) {
+-  MediaStreamTrackPlatform* media_stream_track = component->GetPlatformTrack();
+-  if (!media_stream_track) {
+-    DLOG(ERROR) << "Native track missing for webaudio source.";
+-    return nullptr;
+-  }
+-
+-  MediaStreamSource* source = component->Source();
+-  DCHECK_EQ(source->GetType(), MediaStreamSource::kTypeAudio);
+-
+-  return std::make_unique<WebAudioMediaStreamAudioSink>(
+-      component, context_sample_rate, platform_buffer_duration,
+-      render_quantum_frames);
+ }
+ 
+ void DidCloneMediaStreamTrack(MediaStreamComponent* clone) {
+@@ -1082,10 +1059,7 @@
+     int context_sample_rate,
+     base::TimeDelta platform_buffer_duration,
+     uint32_t render_quantum_frames) {
+-  return std::make_unique<MediaStreamWebAudioSource>(
+-      CreateWebAudioSourceFromMediaStreamTrack(Component(), context_sample_rate,
+-                                               platform_buffer_duration,
+-                                               render_quantum_frames));
++  return nullptr;
+ }
+ 
+ std::optional<const MediaStreamDevice> MediaStreamTrackImpl::device() const {
+diff --git a/third_party/blink/renderer/modules/mediastream/BUILD.gn b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+--- a/third_party/blink/renderer/modules/mediastream/BUILD.gn
++++ b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+@@ -134,8 +134,6 @@
+     "web_media_player_ms_compositor.h",
+     "web_media_stream_device_observer.cc",
+     "web_media_stream_utils.cc",
+-    "webaudio_media_stream_audio_sink.cc",
+-    "webaudio_media_stream_audio_sink.h",
+   ]
+   deps = [
+     "//build:chromecast_buildflags",
+diff --git a/third_party/blink/renderer/modules/mediastream/transferred_media_stream_track.cc b/third_party/blink/renderer/modules/mediastream/transferred_media_stream_track.cc
+--- a/third_party/blink/renderer/modules/mediastream/transferred_media_stream_track.cc
++++ b/third_party/blink/renderer/modules/mediastream/transferred_media_stream_track.cc
+@@ -37,7 +37,7 @@
+ #include "third_party/blink/renderer/modules/mediastream/overconstrained_error.h"
+ #include "third_party/blink/renderer/modules/mediastream/processed_local_audio_source.h"
+ #include "third_party/blink/renderer/modules/mediastream/user_media_client.h"
+-#include "third_party/blink/renderer/modules/mediastream/webaudio_media_stream_audio_sink.h"
++#include "third_party/blink/renderer/platform/audio/audio_source_provider.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h"
+diff --git a/third_party/blink/public/BUILD.gn b/third_party/blink/public/BUILD.gn
+--- a/third_party/blink/public/BUILD.gn
++++ b/third_party/blink/public/BUILD.gn
+@@ -570,7 +570,6 @@
+     "//third_party/blink/renderer/core/html/resources/quirks.css",
+     "//third_party/blink/renderer/core/xml/DocumentXMLTreeViewer.css",
+     "//third_party/blink/renderer/core/xml/DocumentXMLTreeViewer.js",
+-    "//third_party/blink/renderer/platform/audio/resources/Composite.flac",
+   ]
+   if (!is_android) {
+     inputs += [
+diff --git a/third_party/blink/public/blink_resources.grd b/third_party/blink/public/blink_resources.grd
+--- a/third_party/blink/public/blink_resources.grd
++++ b/third_party/blink/public/blink_resources.grd
+@@ -50,7 +50,6 @@
+         <include name="IDR_LIST_PICKER_CSS" file="../renderer/core/html/forms/resources/list_picker.css" type="BINDATA" compress="brotli"/>
+         <include name="IDR_LIST_PICKER_JS" file="../renderer/core/html/forms/resources/list_picker.js" type="BINDATA" compress="brotli"/>
+       </if>
+-      <include name="IDR_AUDIO_SPATIALIZATION_COMPOSITE" file="../renderer/platform/audio/resources/Composite.flac" type="BINDATA"/>
+       <include name="IDR_UASTYLE_JSON_DOCUMENT_CSS" file="../renderer/core/css/json-document.css" type="BINDATA" compress="brotli"/>
+       <include name="IDR_PERMISSION_ICON_CAMERA_SVG" file="../renderer/core/html/resources/images/permission_icon_camera.svg" type="BINDATA" compress="brotli"/>
+       <include name="IDR_PERMISSION_ICON_INSTALL_SVG" file="../renderer/core/html/resources/images/permission_icon_install.svg" type="BINDATA" compress="brotli"/>

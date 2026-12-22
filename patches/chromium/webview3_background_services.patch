@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: content: omit background service contexts from WebView3 partitions
+
+Drop auxiliary service worker features, per-process push managers, cookie
+subscription restoration and background diagnostic hooks. Keep service
+workers, HTTP cookies, cache storage and quota cleanup for existing data.
+
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -1312,14 +1312,6 @@
+     GetServiceWorkerContext()->Shutdown();
+   }
+ 
+-  if (GetBackgroundSyncContext()) {
+-    GetBackgroundSyncContext()->Shutdown();
+-  }
+-
+-  if (GetBackgroundFetchContext()) {
+-    GetBackgroundFetchContext()->Shutdown();
+-  }
+-
+   if (GetGeneratedCodeCacheContext()) {
+     GetGeneratedCodeCacheContext()->Shutdown();
+   }
+@@ -1340,10 +1332,6 @@
+   // this object is destroyed. Shut them down now to avoid dangling pointers.
+   if (GetFileSystemAccessManager()) {
+     GetFileSystemAccessManager()->Shutdown();
+-  }
+-
+-  if (GetContentIndexContext()) {
+-    GetContentIndexContext()->Shutdown();
+   }
+ 
+   if (GetPlatformNotificationContext()) {
+@@ -1537,9 +1525,6 @@
+   shared_worker_service_ =
+       std::make_unique<SharedWorkerServiceImpl>(this, service_worker_context_);
+ 
+-  push_messaging_context_ = std::make_unique<PushMessagingContext>(
+-      browser_context_, service_worker_context_);
+-
+   host_zoom_level_context_.reset(new HostZoomLevelContext(
+       browser_context_->CreateZoomLevelDelegate(partition_path_)));
+ 
+@@ -1547,24 +1532,7 @@
+       path, browser_context_, service_worker_context_);
+   platform_notification_context_->Initialize();
+ 
+-  devtools_background_services_context_ =
+-      std::make_unique<DevToolsBackgroundServicesContextImpl>(
+-          browser_context_, service_worker_context_);
+-
+-  content_index_context_ = base::MakeRefCounted<ContentIndexContextImpl>(
+-      browser_context_, service_worker_context_);
+-
+-  background_fetch_context_ = base::MakeRefCounted<BackgroundFetchContext>(
+-      weak_factory_.GetWeakPtr(), service_worker_context_, quota_manager_proxy,
+-      *devtools_background_services_context_.get());
+-
+-  background_sync_context_ = base::MakeRefCounted<BackgroundSyncContextImpl>();
+-  background_sync_context_->Init(service_worker_context_,
+-                                 *devtools_background_services_context_.get());
+-
+-  payment_app_context_ = new PaymentAppContextImpl();
+-  payment_app_context_->Init(service_worker_context_);
+-
++  // WebView3 keeps service workers without auxiliary background services.
+   broadcast_channel_service_ = std::make_unique<BroadcastChannelService>();
+ 
+   bluetooth_allowed_devices_map_ =
+@@ -1596,13 +1564,6 @@
+         std::make_unique<KeepAliveURLLoaderService>(this);
+   }
+ 
+-  cookie_store_manager_ =
+-      std::make_unique<CookieStoreManager>(service_worker_context_);
+-  // Unit tests use the LoadAllSubscriptions() callback to crash early if
+-  // restoring the CookieManagerStore's state from ServiceWorkerStorage fails.
+-  // Production and browser tests rely on CookieStoreManager's well-defined
+-  // behavior when restoring the state fails.
+-  cookie_store_manager_->LoadAllSubscriptions(base::DoNothing());
+   base::UmaHistogramTimes(
+       "Storage.StoragePartition.InitializeDuration.ServiceWorkerContext",
+       step_timer.Elapsed());
+@@ -1800,7 +1761,7 @@
+ 
+ BackgroundSyncContextImpl* StoragePartitionImpl::GetBackgroundSyncContext() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return background_sync_context_.get();
++  return nullptr;
+ }
+ 
+ storage::FileSystemContext* StoragePartitionImpl::GetFileSystemContext() {
+@@ -1887,12 +1848,12 @@
+ 
+ BackgroundFetchContext* StoragePartitionImpl::GetBackgroundFetchContext() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return background_fetch_context_.get();
++  return nullptr;
+ }
+ 
+ PaymentAppContextImpl* StoragePartitionImpl::GetPaymentAppContext() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return payment_app_context_.get();
++  return nullptr;
+ }
+ 
+ BroadcastChannelService* StoragePartitionImpl::GetBroadcastChannelService() {
+@@ -1930,7 +1891,7 @@
+ 
+ CookieStoreManager* StoragePartitionImpl::GetCookieStoreManager() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return cookie_store_manager_.get();
++  return nullptr;
+ }
+ 
+ BucketManager* StoragePartitionImpl::GetBucketManager() {
+@@ -1965,7 +1926,7 @@
+ DevToolsBackgroundServicesContext*
+ StoragePartitionImpl::GetDevToolsBackgroundServicesContext() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return devtools_background_services_context_.get();
++  return nullptr;
+ }
+ 
+ FileSystemAccessManagerImpl*
+@@ -2019,7 +1980,7 @@
+ 
+ ContentIndexContextImpl* StoragePartitionImpl::GetContentIndexContext() {
+   CHECK(initialized_, base::NotFatalUntil::M159);
+-  return content_index_context_.get();
++  return nullptr;
+ }
+ 
+ leveldb_proto::ProtoDatabaseProvider*
+@@ -3622,19 +3583,10 @@
+ }
+ 
+ void StoragePartitionImpl::ShutdownBackgroundSyncContextForTesting() {
+-  CHECK(initialized_, base::NotFatalUntil::M159);
+-  if (GetBackgroundSyncContext()) {
+-    GetBackgroundSyncContext()->Shutdown();
+-  }
+ }
+ 
+ void StoragePartitionImpl::OverrideBackgroundSyncContextForTesting(
+     BackgroundSyncContextImpl* background_sync_context) {
+-  CHECK(initialized_, base::NotFatalUntil::M159);
+-  CHECK(!GetBackgroundSyncContext() ||
+-            !GetBackgroundSyncContext()->background_sync_manager(),
+-        base::NotFatalUntil::M159);
+-  background_sync_context_ = background_sync_context;
+ }
+ 
+ void StoragePartitionImpl::OverrideSharedWorkerServiceForTesting(
+diff --git a/content/browser/storage_partition_impl.h b/content/browser/storage_partition_impl.h
+--- a/content/browser/storage_partition_impl.h
++++ b/content/browser/storage_partition_impl.h
+@@ -831,14 +831,10 @@
+   scoped_refptr<ServiceWorkerContextWrapper> service_worker_context_;
+   std::unique_ptr<DedicatedWorkerServiceImpl> dedicated_worker_service_;
+   std::unique_ptr<SharedWorkerServiceImpl> shared_worker_service_;
+-  std::unique_ptr<PushMessagingContext> push_messaging_context_;
+   scoped_refptr<storage::SpecialStoragePolicy> special_storage_policy_;
+   std::unique_ptr<HostZoomLevelContext, BrowserThread::DeleteOnUIThread>
+       host_zoom_level_context_;
+   scoped_refptr<PlatformNotificationContextImpl> platform_notification_context_;
+-  scoped_refptr<BackgroundFetchContext> background_fetch_context_;
+-  scoped_refptr<BackgroundSyncContextImpl> background_sync_context_;
+-  scoped_refptr<PaymentAppContextImpl> payment_app_context_;
+   std::unique_ptr<BroadcastChannelService> broadcast_channel_service_;
+   std::unique_ptr<BluetoothAllowedDevicesMap> bluetooth_allowed_devices_map_;
+   scoped_refptr<BlobRegistryWrapper> blob_registry_;
+@@ -846,15 +842,11 @@
+   std::unique_ptr<SubresourceProxyingURLLoaderService>
+       subresource_proxying_url_loader_service_;
+   std::unique_ptr<KeepAliveURLLoaderService> keep_alive_url_loader_service_;
+-  std::unique_ptr<CookieStoreManager> cookie_store_manager_;
+   std::unique_ptr<BucketManager> bucket_manager_;
+   scoped_refptr<GeneratedCodeCacheContext> generated_code_cache_context_;
+-  std::unique_ptr<DevToolsBackgroundServicesContextImpl>
+-      devtools_background_services_context_;
+   scoped_refptr<FileSystemAccessManagerImpl> file_system_access_manager_;
+   std::unique_ptr<leveldb_proto::ProtoDatabaseProvider>
+       proto_database_provider_;
+-  scoped_refptr<ContentIndexContextImpl> content_index_context_;
+   std::unique_ptr<FontAccessManager> font_access_manager_;
+ #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+   std::unique_ptr<CdmStorageManager> cdm_storage_manager_;
+diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/storage_partition_impl_map.cc
+--- a/content/browser/storage_partition_impl_map.cc
++++ b/content/browser/storage_partition_impl_map.cc
+@@ -357,10 +357,6 @@
+   partitions_[partition_config] = std::move(partition_ptr);
+   partition->Initialize(fallback_for_blob_urls);
+ 
+-  // Arm the serviceworker cookie change observation API.
+-  partition->GetCookieStoreManager()->ListenToCookieChanges(
+-      partition->GetNetworkContext(), base::DoNothing());
+-
+   PostCreateInitialization(partition, partition_config.in_memory());
+ 
+   return partition;
+@@ -461,8 +457,6 @@
+             [](const base::FilePath& dir) { base::DeletePathRecursively(dir); },
+             partition->GetPath().Append(kWebSQLDirname)));
+   }
+-
+-  partition->GetBackgroundFetchContext()->Initialize();
+ }
+ 
+ }  // namespace content
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -1828,15 +1828,6 @@
+   // Initialize |child_process_activity_time_| to a reasonable value.
+   mark_child_process_activity_time();
+ 
+-  // This instance of PushMessagingManager is only used from clients
+-  // bound to service workers (i.e. PushProvider), since frame-bound
+-  // clients will rely on BrowserInterfaceBroker instead. Therefore,
+-  // pass an invalid frame ID here.
+-  push_messaging_manager_ = std::make_unique<PushMessagingManager>(
+-      *this,
+-      /* render_frame_id= */ ChildProcessHost::kInvalidUniqueID,
+-      base::WrapRefCounted(storage_partition_impl_->GetServiceWorkerContext()));
+-
+   InitializeChannelProxy();
+ 
+   const content::ChildProcessId id = GetID();
+@@ -2626,8 +2617,6 @@
+ void RenderProcessHostImpl::CreatePaymentManagerForOrigin(
+     const url::Origin& origin,
+     mojo::PendingReceiver<payments::mojom::PaymentManager> receiver) {
+-  storage_partition_impl_->GetPaymentAppContext()
+-      ->CreatePaymentManagerForOrigin(origin, std::move(receiver));
+ }
+ 
+ void RenderProcessHostImpl::CreateNotificationService(
+@@ -2953,26 +2942,17 @@
+     const blink::StorageKey& storage_key,
+     mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>
+         receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
+-  storage_partition_impl_->GetBackgroundSyncContext()->CreateOneShotSyncService(
+-      storage_key, this, std::move(receiver));
+ }
+ 
+ void RenderProcessHostImpl::CreatePeriodicSyncService(
+     const blink::StorageKey& storage_key,
+     mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>
+         receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
+-  storage_partition_impl_->GetBackgroundSyncContext()
+-      ->CreatePeriodicSyncService(storage_key, this, std::move(receiver));
+ }
+ 
+ void RenderProcessHostImpl::BindPushMessaging(
+     const blink::StorageKey& storage_key,
+     mojo::PendingReceiver<blink::mojom::PushMessaging> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
+-  push_messaging_manager_->AddPushMessagingReceiver(std::move(receiver),
+-                                                    storage_key);
+ }
+ 
+ #if BUILDFLAG(IS_P2P_ENABLED)
+diff --git a/content/browser/renderer_host/render_process_host_impl.h b/content/browser/renderer_host/render_process_host_impl.h
+--- a/content/browser/renderer_host/render_process_host_impl.h
++++ b/content/browser/renderer_host/render_process_host_impl.h
+@@ -168,7 +168,6 @@
+ class PermissionServiceContext;
+ class PluginRegistryImpl;
+ class ProcessLock;
+-class PushMessagingManager;
+ class RenderProcessHostCreationObserver;
+ class RenderProcessHostFactory;
+ class RenderProcessHostPriorityClients;
+@@ -1659,7 +1658,6 @@
+   std::unique_ptr<FileSystemManagerImpl, BrowserThread::DeleteOnIOThread>
+       file_system_manager_impl_;
+   std::unique_ptr<viz::GpuClient> gpu_client_;
+-  std::unique_ptr<PushMessagingManager> push_messaging_manager_;
+ #if BUILDFLAG(ENABLE_OOP_VIDEO_DECODER)
+   std::unique_ptr<viz::GpuClient, base::OnTaskRunnerDeleter>
+       oop_video_decoder_gpu_client_{nullptr,
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -16223,8 +16223,6 @@
+ 
+ void RenderFrameHostImpl::GetPushMessaging(
+     mojo::PendingReceiver<blink::mojom::PushMessaging> receiver) {
+-  PushMessagingManager::GetOrCreateForCurrentDocument(this)
+-      ->AddPushMessagingReceiver(std::move(receiver), GetStorageKey());
+ }
+ 
+ bool IsInitialSynchronousAboutBlankCommit(const GURL& url,
+diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b/content/browser/background_fetch/background_fetch_service_impl.cc
+--- a/content/browser/background_fetch/background_fetch_service_impl.cc
++++ b/content/browser/background_fetch/background_fetch_service_impl.cc
+@@ -41,74 +41,12 @@
+     const net::NetworkIsolationKey& network_isolation_key,
+     const ServiceWorkerVersionBaseInfo& info,
+     mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
+-  // TODO(rayankans): Remove `network_isolation_key` parameter since it's no
+-  // longer used.
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M158);
+-  RenderProcessHost* render_process_host =
+-      RenderProcessHost::FromID(info.process_id);
+-
+-  if (!render_process_host)
+-    return;
+-
+-  auto* partition = static_cast<StoragePartitionImpl*>(
+-      render_process_host->GetStoragePartition());
+-  scoped_refptr<BackgroundFetchContext> context =
+-      WrapRefCounted(partition->GetBackgroundFetchContext());
+-
+-  // The renderer should have checked and disallowed the request for fenced
+-  // frames and thrown an exception in blink::BackgroundFetchManager. Ignore the
+-  // request and mark it as bad if the renderer side check didn't happen for
+-  // some reason.
+-  scoped_refptr<ServiceWorkerRegistration> registration =
+-      partition->GetServiceWorkerContext()->GetLiveRegistration(
+-          info.registration_id);
+-  if (registration && registration->ancestor_frame_type() ==
+-                          blink::mojom::AncestorFrameType::kFencedFrame) {
+-    bad_message::ReceivedBadMessage(
+-        render_process_host, bad_message::BFSI_CREATE_FOR_WORKER_FENCED_FRAME);
+-    return;
+-  }
+-
+-  mojo::MakeSelfOwnedReceiver(std::make_unique<BackgroundFetchServiceImpl>(
+-                                  std::move(context), info.storage_key,
+-                                  info.storage_key.ToPartialNetIsolationInfo(),
+-                                  render_process_host, /*rfh=*/nullptr),
+-                              std::move(receiver));
+ }
+ 
+ // static
+ void BackgroundFetchServiceImpl::CreateForFrame(
+     RenderFrameHost* render_frame_host,
+     mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M158);
+-  CHECK(render_frame_host, base::NotFatalUntil::M158);
+-
+-  if (render_frame_host->IsNestedWithinFencedFrame()) {
+-    // The renderer should have checked and disallowed the request for fenced
+-    // frames and throw exception in blink::BackgroundFetchManager. Ignore the
+-    // request and mark it as bad if it didn't happen for some reason.
+-    // TODO(crbug.com/40205566) Follow-up on this line depending on the
+-    // conclusion at
+-    // https://groups.google.com/a/chromium.org/g/navigation-dev/c/BZLlGsL2-64
+-    bad_message::ReceivedBadMessage(
+-        render_frame_host->GetProcess(),
+-        bad_message::BFSI_CREATE_FOR_FRAME_FENCED_FRAME);
+-    return;
+-  }
+-
+-  auto* rfhi = static_cast<RenderFrameHostImpl*>(render_frame_host);
+-  RenderProcessHost* render_process_host = rfhi->GetProcess();
+-  CHECK(render_process_host, base::NotFatalUntil::M158);
+-
+-  scoped_refptr<BackgroundFetchContext> context =
+-      WrapRefCounted(static_cast<StoragePartitionImpl*>(
+-                         render_process_host->GetStoragePartition())
+-                         ->GetBackgroundFetchContext());
+-  mojo::MakeSelfOwnedReceiver(
+-      std::make_unique<BackgroundFetchServiceImpl>(
+-          std::move(context), rfhi->GetStorageKey(),
+-          rfhi->GetIsolationInfoForSubresources(), rfhi->GetProcess(), rfhi),
+-      std::move(receiver));
+ }
+ 
+ BackgroundFetchServiceImpl::BackgroundFetchServiceImpl(
+diff --git a/content/browser/content_index/content_index_service_impl.cc b/content/browser/content_index/content_index_service_impl.cc
+--- a/content/browser/content_index/content_index_service_impl.cc
++++ b/content/browser/content_index/content_index_service_impl.cc
+@@ -25,58 +25,12 @@
+ void ContentIndexServiceImpl::CreateForFrame(
+     RenderFrameHost* render_frame_host,
+     mojo::PendingReceiver<blink::mojom::ContentIndexService> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+-
+-  RenderProcessHost* render_process_host = render_frame_host->GetProcess();
+-  CHECK(render_process_host, base::NotFatalUntil::M160);
+-
+-  if (render_frame_host->IsNestedWithinFencedFrame()) {
+-    mojo::ReportBadMessage(
+-        "Content Index API is not allowed in a fenced frame");
+-    return;
+-  }
+-
+-  auto* storage_partition = static_cast<StoragePartitionImpl*>(
+-      render_process_host->GetStoragePartition());
+-
+-  mojo::MakeSelfOwnedReceiver(
+-      std::make_unique<ContentIndexServiceImpl>(
+-          render_frame_host->GetLastCommittedOrigin(),
+-          storage_partition->GetContentIndexContext(),
+-          render_frame_host->GetParentOrOuterDocument() == nullptr),
+-      std::move(receiver));
+ }
+ 
+ // static
+ void ContentIndexServiceImpl::CreateForWorker(
+     const ServiceWorkerVersionBaseInfo& info,
+     mojo::PendingReceiver<blink::mojom::ContentIndexService> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+-
+-  RenderProcessHost* render_process_host =
+-      RenderProcessHost::FromID(info.process_id);
+-
+-  if (!render_process_host)
+-    return;
+-
+-  auto* storage_partition = static_cast<StoragePartitionImpl*>(
+-      render_process_host->GetStoragePartition());
+-
+-  scoped_refptr<ServiceWorkerRegistration> registration =
+-      storage_partition->GetServiceWorkerContext()->GetLiveRegistration(
+-          info.registration_id);
+-  if (registration && registration->ancestor_frame_type() ==
+-                          blink::mojom::AncestorFrameType::kFencedFrame) {
+-    mojo::ReportBadMessage(
+-        "Content Index API is not allowed in a fenced frame");
+-    return;
+-  }
+-
+-  mojo::MakeSelfOwnedReceiver(std::make_unique<ContentIndexServiceImpl>(
+-                                  info.storage_key.origin(),
+-                                  storage_partition->GetContentIndexContext(),
+-                                  info.storage_key.IsFirstPartyContext()),
+-                              std::move(receiver));
+ }
+ 
+ ContentIndexServiceImpl::ContentIndexServiceImpl(
+diff --git a/content/browser/cookie_store/cookie_store_manager.cc b/content/browser/cookie_store/cookie_store_manager.cc
+--- a/content/browser/cookie_store/cookie_store_manager.cc
++++ b/content/browser/cookie_store/cookie_store_manager.cc
+@@ -726,34 +726,12 @@
+ void CookieStoreManager::BindReceiverForFrame(
+     RenderFrameHost* render_frame_host,
+     mojo::PendingReceiver<blink::mojom::CookieStore> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-  CHECK(render_frame_host, base::NotFatalUntil::M159);
+-  RenderProcessHost* render_process_host = render_frame_host->GetProcess();
+-  CHECK(render_process_host, base::NotFatalUntil::M159);
+-
+-  StoragePartitionImpl* storage_partition = static_cast<StoragePartitionImpl*>(
+-      render_process_host->GetStoragePartition());
+-
+-  RenderFrameHostImpl* render_frame_host_impl =
+-      static_cast<RenderFrameHostImpl*>(render_frame_host);
+-  storage_partition->GetCookieStoreManager()->BindReceiver(
+-      std::move(receiver), render_frame_host_impl->GetStorageKey());
+ }
+ 
+ // static
+ void CookieStoreManager::BindReceiverForWorker(
+     const ServiceWorkerVersionBaseInfo& info,
+     mojo::PendingReceiver<blink::mojom::CookieStore> receiver) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-  RenderProcessHost* render_process_host =
+-      RenderProcessHost::FromID(info.process_id);
+-  if (render_process_host == nullptr)
+-    return;
+-
+-  StoragePartitionImpl* storage_partition = static_cast<StoragePartitionImpl*>(
+-      render_process_host->GetStoragePartition());
+-  storage_partition->GetCookieStoreManager()->BindReceiver(std::move(receiver),
+-                                                           info.storage_key);
+ }
+ 
+ void CookieStoreManager::DispatchChangeEvent(
+diff --git a/content/browser/background_sync/background_sync_launcher.cc b/content/browser/background_sync/background_sync_launcher.cc
+--- a/content/browser/background_sync/background_sync_launcher.cc
++++ b/content/browser/background_sync/background_sync_launcher.cc
+@@ -75,7 +75,10 @@
+       [&](StoragePartition* storage_partition) {
+         BackgroundSyncContext* sync_context =
+             storage_partition->GetBackgroundSyncContext();
+-        CHECK(sync_context, base::NotFatalUntil::M159);
++        if (!sync_context) {
++          done_closure.Run();
++          return;
++        }
+         sync_context->FireBackgroundSyncEvents(sync_type, done_closure);
+       });
+ }
+@@ -126,7 +129,8 @@
+   BackgroundSyncContextImpl* sync_context =
+       static_cast<BackgroundSyncContextImpl*>(
+           storage_partition->GetBackgroundSyncContext());
+-  CHECK(sync_context, base::NotFatalUntil::M159);
++  if (!sync_context)
++    return;
+ 
+   base::TimeDelta wakeup_delta = sync_context->GetSoonestWakeupDelta(
+       sync_type, last_browser_wakeup_for_periodic_sync_);
+diff --git a/content/browser/devtools/protocol/network_handler.cc b/content/browser/devtools/protocol/network_handler.cc
+--- a/content/browser/devtools/protocol/network_handler.cc
++++ b/content/browser/devtools/protocol/network_handler.cc
+@@ -1309,6 +1309,8 @@
+         static_cast<ServiceWorkerDevToolsAgentHost*>(host.get());
+     scoped_refptr<BackgroundSyncContextImpl> sync_context =
+         storage_partition_->GetBackgroundSyncContext();
++    if (!sync_context)
++      return;
+     if (offline) {
+       auto* swcontext = static_cast<ServiceWorkerContextWrapper*>(
+           storage_partition_->GetServiceWorkerContext());
+diff --git a/content/browser/devtools/protocol/service_worker_handler.cc b/content/browser/devtools/protocol/service_worker_handler.cc
+--- a/content/browser/devtools/protocol/service_worker_handler.cc
++++ b/content/browser/devtools/protocol/service_worker_handler.cc
+@@ -437,6 +437,8 @@
+ 
+   scoped_refptr<BackgroundSyncContextImpl> sync_context =
+       base::WrapRefCounted(storage_partition_->GetBackgroundSyncContext());
++  if (!sync_context)
++    return CreateContextErrorResponse();
+ 
+   context_->FindReadyRegistrationForId(
+       id,
+@@ -462,6 +464,8 @@
+ 
+   scoped_refptr<BackgroundSyncContextImpl> sync_context =
+       base::WrapRefCounted(storage_partition_->GetBackgroundSyncContext());
++  if (!sync_context)
++    return CreateContextErrorResponse();
+ 
+   context_->FindReadyRegistrationForId(
+       id,
+diff --git a/content/browser/devtools/protocol/background_service_handler.cc b/content/browser/devtools/protocol/background_service_handler.cc
+--- a/content/browser/devtools/protocol/background_service_handler.cc
++++ b/content/browser/devtools/protocol/background_service_handler.cc
+@@ -115,18 +115,8 @@
+ 
+ void BackgroundServiceHandler::SetRenderer(int process_host_id,
+                                            RenderFrameHostImpl* frame_host) {
+-  RenderProcessHost* process_host = RenderProcessHost::FromID(process_host_id);
+-  if (!process_host) {
+-    SetDevToolsContext(nullptr);
+-    enabled_services_.clear();
+-    return;
+-  }
+-
+-  auto* storage_partition =
+-      static_cast<StoragePartitionImpl*>(process_host->GetStoragePartition());
+-
+-  SetDevToolsContext(storage_partition->GetDevToolsBackgroundServicesContext());
+-  CHECK(devtools_context_, base::NotFatalUntil::M159);
++  SetDevToolsContext(nullptr);
++  enabled_services_.clear();
+ }
+ 
+ void BackgroundServiceHandler::SetDevToolsContext(
+diff --git a/content/browser/devtools/render_frame_devtools_agent_host.cc b/content/browser/devtools/render_frame_devtools_agent_host.cc
+--- a/content/browser/devtools/render_frame_devtools_agent_host.cc
++++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
+@@ -432,7 +432,6 @@
+   }
+ 
+   session->CreateAndAddHandler<protocol::AuditsHandler>();
+-  session->CreateAndAddHandler<protocol::BackgroundServiceHandler>();
+   auto* browser_handler =
+       session->CreateAndAddHandler<protocol::BrowserHandler>(
+           session->GetClient()->MayWriteLocalFiles());
+diff --git a/content/browser/payments/installed_payment_apps_finder_impl.cc b/content/browser/payments/installed_payment_apps_finder_impl.cc
+--- a/content/browser/payments/installed_payment_apps_finder_impl.cc
++++ b/content/browser/payments/installed_payment_apps_finder_impl.cc
+@@ -56,16 +56,7 @@
+ 
+ void InstalledPaymentAppsFinderImpl::GetAllPaymentApps(
+     GetAllPaymentAppsCallback callback) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-
+-  StoragePartitionImpl* partition = static_cast<StoragePartitionImpl*>(
+-      browser_context_->GetDefaultStoragePartition());
+-  scoped_refptr<PaymentAppContextImpl> payment_app_context =
+-      partition->GetPaymentAppContext();
+-  payment_app_context->payment_app_database()->ReadAllPaymentApps(
+-      base::BindOnce(
+-          &InstalledPaymentAppsFinderImpl::CheckPermissionForPaymentApps,
+-          weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
++  std::move(callback).Run(PaymentApps{});
+ }
+ 
+ void InstalledPaymentAppsFinderImpl::CheckPermissionForPaymentApps(
+diff --git a/content/browser/payments/payment_app_installer.cc b/content/browser/payments/payment_app_installer.cc
+--- a/content/browser/payments/payment_app_installer.cc
++++ b/content/browser/payments/payment_app_installer.cc
+@@ -188,6 +188,10 @@
+         web_contents_->GetBrowserContext()->GetDefaultStoragePartition());
+     scoped_refptr<PaymentAppContextImpl> payment_app_context =
+         partition->GetPaymentAppContext();
++    if (!payment_app_context) {
++      FinishInstallation(false);
++      return;
++    }
+ 
+     payment_app_context->payment_app_database()
+         ->SetPaymentAppInfoForRegisteredServiceWorker(
+diff --git a/content/browser/payments/payment_app_provider_impl.cc b/content/browser/payments/payment_app_provider_impl.cc
+--- a/content/browser/payments/payment_app_provider_impl.cc
++++ b/content/browser/payments/payment_app_provider_impl.cc
+@@ -204,16 +204,7 @@
+     const std::string& method_name,
+     const SupportedDelegations& supported_delegations,
+     PaymentAppProvider::UpdatePaymentAppMetadataCallback callback) {
+-  StoragePartitionImpl* partition = static_cast<StoragePartitionImpl*>(
+-      payment_request_web_contents_->GetBrowserContext()
+-          ->GetDefaultStoragePartition());
+-  scoped_refptr<PaymentAppContextImpl> payment_app_context =
+-      partition->GetPaymentAppContext();
+-
+-  payment_app_context->payment_app_database()
+-      ->SetPaymentAppInfoForRegisteredServiceWorker(
+-          registration_id, instrument_key, name, string_encoded_icon,
+-          method_name, supported_delegations, std::move(callback));
++  std::move(callback).Run(PaymentHandlerStatus::STORAGE_OPERATION_FAILED);
+ }
+ 
+ void PaymentAppProviderImpl::CanMakePayment(
+@@ -359,22 +350,7 @@
+ 
+ DevToolsBackgroundServicesContextImpl* PaymentAppProviderImpl::GetDevTools(
+     const url::Origin& sw_origin) {
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+-  CHECK(payment_request_web_contents_, base::NotFatalUntil::M160);
+-  auto* storage_partition =
+-      payment_request_web_contents_->GetBrowserContext()
+-          ->GetStoragePartitionForUrl(sw_origin.GetURL(),
+-                                      /*can_create=*/true);
+-  if (!storage_partition)
+-    return nullptr;
+-
+-  DevToolsBackgroundServicesContextImpl* dev_tools =
+-      static_cast<DevToolsBackgroundServicesContextImpl*>(
+-          storage_partition->GetDevToolsBackgroundServicesContext());
+-  return dev_tools && dev_tools->IsRecording(
+-                          DevToolsBackgroundService::kPaymentHandler)
+-             ? dev_tools
+-             : nullptr;
++  return nullptr;
+ }
+ 
+ void PaymentAppProviderImpl::StartServiceWorkerForDispatch(
+diff --git a/content/browser/notifications/devtools_event_logging.cc b/content/browser/notifications/devtools_event_logging.cc
+--- a/content/browser/notifications/devtools_event_logging.cc
++++ b/content/browser/notifications/devtools_event_logging.cc
+@@ -33,18 +33,7 @@
+ DevToolsBackgroundServicesContext* GetDevToolsContext(
+     BrowserContext* browser_context,
+     const GURL& origin) {
+-  auto* storage_partition = browser_context->GetStoragePartitionForUrl(origin);
+-  if (!storage_partition)
+-    return nullptr;
+-
+-  auto* devtools_context =
+-      storage_partition->GetDevToolsBackgroundServicesContext();
+-  if (!devtools_context || !devtools_context->IsRecording(
+-                               DevToolsBackgroundService::kNotifications)) {
+-    return nullptr;
+-  }
+-
+-  return devtools_context;
++  return nullptr;
+ }
+ 
+ DevToolsCallback GetDevToolsCallback(BrowserContext* browser_context,
+diff --git a/content/browser/push_messaging/push_messaging_router.cc b/content/browser/push_messaging/push_messaging_router.cc
+--- a/content/browser/push_messaging/push_messaging_router.cc
++++ b/content/browser/push_messaging/push_messaging_router.cc
+@@ -34,13 +34,7 @@
+ 
+ DevToolsBackgroundServicesContextImpl* GetDevTools(
+     const ServiceWorkerContextWrapper& service_worker_context) {
+-  auto* storage_partition = service_worker_context.storage_partition();
+-  // `storage_partition` will be null of the associated profile was deleted,
+-  // which can happen if the last browser window for that profile was closed.
+-  return storage_partition
+-             ? static_cast<DevToolsBackgroundServicesContextImpl*>(
+-                   storage_partition->GetDevToolsBackgroundServicesContext())
+-             : nullptr;
++  return nullptr;
+ }
+ 
+ void RunPushEventCallback(

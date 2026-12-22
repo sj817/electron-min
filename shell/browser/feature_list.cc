@@ -52,16 +52,31 @@ void InitializeFeatureList() {
   // so Electron warms one spare itself (for the first sandboxed window) rather
   // than letting content keep one alive at all times; apps that open many
   // windows can opt back into that with --enable-features.
-  if (!std::ranges::any_of(
-          base::FeatureList::SplitFeatureListString(enable_features),
-          [](std::string_view entry) {
-            std::string name, study, group, params;
-            return base::FeatureList::ParseEnableFeatureString(
-                       entry, &name, &study, &group, &params) &&
-                   name == features::kSpareRendererForSitePerProcess.name;
-          })) {
-    disable_features +=
-        std::string(",") + features::kSpareRendererForSitePerProcess.name;
+  //
+  // WebView3: these open a database at startup, used or not. Apps can turn them
+  // back on with --enable-features.
+  // - Bounce tracking mitigations delete site data of cross-site trackers
+  //   behind the app's back.
+  // - The declarative performance observer is an origin trial for reporting
+  //   page load failures.
+  // - Compression dictionaries only make some downloads smaller; servers fall
+  //   back to ordinary compression.
+  for (const std::string_view feature :
+       {std::string_view(features::kSpareRendererForSitePerProcess.name),
+        std::string_view(features::kBtm.name),
+        std::string_view(
+            network::features::kCompressionDictionaryTransport.name),
+        std::string_view("DeclarativePerformanceObserver")}) {
+    if (!std::ranges::any_of(
+            base::FeatureList::SplitFeatureListString(enable_features),
+            [feature](std::string_view entry) {
+              std::string name, study, group, params;
+              return base::FeatureList::ParseEnableFeatureString(
+                         entry, &name, &study, &group, &params) &&
+                     name == feature;
+            })) {
+      disable_features.append(",").append(feature);
+    }
   }
   disable_features +=
       // See https://chromium-review.googlesource.com/c/chromium/src/+/6487926
@@ -91,6 +106,10 @@ void InitializeFeatureList() {
       std::string(",") +
       views::features::kAllowWindowCaptureExclusionInRemoteSessions.name;
 #endif
+
+  // Behind webContents.discard() and webPreferences.discardWhenHidden, which
+  // free a hidden page's renderer. Does nothing until one of them asks for it.
+  enable_features += std::string(",") + features::kWebContentsDiscard.name;
 
 #if BUILDFLAG(ENABLE_PDF_VIEWER)
   // Enable window.showSaveFilePicker api for saving pdf files.

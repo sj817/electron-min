@@ -26,6 +26,10 @@ bool IsPrintingEnabled() {
   return BUILDFLAG(ENABLE_PRINTING);
 }
 
+bool IsContentTracingEnabled() {
+  return !BUILDFLAG(WEBVIEW3_CORE);
+}
+
 bool IsPromptAPIEnabled() {
   return BUILDFLAG(ENABLE_PROMPT_API);
 }
@@ -52,6 +56,7 @@ void Initialize(v8::Local<v8::Object> exports,
   dict.SetMethod<&IsPDFViewerEnabled>("isPDFViewerEnabled");
   dict.SetMethod<&IsExtensionsEnabled>("isExtensionsEnabled");
   dict.SetMethod<&IsPrintingEnabled>("isPrintingEnabled");
+  dict.SetMethod<&IsContentTracingEnabled>("isContentTracingEnabled");
   dict.SetMethod<&IsPromptAPIEnabled>("isPromptAPIEnabled");
   dict.SetMethod<&IsComponentBuild>("isComponentBuild");
   dict.SetMethod<&IsRunAsNodeEnabled>("isRunAsNodeEnabled");

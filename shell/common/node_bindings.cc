@@ -63,10 +63,16 @@
 #include "shell/common/v8_oom_diagnostics.h"
 #endif
 
+#if BUILDFLAG(WEBVIEW3_CORE)
+#define ELECTRON_TRACING_BINDINGS(V)
+#else
+#define ELECTRON_TRACING_BINDINGS(V) V(electron_browser_content_tracing)
+#endif
+
 #define ELECTRON_BROWSER_BINDINGS(V)      \
   V(electron_browser_app)                 \
   V(electron_browser_auto_updater)        \
-  V(electron_browser_content_tracing)     \
+  ELECTRON_TRACING_BINDINGS(V)            \
   V(electron_browser_crash_reporter)      \
   V(electron_browser_desktop_capturer)    \
   V(electron_browser_dialog)              \

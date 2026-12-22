@@ -258,7 +258,9 @@ class ElectronBrowserClient : public content::ContentBrowserClient,
       network::mojom::NetworkService* network_service) override;
   std::vector<base::FilePath> GetNetworkContextsParentDirectory() override;
   std::string GetProduct() override;
+#if !BUILDFLAG(WEBVIEW3_CORE)
   std::unique_ptr<content::TracingDelegate> CreateTracingDelegate() override;
+#endif
   mojo::PendingRemote<network::mojom::URLLoaderFactory>
   CreateNonNetworkNavigationURLLoaderFactory(
       const std::string& scheme,

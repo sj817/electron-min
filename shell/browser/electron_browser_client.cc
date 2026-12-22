@@ -30,8 +30,9 @@
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/browser_process.h"
+#include "content/public/common/buildflags.h"
 #include "electron/buildflags/buildflags.h"
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(WEBVIEW3_CORE)
 #include "chrome/browser/picture_in_picture/video_overlay_window.h"
 #endif
 #include "chrome/common/chrome_paths.h"
@@ -109,7 +110,9 @@
 #include "shell/browser/electron_browser_main_parts.h"
 #include "shell/browser/electron_child_process_host_flags.h"
 #include "shell/browser/electron_navigation_throttle.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/browser/electron_plugin_info_host_impl.h"
+#endif
 #if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/electron_speech_recognition_manager_delegate.h"
 #endif
@@ -140,9 +143,15 @@
 #include "shell/browser/serial/electron_serial_delegate.h"
 #endif
 #include "shell/browser/session_preferences.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/tracing/electron_tracing_delegate.h"
+#endif
 #if !BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(WEBVIEW3_CORE)
+#include "content/public/browser/devtools_manager_delegate.h"
+#else
 #include "shell/browser/ui/devtools_manager_delegate.h"
+#endif
 #include "shell/browser/usb/electron_usb_delegate.h"
 #endif
 #include "shell/browser/web_contents_permission_helper.h"
@@ -158,7 +167,9 @@
 #include "shell/common/logging.h"
 #include "shell/common/options_switches.h"
 #include "shell/common/platform_util.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/common/plugin.mojom.h"
+#endif
 #include "shell/common/thread_restrictions.h"
 #include "shell/common/web_contents_utility.mojom.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
@@ -252,7 +263,9 @@
 #endif
 
 #if BUILDFLAG(IS_WIN)
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+#endif
 #include "shell/browser/browser.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host.h"
@@ -697,6 +710,12 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
       command_line->AppendSwitchPath(::switches::kUserDataDir, user_data_dir);
   }
 
+  // WebView3 thread cap applies to every child (renderer, GPU, utility).
+  static constexpr std::array<const char*, 1U> kWebView3Switches = {
+      "webview3-lean-threads"};
+  command_line->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
+                                 kWebView3Switches);
+
   if (process_type == ::switches::kUtilityProcess ||
       process_type == ::switches::kRendererProcess) {
     // Copy following switches to child process.
@@ -926,7 +945,7 @@ ElectronBrowserClient::GetServiceWorkerStartupData(
 std::unique_ptr<content::VideoOverlayWindow>
 ElectronBrowserClient::CreateWindowForVideoPictureInPicture(
     content::VideoPictureInPictureWindowController* controller) {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   auto overlay_window = CreateVideoOverlayWindow(controller);
@@ -1359,7 +1378,7 @@ content::MediaObserver* ElectronBrowserClient::GetMediaObserver() {
 
 std::unique_ptr<content::DevToolsManagerDelegate>
 ElectronBrowserClient::CreateDevToolsManagerDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   return std::make_unique<DevToolsManagerDelegate>();
@@ -1438,10 +1457,12 @@ std::string ElectronBrowserClient::GetProduct() {
   return "Chrome/" CHROME_VERSION_STRING;
 }
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
 std::unique_ptr<content::TracingDelegate>
 ElectronBrowserClient::CreateTracingDelegate() {
   return std::make_unique<ElectronTracingDelegate>();
 }
+#endif
 
 std::string ElectronBrowserClient::GetUserAgent() {
   if (user_agent_override_.empty())

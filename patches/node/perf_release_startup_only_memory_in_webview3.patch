@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Mon, 21 Dec 2026 14:00:00 +0000
+Subject: perf: release startup-only memory in WebView3
+
+- Drop a package.json's source text once parsed, and the simdjson parser when
+  an unusually large file made it grow (1.5 MiB for one 200 KB file).
+- Do not parse all root certificates just because `tls` was loaded; the first
+  context that uses the default store does it.
+- Let the embedder drop unpacked copies of compressed builtin sources.
+- libuv: reserve thread stacks instead of committing them. An explicit
+  stack size on Windows is a commit size unless this flag says otherwise, so
+  four 8 MiB pool stacks were 32 MiB of commit.
+
+diff --git a/deps/uv/src/win/thread.c b/deps/uv/src/win/thread.c
+index 9c38e3d8b3ca47862665413abf7daa9e6a1a59d8..01e0662b391fa8067182f021ee260f210937ebc4 100644
+--- a/deps/uv/src/win/thread.c
++++ b/deps/uv/src/win/thread.c
+@@ -144,7 +144,8 @@ int uv_thread_create_ex(uv_thread_t* tid,
+                                    (unsigned)stack_size,
+                                    uv__thread_start,
+                                    ctx,
+-                                   CREATE_SUSPENDED,
++                                   CREATE_SUSPENDED |
++                                       STACK_SIZE_PARAM_IS_A_RESERVATION,
+                                    NULL);
+   if (thread == NULL) {
+     err = errno;
+diff --git a/src/crypto/crypto_context.cc b/src/crypto/crypto_context.cc
+index d959538d2bcec022e6d303583d8aaf56b506db04..c8dd173ef98d18ebc7aceba6168fd792fb479bbb 100644
+--- a/src/crypto/crypto_context.cc
++++ b/src/crypto/crypto_context.cc
+@@ -977,6 +977,12 @@ static uv_thread_t system_cert_loading_thread;
+ 
+ void StartLoadingCertificatesOffThread(
+     const FunctionCallbackInfo<Value>& args) {
++#ifdef NODE_WEBVIEW3_RUNTIME
++  // Merely loading `tls` (every http client does) would parse ~140 root
++  // certificates and keep them. Leave that to the first TLS context that needs
++  // the default store.
++  return;
++#endif
+   // Load the CA certificates eagerly off the main thread to avoid
+   // blocking the main thread when the first TLS connection is made. We
+   // don't need to wait for the thread to finish with code here, as
+diff --git a/src/node_builtins.cc b/src/node_builtins.cc
+index 0479029913b068a32a810a5360ac91bd46caa741..5f1b93ae0d462f9766261906d838219d92dcc6d6 100644
+--- a/src/node_builtins.cc
++++ b/src/node_builtins.cc
+@@ -8,6 +8,7 @@
+ #include "node_errors.h"
+ #include "node_external_reference.h"
+ #include "node_internals.h"
++#include "node_packed_builtin.h"
+ #include "node_threadsafe_cow-inl.h"
+ #include "quic/guard.h"
+ #include "simdutf.h"
+@@ -16,6 +17,10 @@
+ 
+ namespace node {
+ 
++void EvictUnpackedBuiltinSources() {
++  builtins::PackedBuiltinBase::EvictAll();
++}
++
+ using loader::HostDefinedOptions;
+ using v8::Boolean;
+ using v8::Context;
+diff --git a/src/node_modules.cc b/src/node_modules.cc
+index 07588bbfe475bdb03208ea2816f6f0ded86d8d60..19425875470762f9aef5e16dd5e22672dc0f51c6 100644
+--- a/src/node_modules.cc
++++ b/src/node_modules.cc
+@@ -321,7 +321,16 @@ const BindingData::PackageConfig* BindingData::GetPackageJSON(
+     return nullptr;
+   }
+ 
+-  if (!ParsePackageJSON(realm, &package_config, error_context)) {
++  const bool parsed = ParsePackageJSON(realm, &package_config, error_context);
++  // Every field was copied out, so the source text need not live in the cache.
++  // The parser keeps buffers of about six times the largest document it has
++  // seen; do not let one unusual package.json hold them for good.
++  package_config.raw_json = std::string();
++  constexpr size_t kMaxRetainedParserCapacity = 32 * 1024;
++  if (binding_data->json_parser.capacity() > kMaxRetainedParserCapacity) {
++    binding_data->json_parser = simdjson::ondemand::parser();
++  }
++  if (!parsed) {
+     return nullptr;
+   }
+ 
+diff --git a/src/node.h b/src/node.h
+--- a/src/node.h
++++ b/src/node.h
+@@ -394,6 +394,11 @@
+   bool (*idle_tasks_enabled)(v8::Isolate*);
+ };
+ NODE_EXTERN void SetForeignIsolateHooks(const ForeignIsolateHooks& hooks);
++
++// Drops unpacked copies of compressed builtin sources that nothing is using.
++// They are unpacked again when V8 next compiles a function from them. Call from
++// the main thread, outside of V8, when the process is idle.
++NODE_EXTERN void EvictUnpackedBuiltinSources();
+ 
+ class NODE_EXTERN MultiIsolatePlatform : public v8::Platform {
+  public:

@@ -24,6 +24,7 @@
 #include "net/cert/x509_util.h"
 #include "net/http/http_response_headers.h"
 #include "net/http/http_util.h"
+#include "net/net_buildflags.h"
 #include "net/http/http_version.h"
 #include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/data_element.h"
@@ -790,9 +791,13 @@ bool Converter<net::HostResolverSource>::FromV8(v8::Isolate* isolate,
   using Val = net::HostResolverSource;
   static constexpr auto Lookup = base::MakeFixedFlatMap<std::string_view, Val>({
       {"any", Val::ANY},
+#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
       {"dns", Val::DNS},
+#endif
       {"localOnly", Val::LOCAL_ONLY},
+#if BUILDFLAG(ENABLE_MDNS)
       {"mdns", Val::MULTICAST_DNS},
+#endif
       {"system", Val::SYSTEM},
   });
   return FromV8WithLookup(isolate, val, Lookup, out);
@@ -838,7 +843,16 @@ bool Converter<network::mojom::ResolveHostParametersPtr>::FromV8(
       network::mojom::ResolveHostParameters::New();
 
   dict.Get("queryType", &(params->dns_query_type));
+#if BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+  v8::Local<v8::Value> source;
+  if (!dict.Get("source", &source) ||
+      (!source->IsUndefined() &&
+       !ConvertFromV8(isolate, source, &params->source))) {
+    return false;
+  }
+#else
   dict.Get("source", &(params->source));
+#endif
   dict.Get("cacheUsage", &(params->cache_usage));
   dict.Get("secureDnsPolicy", &(params->secure_dns_policy));
 

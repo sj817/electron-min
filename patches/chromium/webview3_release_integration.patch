@@ -1,0 +1,696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: webview3: guard desktop-only dependencies in Windows release builds
+
+Windows WebView3 runtime source slice.
+
+diff --git a/chrome/browser/browser_process.h b/chrome/browser/browser_process.h
+--- a/chrome/browser/browser_process.h
++++ b/chrome/browser/browser_process.h
+@@ -23,6 +23,8 @@
+ #include <stdint.h>
+ 
+ #include <memory>
++
++#include "components/supervised_user/core/common/buildflags.h"
+ #include <string>
+ 
+ #include "base/functional/callback_forward.h"
+@@ -226,6 +228,7 @@
+   virtual printing::BackgroundPrintingManager*
+   background_printing_manager() = 0;
+ 
++#if BUILDFLAG(ENABLE_SUPERVISED_USERS)
+   // Returns a handle to the manager of device parental controls, which
+   // are independent from the profile. This handler is member of browser process
+   // directly and cannot be moved to GlobalFeatures, because it is also required
+@@ -233,6 +236,7 @@
+   // Platforms not implementing device parental control return a no-op stub.
+   virtual supervised_user::DeviceParentalControls&
+   device_parental_controls() = 0;
++#endif
+ 
+   virtual IntranetRedirectDetector* intranet_redirect_detector() = 0;
+ 
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//electron/buildflags/buildflags.gni")
+ import("//base/allocator/allocator.gni")
+ import("//build/buildflag_header.gni")
+ import("//build/config/buildflags_paint_preview.gni")
+@@ -45,7 +46,8 @@
+ import("//ui/base/ui_features.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+-assert(enable_supervised_users)
++# Windows WebView3 imports common targets without Chrome account services.
++assert(enable_supervised_users || (is_win && webview3_core))
+ 
+ # //build/config/android/rules.gni imports //tools/grit/grit_rule.gni, which
+ # produces a conflict for the "grit" template so we have to only include one.
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//electron/buildflags/buildflags.gni")
+ import("//build/config/chrome_build.gni")
+ import("//build/config/chromeos/args.gni")
+ import("//build/config/ozone.gni")
+@@ -15,7 +16,8 @@
+ import("//tools/metrics/generate_allowlist_from_histograms_file.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+-assert(enable_supervised_users)
++# Windows WebView3 imports common targets without Chrome account services.
++assert(enable_supervised_users || (is_win && webview3_core))
+ assert(!is_fuchsia, "Fuchsia shouldn't use anything in //chrome")
+ 
+ generate_allowlist_from_histograms_file("webui_name_variants") {
+diff --git a/chrome/common/BUILD.gn b/chrome/common/BUILD.gn
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -22,7 +22,6 @@
+ import("//third_party/widevine/cdm/widevine.gni")
+ import("//tools/grit/grit_rule.gni")
+ 
+-assert(enable_supervised_users)
+ assert(!is_fuchsia, "Fuchsia shouldn't use anything in //chrome")
+ 
+ fuzzer_test("ini_parser_fuzzer") {
+@@ -183,7 +182,6 @@
+     ":mojo_bindings",
+     ":offline_page_auto_fetcher_mojom",
+     ":request_code_constants",
+-    ":supervised_user_commands_mojom",
+     ":url_constants",
+     "//base",
+     "//base:base_static",
+@@ -228,7 +226,6 @@
+     "//components/services/app_service",
+     "//components/services/heap_profiling/public/cpp",
+     "//components/strings",
+-    "//components/supervised_user/core/common",
+     "//components/translate/content/common",
+     "//components/translate/core/common",
+     "//components/url_formatter",
+@@ -435,6 +432,13 @@
+   if (enable_bound_session_credentials) {
+     sources += [ "bound_session_request_throttled_handler.h" ]
+   }
++  if (enable_supervised_users) {
++    public_deps += [
++      ":supervised_user_commands_mojom",
++      "//components/supervised_user/core/common",
++    ]
++  }
++
+ }
+ 
+ process_version("version_header") {
+@@ -832,8 +836,10 @@
+   ]
+ }
+ 
+-mojom("supervised_user_commands_mojom") {
+-  sources = [ "supervised_user_commands.mojom" ]
++if (enable_supervised_users) {
++  mojom("supervised_user_commands_mojom") {
++    sources = [ "supervised_user_commands.mojom" ]
++  }
+ }
+ 
+ mojom("offline_page_auto_fetcher_mojom") {
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//electron/buildflags/buildflags.gni")
+ import("//build/config/buildflags_paint_preview.gni")
+ import("//chrome/common/features.gni")
+ import("//chrome/common/request_header_integrity/buildflags.gni")
+@@ -19,7 +20,8 @@
+ import("//tools/grit/grit_rule.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+-assert(enable_supervised_users)
++# Windows WebView3 imports common targets without Chrome account services.
++assert(enable_supervised_users || (is_win && webview3_core))
+ 
+ grit("resources") {
+   source = "resources/renderer_resources.grd"
+diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -921,10 +921,13 @@
+     DeviceStartMonitoringMode start_monitoring_mode) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M162);
+ 
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   bool start_audio_device_monitoring =
+-      BUILDFLAG(ENABLE_DEVICE_AUDIO) &&
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudio ||
+        start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
++#else
++  bool start_audio_device_monitoring = false;
++#endif
+   bool start_video_device_monitoring_mode =
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartVideo) ||
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
+diff --git a/gpu/command_buffer/service/shared_image/d3d_image_backing.cc b/gpu/command_buffer/service/shared_image/d3d_image_backing.cc
+--- a/gpu/command_buffer/service/shared_image/d3d_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/d3d_image_backing.cc
+@@ -237,6 +237,7 @@
+   return true;
+ }
+ 
++#if BUILDFLAG(USE_DAWN)
+ Microsoft::WRL::ComPtr<ID3D11Device> GetDawnD3D11Device(
+     const wgpu::Device& device,
+     wgpu::BackendType backend_type,
+@@ -261,6 +262,7 @@
+   // Return a nullptr for D3D12 if kDCompOnD3D12 is not enabled.
+   return dawn_d3d11_device;
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ Microsoft::WRL::ComPtr<IDCompositionTexture> CreateDCompTexture(
+     IUnknown* d3d_resource,
+@@ -356,6 +358,7 @@
+ 
+ D3DImageBacking::GLTextureHolder::~GLTextureHolder() = default;
+ 
++#if BUILDFLAG(USE_DAWN)
+ // PersistentGraphiteDawnAccess. This is ref counted because it would out-live
+ // the parent backing when its ref is kept inside a GraphiteTextureHolder.
+ class D3DImageBacking::PersistentGraphiteDawnAccess
+@@ -586,6 +589,7 @@
+   scoped_refptr<DawnSharedTextureCache> shared_texture_cache_;
+   scoped_refptr<PersistentGraphiteDawnAccess> persistent_graphite_dawn_access_;
+ };
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ // static
+ scoped_refptr<D3DImageBacking::GLTextureHolder>
+@@ -767,9 +771,13 @@
+       share_dxgi_handle_with_other_backings_(
+           dxgi_shared_handle_state_ && share_dxgi_handle_with_other_backings),
+       want_dcomp_texture_(want_dcomp_texture),
++#if BUILDFLAG(USE_DAWN)
+       angle_d3d11_device_(gl::QueryD3D11DeviceObjectFromANGLE()),
+       dawn_shared_texture_cache_(
+           base::MakeRefCounted<DawnSharedTextureCache>()) {
++#else
++      angle_d3d11_device_(gl::QueryD3D11DeviceObjectFromANGLE()) {
++#endif  // BUILDFLAG(USE_DAWN)
+   if (d3d11_texture_) {
+     d3d11_texture_->GetDevice(&texture_d3d11_device_);
+     d3d11_texture_->GetDesc(&d3d11_texture_desc_);
+@@ -819,9 +827,13 @@
+       d3d12_buffer_(std::move(d3d12_buffer)),
+       texture_target_(0),
+       array_slice_(0),
++#if BUILDFLAG(USE_DAWN)
+       use_update_subresource1_(false),
+       dawn_shared_texture_cache_(
+           base::MakeRefCounted<DawnSharedTextureCache>()) {}
++#else
++      use_update_subresource1_(false) {}
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ D3DImageBacking::~D3DImageBacking() {
+   if (!have_context()) {
+@@ -1048,6 +1060,7 @@
+     wgpu::BackendType backend_type,
+     std::vector<wgpu::TextureFormat> view_formats,
+     scoped_refptr<SharedContextState> context_state) {
++#if BUILDFLAG(USE_DAWN)
+   // Dawn can't import packed YUV textures yet, and a failed import loses the
+   // Dawn device, and with it the Graphite context.
+   // TODO(crbug.com/537818862): Import them through their aliased formats.
+@@ -1187,8 +1200,12 @@
+ 
+   return std::make_unique<DawnD3DImageRepresentation>(
+       manager, this, tracker, device, backend_type, view_formats);
+-}
+-
++#else
++  return nullptr;
++#endif  // BUILDFLAG(USE_DAWN)
++}
++
++#if BUILDFLAG(USE_DAWN)
+ void D3DImageBacking::InitPersistentGraphiteDawnAccess(
+     scoped_refptr<SharedContextState> context_state,
+     const wgpu::Device device,
+@@ -1235,6 +1252,7 @@
+     persistent_graphite_dawn_access_.reset();
+   }
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ Microsoft::WRL::ComPtr<ID3D12Resource> D3DImageBacking::EnsureD3D12Resource() {
+   if (is_texture_unwrapped_for_d3d12_) {
+@@ -1256,6 +1274,7 @@
+   return d3d12_resource_;
+ }
+ 
++#if BUILDFLAG(USE_DAWN)
+ wgpu::Texture D3DImageBacking::GetOrCreateDawnTexture(
+     const wgpu::Device device,
+     const wgpu::SharedTextureMemory& shared_texture_memory,
+@@ -1281,6 +1300,7 @@
+ 
+   return texture;
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ void D3DImageBacking::UpdateExternalFence(
+     scoped_refptr<gfx::D3DSharedFence> external_fence) {
+@@ -1395,6 +1415,7 @@
+   return wait_fences;
+ }
+ 
++#if BUILDFLAG(USE_DAWN)
+ int D3DImageBacking::TrackBeginAccessToWGPUTexture(wgpu::Texture texture) {
+   return wgpu_texture_ongoing_accesses_[texture.Get()]++;
+ }
+@@ -1723,9 +1744,11 @@
+     }
+   }
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ void D3DImageBacking::MarkClearedAfterUpload() {
+   SetClearedRectInternal(gfx::Rect(size()));
++#if BUILDFLAG(USE_DAWN)
+   // Notifying Graphite ends and restarts Dawn's persistent access. Skip that
+   // round trip if Dawn already considers the texture initialized. This queries
+   // Dawn directly rather than ClearedRectInternal(), which may have been
+@@ -1737,9 +1760,11 @@
+     return;
+   }
+   NotifyGraphiteAboutInitializedStatus();
++#endif  // BUILDFLAG(USE_DAWN)
+ }
+ 
+ void D3DImageBacking::NotifyGraphiteAboutInitializedStatus() {
++#if BUILDFLAG(USE_DAWN)
+   // Since we keep Dawn's access open indefinitely for Graphite, we need to
+   // notify Dawn that the texture's content is already initialized externally or
+   // not (e.g by WebGL).
+@@ -1751,8 +1776,10 @@
+           /*is_cleared=*/ClearedRectInternal() == gfx::Rect(size()))) {
+     persistent_graphite_dawn_access_.reset();
+   }
+-}
+-
++#endif  // BUILDFLAG(USE_DAWN)
++}
++
++#if BUILDFLAG(USE_DAWN)
+ bool D3DImageBacking::IsSameDawnDevice(const wgpu::Device& device,
+                                        wgpu::BackendType backend_type,
+                                        bool is_graphite_device) const {
+@@ -1775,6 +1802,7 @@
+   }
+   return dawn_shared_texture_cache_->GetSharedTextureMemory(device);
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ bool D3DImageBacking::IsSameAccessObject(
+     const D3DAccessObject& access_device) const {
+@@ -1798,6 +1826,7 @@
+   AutoLock auto_lock(this);
+   const auto* d3d11_device =
+       std::get_if<Microsoft::WRL::ComPtr<ID3D11Device>>(&access_device);
++#if BUILDFLAG(USE_DAWN)
+   // If persistent Graphite Dawn access is held for a different device than the
+   // one now accessing the backing, disable it so that it flushes pending
+   // Graphite work and ends the access. Keeping access open for a different
+@@ -1810,6 +1839,7 @@
+   } else {
+     FlushGraphiteCommandsIfNeeded();
+   }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+   if (!ValidateBeginAccess(write_access)) {
+     return false;
+@@ -2055,6 +2085,7 @@
+     const wgpu::Device& device,
+     wgpu::BackendType backend_type,
+     scoped_refptr<SharedContextState> context_state) {
++#if BUILDFLAG(USE_DAWN)
+   DCHECK(usage().Has(SHARED_IMAGE_USAGE_WEBGPU_SHARED_BUFFER));
+   DCHECK(d3d12_buffer_.Get() != nullptr);
+ 
+@@ -2080,8 +2111,12 @@
+ 
+   return std::make_unique<DawnD3DBufferRepresentation>(manager, this, tracker,
+                                                        device, backend_type);
+-}
+-
++#else
++  return nullptr;
++#endif  // BUILDFLAG(USE_DAWN)
++}
++
++#if BUILDFLAG(USE_DAWN)
+ wgpu::Buffer D3DImageBacking::BeginAccessDawnBuffer(
+     const wgpu::Device& device,
+     wgpu::BackendType backend_type,
+@@ -2201,6 +2236,7 @@
+ 
+   EndAccessCommon(signaled_fences);
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ bool D3DImageBacking::ValidateBeginAccess(bool write_access) const {
+   if (usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
+@@ -2488,6 +2524,7 @@
+ }
+ 
+ void D3DImageBacking::FlushGraphiteCommandsIfNeeded() {
++#if BUILDFLAG(USE_DAWN)
+   if (!persistent_graphite_dawn_access_) {
+     return;
+   }
+@@ -2500,8 +2537,10 @@
+           persistent_graphite_dawn_access_->texture().Get(), 0, 1, 0, 1)) {
+     SetClearedRectInternal(gfx::Rect(size()));
+   }
+-}
+-
++#endif  // BUILDFLAG(USE_DAWN)
++}
++
++#if BUILDFLAG(USE_DAWN)
+ void D3DImageBacking::InvalidatePersistentGraphiteDawnAccess() {
+   DCHECK(persistent_graphite_dawn_access_);
+ 
+@@ -2519,6 +2558,7 @@
+   // supported.
+   return persistent_graphite_dawn_access_ != nullptr;
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ ID3D12CommandQueue* D3DImageBacking::GetOrCreateCommandQueueFor11On12() {
+   if (d3d12_texture_unwrap_command_queue_) {
+diff --git a/gpu/command_buffer/service/shared_image/d3d_image_backing.h b/gpu/command_buffer/service/shared_image/d3d_image_backing.h
+--- a/gpu/command_buffer/service/shared_image/d3d_image_backing.h
++++ b/gpu/command_buffer/service/shared_image/d3d_image_backing.h
+@@ -545,11 +545,13 @@
+   base::flat_map<D3DAccessObject, scoped_refptr<gfx::D3DSharedFence>>
+       signaled_fence_map_ GUARDED_BY(lock_);
+ 
++#if BUILDFLAG(USE_DAWN)
+   // DawnSharedTextureCache that keeps an internal cache of per-device
+   // SharedTextureData that vends WebGPU textures for the underlying d3d
+   // texture. Only used if the backing doesn't have a shared handle.
+   scoped_refptr<DawnSharedTextureCache> dawn_shared_texture_cache_
+       GUARDED_BY(lock_);
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+   // Tracks whether the Dawn SharedTextureMemory cached in
+   // `dawn_shared_texture_cache_` is up to date with `d3d12_resource_`.
+@@ -558,6 +560,7 @@
+   // recreating and caching the SharedTextureMemory for the new resource.
+   bool d3d12_shared_texture_memory_is_current_ GUARDED_BY(lock_) = false;
+ 
++#if BUILDFLAG(USE_DAWN)
+   // Dawn SharedBufferMemory will exist when backing is being used for buffer
+   // interop.
+   wgpu::SharedBufferMemory dawn_shared_buffer_memory_ GUARDED_BY(lock_);
+@@ -572,10 +575,12 @@
+   // D3DSharedFence::IsSameFenceAsHandle() is true for fence handle from Dawn.
+   base::flat_map<WGPUDevice, D3DSharedFenceSet> dawn_signaled_fences_map_
+       GUARDED_BY(lock_);
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+   std::optional<base::WaitableEventWatcher> pending_copy_event_watcher_
+       GUARDED_BY(lock_);
+ 
++#if BUILDFLAG(USE_DAWN)
+   // Persistent Graphite's Dawn's access. Calls Dawn's BeginAccess in ctor and
+   // EndAccess in dtor. This is only used when the backing is not shared across
+   // devices. Since no cross device synchronization is needed, it is also safe
+@@ -590,6 +595,7 @@
+   // OpenSharedHandle calls.
+   scoped_refptr<gfx::D3DSharedFence> cached_buffer_write_fence_
+       GUARDED_BY(lock_);
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+   base::WeakPtrFactory<D3DImageBacking> weak_ptr_factory_{this};
+ };
+diff --git a/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
+--- a/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/d3d_image_backing_factory.cc
+@@ -534,6 +534,7 @@
+     const GpuPreferences& gpu_preferences,
+     DawnContextProvider* dawn_context_provider /*=nullptr*/) {
+   if (gpu_preferences.gr_context_type == GrContextType::kGraphiteDawn) {
++#if BUILDFLAG(SKIA_USE_DAWN)
+     // This is only supported if graphite and ANGLE share the same D3D11 device.
+     CHECK(dawn_context_provider);
+     auto dawn_d3d11_device = dawn_context_provider->GetD3D11Device();
+@@ -541,6 +542,9 @@
+     if (dawn_d3d11_device != angle_d3d11_device) {
+       return false;
+     }
++#else
++    return false;
++#endif
+   }
+ 
+   return gl::DirectCompositionSupported() &&
+diff --git a/gpu/command_buffer/service/shared_image/d3d_image_representation.cc b/gpu/command_buffer/service/shared_image/d3d_image_representation.cc
+--- a/gpu/command_buffer/service/shared_image/d3d_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/d3d_image_representation.cc
+@@ -89,6 +89,7 @@
+   d3d_image_backing->EndAccessD3D(d3d11_device_);
+ }
+ 
++#if BUILDFLAG(USE_DAWN)
+ DawnD3DImageRepresentation::DawnD3DImageRepresentation(
+     SharedImageManager* manager,
+     SharedImageBacking* backing,
+@@ -164,6 +165,7 @@
+   // with other backings).
+   buffer_ = nullptr;
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ WebNND3DTensorRepresentation::WebNND3DTensorRepresentation(
+     SharedImageManager* manager,
+@@ -380,6 +382,7 @@
+   return D3D11TextureAndArrayIndex(dest_texture_, /*array_index=*/0);
+ }
+ 
++#if BUILDFLAG(USE_DAWN)
+ // D3DSkiaGraphiteDawnImageRepresentation
+ 
+ D3DSkiaGraphiteDawnImageRepresentation::
+@@ -423,5 +426,6 @@
+   return d3d_image_backing->CreateGraphiteTextureHolders(
+       GetDevice(), std::move(texture), std::move(backend_textures));
+ }
++#endif  // BUILDFLAG(USE_DAWN)
+ 
+ }  // namespace gpu
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -1006,10 +1006,10 @@
+     Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device;
+     Microsoft::WRL::ComPtr<ID3D12CommandQueue> d3d12_command_queue;
+     gl::SolidColorPoolFactory solid_color_factory;
++#if BUILDFLAG(SKIA_USE_DAWN)
+     if (dawn_context_provider_) {
+       d3d11_device = dawn_context_provider_->GetD3D11Device();
+       d3d12_command_queue = dawn_context_provider_->GetD3D12CommandQueue();
+-#if BUILDFLAG(SKIA_USE_DAWN)
+       // When Skia is on Graphite-D3D12, use Dawn (the same `wgpu::Device`
+       // and `ID3D12CommandQueue` Skia is using) to fill solid-color
+       // overlays.
+@@ -1018,8 +1018,9 @@
+         solid_color_factory = CreateDawnTextureSolidColorPoolFactory(
+             dawn_context_provider_->GetDevice(), d3d12_command_queue);
+       }
+-#endif  // BUILDFLAG(SKIA_USE_DAWN)
+-    } else {
++    } else
++#endif
++  {
+       d3d11_device = gl::QueryD3D11DeviceObjectFromANGLE();
+     }
+     if (!solid_color_factory) {
+diff --git a/gpu/ipc/service/gpu_init_2.cc b/gpu/ipc/service/gpu_init_2.cc
+--- a/gpu/ipc/service/gpu_init_2.cc
++++ b/gpu/ipc/service/gpu_init_2.cc
+@@ -508,8 +508,11 @@
+   }
+ 
+ #if BUILDFLAG(IS_WIN)
+-  gpu_init_internal::TryInitializeDirectComposition(
+-      dawn_context_provider_.get());
++#if BUILDFLAG(SKIA_USE_DAWN)
++  gpu_init_internal::TryInitializeDirectComposition(dawn_context_provider_.get());
++#else
++  gpu_init_internal::TryInitializeDirectComposition(nullptr);
++#endif
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+   InitializePlatformOverlaySettings(&gpu_info_, gpu_feature_info_);
+diff --git a/gpu/ipc/service/gpu_init_win.cc b/gpu/ipc/service/gpu_init_win.cc
+--- a/gpu/ipc/service/gpu_init_win.cc
++++ b/gpu/ipc/service/gpu_init_win.cc
+@@ -120,7 +120,11 @@
+   //   SwiftShader via --skia-graphite-dawn-backend=swiftshader.
+   if (features::IsSwiftShaderAllowed(command_line) ||
+       gpu_preferences.use_webgpu_adapter == WebGPUAdapterName::kSwiftShader ||
++#if BUILDFLAG(SKIA_USE_DAWN)
+       DawnContextProvider::DefaultForceFallbackAdapter()) {
++#else
++      false) {
++#endif
+     TRACE_EVENT("gpu,startup", "Load vk_swiftshader.dll");
+     base::LoadNativeLibrary(module_path.Append(L"vk_swiftshader.dll"), nullptr);
+   }
+@@ -152,10 +156,10 @@
+   Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device;
+   Microsoft::WRL::ComPtr<ID3D12CommandQueue> d3d12_command_queue;
+   gl::SolidColorPoolFactory solid_color_factory;
++#if BUILDFLAG(SKIA_USE_DAWN)
+   if (dawn_context_provider) {
+     d3d11_device = dawn_context_provider->GetD3D11Device();
+     d3d12_command_queue = dawn_context_provider->GetD3D12CommandQueue();
+-#if BUILDFLAG(SKIA_USE_DAWN)
+     // When Skia is on Graphite-D3D12, use Dawn (the same `wgpu::Device`
+     // and `ID3D12CommandQueue` Skia is using) to fill solid-color
+     // overlays.
+@@ -164,8 +168,9 @@
+       solid_color_factory = CreateDawnTextureSolidColorPoolFactory(
+           dawn_context_provider->GetDevice(), d3d12_command_queue);
+     }
+-#endif  // BUILDFLAG(SKIA_USE_DAWN)
+-  } else {
++  } else
++#endif
++  {
+     d3d11_device = gl::QueryD3D11DeviceObjectFromANGLE();
+   }
+   if (!solid_color_factory) {
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -244,6 +244,7 @@
+     if (!enable_device_audio) {
+       sources -= filter_include(sources, [
+                                  "win/audio_device_listener_win.*",
++                                 "win/audio_ducker_win.*",
+                                  "win/audio_low_latency_input_win.*",
+                                  "win/audio_low_latency_output_win.*",
+                                  "win/audio_manager_win.*",
+diff --git a/media/cdm/BUILD.gn b/media/cdm/BUILD.gn
+--- a/media/cdm/BUILD.gn
++++ b/media/cdm/BUILD.gn
+@@ -178,7 +178,7 @@
+   }
+ }
+ 
+-if (enable_library_cdms) {
++if (enable_library_cdms || is_win) {
+   static_library("cdm_paths") {
+     public = [ "cdm_paths.h" ]
+ 
+diff --git a/media/cdm/cdm_paths.cc b/media/cdm/cdm_paths.cc
+--- a/media/cdm/cdm_paths.cc
++++ b/media/cdm/cdm_paths.cc
+@@ -10,6 +10,8 @@
+ #include "media/media_buildflags.h"
+ 
+ namespace media {
++
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ base::FilePath GetPlatformSpecificDirectory(
+     const base::FilePath& cdm_base_path) {
+@@ -27,6 +29,8 @@
+       base::FilePath::FromUTF8Unsafe(cdm_base_path));
+ }
+ 
++#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
++
+ #if BUILDFLAG(IS_WIN)
+ base::FilePath GetCdmStorePath(const base::FilePath& cdm_store_path_root,
+                                const base::UnguessableToken& cdm_origin_id,
+diff --git a/media/cdm/cdm_paths.h b/media/cdm/cdm_paths.h
+--- a/media/cdm/cdm_paths.h
++++ b/media/cdm/cdm_paths.h
+@@ -12,11 +12,13 @@
+ #include "build/build_config.h"
+ #include "media/media_buildflags.h"
+ 
+-#if !BUILDFLAG(ENABLE_LIBRARY_CDMS)
++#if !BUILDFLAG(ENABLE_LIBRARY_CDMS) && !BUILDFLAG(IS_WIN)
+ #error This file only applies to builds that enable_library_cdms.
+ #endif
+ 
+ namespace media {
++
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ // Returns the path of a CDM relative to DIR_COMPONENTS.
+ // On platforms where a platform specific path is used, returns
+@@ -27,6 +29,8 @@
+ base::FilePath GetPlatformSpecificDirectory(
+     const base::FilePath& cdm_base_path);
+ base::FilePath GetPlatformSpecificDirectory(const std::string& cdm_base_path);
++
++#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ #if BUILDFLAG(IS_WIN)
+ // Returns the "CDM store path" to be passed to `MediaFoundationCdm`. The
+diff --git a/media/mojo/services/mojo_cdm_helper.cc b/media/mojo/services/mojo_cdm_helper.cc
+--- a/media/mojo/services/mojo_cdm_helper.cc
++++ b/media/mojo/services/mojo_cdm_helper.cc
+@@ -116,6 +116,7 @@
+ }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ #if BUILDFLAG(ENABLE_CDM_STORAGE_ID)
+ void MojoCdmHelper::GetStorageId(uint32_t version, StorageIdCB callback) {
+   StorageIdCB scoped_callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+@@ -124,6 +125,7 @@
+   cdm_document_service_->GetStorageId(version, std::move(scoped_callback));
+ }
+ #endif  // BUILDFLAG(ENABLE_CDM_STORAGE_ID)
++#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ void MojoCdmHelper::CloseCdmFileIO(MojoCdmFileIO* cdm_file_io) {
+   DVLOG(3) << __func__ << ": cdm_file_io = " << cdm_file_io;
+diff --git a/media/mojo/services/mojo_cdm_helper.h b/media/mojo/services/mojo_cdm_helper.h
+--- a/media/mojo/services/mojo_cdm_helper.h
++++ b/media/mojo/services/mojo_cdm_helper.h
+@@ -52,9 +52,11 @@
+                          const std::string& challenge,
+                          ChallengePlatformCB callback) final;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ #if BUILDFLAG(ENABLE_CDM_STORAGE_ID)
+   void GetStorageId(uint32_t version, StorageIdCB callback) final;
+ #endif  // BUILDFLAG(ENABLE_CDM_STORAGE_ID)
++#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ #if BUILDFLAG(IS_WIN)
+   void GetMediaFoundationCdmData(GetMediaFoundationCdmDataCB callback) final;
+   void OnCdmEvent(CdmEvent event, HRESULT hresult) final;

@@ -100,6 +100,7 @@ declare namespace Electron {
     ): void;
     _sendInternal(channel: string, ...args: any[]): void;
     _executeJavaScript(worldId: number, sources: Electron.WebSource[], hasUserGesture: boolean): Promise<any>;
+    _restoreDiscarded(): boolean;
     _init(): void;
     _getNavigationEntryAtIndex(index: number): Electron.NavigationEntry | null;
     _getActiveIndex(): number;

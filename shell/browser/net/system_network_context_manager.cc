@@ -251,6 +251,7 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
       network_context_.BindNewPipeAndPassReceiver(),
       CreateNetworkContextParams());
 
+#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
   net::SecureDnsMode default_secure_dns_mode = net::SecureDnsMode::kOff;
   std::string default_doh_templates;
   net::DnsOverHttpsConfig doh_config;
@@ -270,6 +271,7 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
       base::FeatureList::IsEnabled(net::features::kHappyEyeballsV3),
       default_secure_dns_mode, doh_config, additional_dns_query_types_enabled,
       {} /*fallback_doh_nameservers*/);
+#endif
 }
 
 network::mojom::NetworkContextParamsPtr

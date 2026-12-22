@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: media: omit device audio from the Windows WebView3 host
+
+Retain asynchronous no-device replies for MediaStreamManager. Do not
+launch the audio process, start an audio thread, subscribe to device
+notifications or link the Windows input/output backends.
+
+diff --git a/media/media_options.gni b/media/media_options.gni
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -22,6 +22,8 @@
+ enable_oop_video_decoder = is_chromeos && use_linux_video_acceleration
+ 
+ declare_args() {
++  enable_device_audio = true
++
+   # Allows distributions to link pulseaudio directly (DT_NEEDED) instead of
+   # using dlopen. This helps with automated detection of ABI mismatches and
+   # prevents silent errors.
+diff --git a/media/BUILD.gn b/media/BUILD.gn
+--- a/media/BUILD.gn
++++ b/media/BUILD.gn
+@@ -27,6 +27,7 @@
+   header = "media_buildflags.h"
+ 
+   flags = [
++    "ENABLE_DEVICE_AUDIO=$enable_device_audio",
+     "ENABLE_OOP_VIDEO_DECODER=$enable_oop_video_decoder",
+     "ALTERNATE_CDM_STORAGE_ID_KEY=\"$alternate_cdm_storage_id_key\"",
+     "CHROME_WIDE_ECHO_CANCELLATION=$chrome_wide_echo_cancellation_supported",
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -241,6 +241,16 @@
+       "win/waveout_output_win.h",
+     ]
+ 
++    if (!enable_device_audio) {
++      sources -= filter_include(sources, [
++                                 "win/audio_device_listener_win.*",
++                                 "win/audio_low_latency_input_win.*",
++                                 "win/audio_low_latency_output_win.*",
++                                 "win/audio_manager_win.*",
++                                 "win/waveout_output_win.*",
++                               ])
++    }
++
+     deps += [ "//media/base/win:media_foundation_util" ]
+ 
+     libs += [
+diff --git a/media/audio/audio_manager.cc b/media/audio/audio_manager.cc
+--- a/media/audio/audio_manager.cc
++++ b/media/audio/audio_manager.cc
+@@ -20,6 +20,10 @@
+ #include "build/build_config.h"
+ #include "media/audio/fake_audio_log_factory.h"
+ #include "media/base/media_switches.h"
++#include "media/media_buildflags.h"
++#if !BUILDFLAG(ENABLE_DEVICE_AUDIO)
++#include "media/audio/fake_audio_manager.h"
++#endif
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -108,8 +112,13 @@
+ std::unique_ptr<AudioManager> AudioManager::Create(
+     std::unique_ptr<AudioThread> audio_thread,
+     AudioLogFactory* audio_log_factory) {
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   std::unique_ptr<AudioManager> manager =
+       CreateAudioManager(std::move(audio_thread), audio_log_factory);
++#else
++  std::unique_ptr<AudioManager> manager =
++      std::make_unique<FakeAudioManager>(std::move(audio_thread), audio_log_factory);
++#endif
+   manager->InitializeDebugRecording();
+   return manager;
+ }
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3683,6 +3683,17 @@
+     public_deps += [ "//components/vrp_flags:mojom" ]
+   }
+ 
++  if (!enable_device_audio) {
++    assert(is_win && !chrome_wide_echo_cancellation_supported)
++    sources -= [
++      "audio/audio_service.cc",
++      "renderer_host/media/audio_service_listener.cc",
++      "renderer_host/media/audio_service_listener.h",
++    ]
++    sources += [ "//electron/chromium_src/no_device_audio.cc" ]
++    deps -= [ "//services/audio" ]
++  }
++
+   if (!content_devtools_transport) {
+     defines += [ "CONTENT_WITHOUT_DEVTOOLS_TRANSPORT" ]
+     sources -= [
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -158,7 +158,9 @@
+ #include "net/log/net_log.h"
+ #include "net/socket/client_socket_factory.h"
+ #include "net/ssl/ssl_config_service.h"
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+ #include "services/audio/service.h"
++#endif
+ #include "services/data_decoder/public/cpp/service_provider.h"
+ #include "services/data_decoder/public/mojom/data_decoder_service.mojom.h"
+ #include "services/network/public/cpp/features.h"
+@@ -1751,6 +1753,7 @@
+ }
+ 
+ void BrowserMainLoop::InitializeAudio() {
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   CHECK(!audio_manager_, base::NotFatalUntil::M159);
+ 
+   audio_manager_ = GetContentClient()->browser()->CreateAudioManager(
+@@ -1783,16 +1786,20 @@
+     audio::Service::GetInProcessTaskRunner()->StartWithTaskRunner(
+         audio_manager_->GetTaskRunner());
+   }
+-
++#endif
+   audio_system_ = CreateAudioSystemForAudioService();
+   CHECK(audio_system_);
+ }
+ 
+ bool BrowserMainLoop::AudioServiceOutOfProcess() const {
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   // Returns true iff kAudioServiceOutOfProcess feature is enabled and if the
+   // embedder does not provide its own in-process AudioManager.
+   return base::FeatureList::IsEnabled(features::kAudioServiceOutOfProcess) &&
+          !GetContentClient()->browser()->OverridesAudioManager();
++#else
++  return false;
++#endif
+ }
+ 
+ SmsProvider* BrowserMainLoop::GetSmsProvider() {
+diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -37,6 +37,7 @@
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/common/features.h"
+ #include "content/public/browser/audio_service.h"
++#include "media/media_buildflags.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/common/content_features.h"
+@@ -921,8 +922,9 @@
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M162);
+ 
+   bool start_audio_device_monitoring =
+-      (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudio) ||
+-      (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
++      BUILDFLAG(ENABLE_DEVICE_AUDIO) &&
++      (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudio ||
++       start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
+   bool start_video_device_monitoring_mode =
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartVideo) ||
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
+diff --git a/content/utility/BUILD.gn b/content/utility/BUILD.gn
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -54,7 +54,6 @@
+     "//net",
+     "//printing/buildflags",
+     "//sandbox",
+-    "//services/audio",
+     "//services/data_decoder:lib",
+     "//services/data_decoder/public/cpp",
+     "//services/network:network_service",
+@@ -74,6 +73,10 @@
+     "//third_party/blink/public:blink_headers",
+     "//url",
+   ]
++
++  if (enable_device_audio) {
++    deps += [ "//services/audio" ]
++  }
+ 
+   # When library CDMs are supported, we support running the CDM in the utility
+   # process using mojo MediaService. On Windows, we use MediaFoundationService.
+diff --git a/content/utility/services.cc b/content/utility/services.cc
+--- a/content/utility/services.cc
++++ b/content/utility/services.cc
+@@ -32,7 +32,9 @@
+ #include "mojo/public/cpp/bindings/interface_endpoint_client.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "mojo/public/cpp/bindings/service_factory.h"
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+ #include "services/audio/service_factory.h"
++#endif
+ #include "services/data_decoder/data_decoder_service.h"
+ #include "services/network/network_service.h"
+ #include "services/on_device_model/on_device_model_service.h"
+@@ -211,6 +213,7 @@
+   return std::make_unique<DevToolsMediaEncodingServiceImpl>(std::move(receiver));
+ }
+ 
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+ auto RunAudio(mojo::PendingReceiver<audio::mojom::AudioService> receiver) {
+ #if BUILDFLAG(IS_MAC)
+   // Don't connect to launch services when running sandboxed
+@@ -262,6 +265,7 @@
+ 
+   return audio::CreateStandaloneService(std::move(receiver));
+ }
++#endif
+ 
+ #if BUILDFLAG(IS_WIN) || (BUILDFLAG(GOOGLE_CHROME_BRANDING) && \
+                           (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)))
+@@ -429,7 +433,9 @@
+ 
+ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
+   services.Add(RunDevToolsMediaEncodingService);
++#if BUILDFLAG(ENABLE_DEVICE_AUDIO)
+   services.Add(RunAudio);
++#endif
+ 
+   services.Add(RunDataDecoder);
+   if (base::FeatureList::IsEnabled(features::kResourceBroker)) {
