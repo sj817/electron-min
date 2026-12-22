@@ -7,7 +7,7 @@ async function freezeWithDebugger(contents) {
     return null;
   }
   const client = contents.debugger;
-  if (client.isAttached() || contents.isDevToolsOpened()) return null;
+  if (!client || client.isAttached() || contents.isDevToolsOpened()) return null;
   client.attach();
   const setState = (state) => client.sendCommand('Page.setWebLifecycleState', { state });
   try {

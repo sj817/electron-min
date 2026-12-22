@@ -143,8 +143,12 @@ async function lifecycle() {
   assert.equal(await host.park('one'), false);
   wc.backgroundThrottling = true;
   if (process.env.WV3_REQUIRE_NO_DEBUG === '1') {
-    assert.throws(() => wc.debugger.attach(), /Debugging is disabled in this build/);
-    assert.equal(wc.debugger.isAttached(), false);
+    if (process.versions.electron === '47.0.0-webview3.2') {
+      assert.throws(() => wc.debugger.attach(), /Debugging is disabled in this build/);
+      assert.equal(wc.debugger.isAttached(), false);
+    } else {
+      assert.equal('debugger' in wc, false);
+    }
     wc.openDevTools({ activate: false });
     assert.equal(wc.isDevToolsOpened(), false);
   } else {

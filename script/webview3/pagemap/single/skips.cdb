@@ -1,0 +1,8 @@
+$$ Runtime stand-ins for the C++ fixes --single-process needs. Each skip
+$$ returns from a function that would CHECK when called a second time.
+bu electron!cppgc::InitializeProcess "r $t0=@$t0+1; .if (@$t0 > 1) { .echo SKIP cppgc::InitializeProcess; r rip=poi(@rsp); r rsp=@rsp+8; gc } .else { gc }"
+bu electron!v8::internal::trap_handler::EnableTrapHandler ".echo SKIP EnableTrapHandler; r rax=0; r rip=poi(@rsp); r rsp=@rsp+8; gc"
+g
+.lastevent
+kn 30
+q

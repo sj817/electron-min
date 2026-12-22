@@ -1,0 +1,54 @@
+diff --git a/src/renderer/App.vue b/src/renderer/App.vue
+index 051ec34..cfea049 100644
+--- a/src/renderer/App.vue
++++ b/src/renderer/App.vue
+@@ -4,8 +4,6 @@ import { i18n, ipc } from '@/electron'
+ import { RouterName } from '@/router'
+ import { isSpaceRouteName } from '@/spaceDefinitions'
+ import { LoaderCircle } from 'lucide-vue-next'
+-import { loadWASM } from 'onigasm'
+-import onigasmFile from 'onigasm/lib/onigasm.wasm?url'
+ import { useRoute } from 'vue-router'
+ import { Toaster } from 'vue-sonner'
+ import { loadGrammars } from './components/editor/grammars'
+@@ -52,7 +50,6 @@ useTheme()
+ async function init() {
+   registerIPCListeners()
+   ipc.send('system:renderer-ready', null, () => {})
+-  loadWASM(onigasmFile)
+   await loadGrammars()
+   notifications()
+ }
+diff --git a/src/renderer/components/editor/grammars/index.ts b/src/renderer/components/editor/grammars/index.ts
+index 4b5e0d8..e61daba 100644
+--- a/src/renderer/components/editor/grammars/index.ts
++++ b/src/renderer/components/editor/grammars/index.ts
+@@ -1,8 +1,14 @@
+ import type { GrammarOption, Language } from '../types'
+ import { activateLanguage, addGrammar } from 'codemirror-textmate'
++import { loadWASM } from 'onigasm'
++import onigasmFile from 'onigasm/lib/onigasm.wasm?url'
+ import { auxGrammars } from './auxiliary-grammars'
+ import { languages } from './languages'
+ 
++// The regex engine starts with the first grammar, not with the app.
++let onigasmReady: Promise<void> | undefined
++const ensureOnigasm = () => (onigasmReady ??= loadWASM(onigasmFile))
++
+ export async function loadGrammars() {
+   const grammars: Record<string, GrammarOption> = {}
+ 
+@@ -30,10 +36,11 @@ export async function loadGrammars() {
+   await Promise.all(
+     Object.keys(grammars).map(async (scopeName) => {
+       const { grammar, language, priority } = grammars[scopeName]
+-      const { default: grammarDoc } = await grammar()
+ 
+       try {
+-        addGrammar(scopeName, grammarDoc)
++        // Fetched and parsed by the highlighter when a snippet first needs it.
++        addGrammar(scopeName, (() =>
++          Promise.all([grammar(), ensureOnigasm()]).then(([m]) => m.default)) as any)
+         if (language) {
+           const prom = activateLanguage(scopeName, language, priority)
+ 

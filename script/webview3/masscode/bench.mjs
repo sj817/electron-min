@@ -13,7 +13,13 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json')));
 const work = fs.mkdtempSync(path.join(root, 'test-'));
 console.log(work);
 const sha = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const keys = manifest.images.testing ? ['native', 'stock', 'testing'] : ['native', 'stock'];
+const experiment = process.env.WV3_EXPERIMENT;
+if (experiment) {
+  assert.ok(['gc', 'control', 'software'].includes(experiment));
+  assert.equal(process.env.WV3_MEMORY, '1');
+  manifest.experiment = experiment;
+}
+const keys = experiment ? ['native'] : manifest.images.testing ? ['native', 'stock', 'testing'] : ['native', 'stock'];
 const samples = Object.fromEntries(keys.map((key) => [key, []]));
 for (const key of keys) {
   const image = path.join(work, key);
@@ -42,7 +48,9 @@ for (const key of keys) {
     path.join(app, 'package.json'),
     JSON.stringify({ name: 'masscode', version: '4.7.1', main: 'probe.cjs' })
   );
-  fs.copyFileSync(path.join(import.meta.dirname, 'probe.cjs'), path.join(app, 'probe.cjs'));
+  for (const file of ['probe.cjs', 'memory.cjs']) {
+    fs.copyFileSync(path.join(import.meta.dirname, file), path.join(app, file));
+  }
 }
 
 async function launch(key, phase, profile) {
@@ -55,6 +63,7 @@ async function launch(key, phase, profile) {
     [
       '--user-data-dir=' + profile,
       '--no-proxy-server',
+      ...(['gc', 'control'].includes(experiment) ? ['--js-flags=--expose-gc'] : []),
       '--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'
     ],
     { cwd: image, env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true }
@@ -70,7 +79,7 @@ async function launch(key, phase, profile) {
     assert.equal(code, 0);
     const { readyAt, apiAt, usableAt, ...row } = message.data;
     assert.equal(row.version, manifest.images[key].version);
-    const result = { ...row, readyMs: readyAt - start, apiMs: apiAt - start, usableMs: usableAt - start };
+    const result = { ...row, readyMs: readyAt - start, apiMs: apiAt === null ? null : apiAt - start, usableMs: usableAt - start };
     console.log(key, phase, result);
     return result;
   } finally {
@@ -102,7 +111,10 @@ async function run(key) {
   const db = fs.readFileSync(path.join(storagePath, 'massCode.db'));
   assert.equal(db.toString('ascii', 0, 16), 'SQLite format 3\x00');
   const restart = await launch(key, 'read', profile);
-  samples[key].push({ write, restart });
+  const blank = process.env.WV3_MEMORY === '1'
+    ? await launch(key, 'blank', fs.mkdtempSync(path.join(work, 'control-')))
+    : undefined;
+  samples[key].push({ write, restart, blank });
 }
 const save = (summary) =>
   fs.writeFileSync(path.join(work, 'report.json'), JSON.stringify({ manifest, samples, summary }, null, 2));

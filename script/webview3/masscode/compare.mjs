@@ -16,8 +16,8 @@ assert.equal(sha(path.join(appDir, addon)), addonHash);
 const output = fs.mkdtempSync(path.join(root, 'masscode-'));
 const images = {};
 for (const [key, folder] of [
-  ['native', 'Release-x64'],
-  ['testing', 'native'],
+  ['native', process.argv[3] || 'Release-x64'],
+  ['testing', process.argv[4] || (process.argv[3] ? 'Release-x64' : 'native')],
   ['stock', 'v47']
 ]) {
   const source = path.join(root, folder, 'runtime');

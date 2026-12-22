@@ -1,5 +1,7 @@
 # WebView3 共享运行时实验
 
+接手当前 Windows 版本请先读 [WebView3 .4 交接文档](HANDOFF.md)，其中包含本地构建、内存基线和后续实验建议。
+
 最新的 [Windows x64 Release 构建说明](release.md)记录了从源码编译的无调试版本及其功能边界。下文的 Electron 45 和 Nightly 数字仅适用于早期共享启动器实验。
 
 第二阶段的[共享进程与页面冻结](host.md)使用 Electron 47 Nightly 验证多个受信前端共用浏览器和 GPU 进程，同时保留独立的渲染器与存储分区。下面是第一阶段的文件共享实验。

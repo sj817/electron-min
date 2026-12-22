@@ -7,13 +7,14 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 assert.ok(process.send);
+if (process.env.WV3_EXPERIMENT === 'software') app.disableHardwareAcceleration();
 const profile = app.getPath('userData');
 const version = process.versions.electron;
 const phase = process.env.WV3_PHASE;
 const name = 'WV3MeasuredEntry';
 const initial = 'const size = 1';
 const updated = 'const size = 2048';
-const port = JSON.parse(fs.readFileSync(path.join(profile, 'v2/preferences.json'))).apiPort;
+const port = phase === 'blank' ? 0 : JSON.parse(fs.readFileSync(path.join(profile, 'v2/preferences.json'))).apiPort;
 const url = 'http://127.0.0.1:' + port + '/snippets/';
 
 async function until(stage, fn) {
@@ -39,6 +40,8 @@ async function request(suffix = '', body) {
 
 async function test(wc) {
   const readyAt = Date.now();
+  const memory = process.env.WV3_MEMORY === '1' ? require('./memory.cjs') : null;
+  const stages = memory ? { ready: memory.readProcesses() } : undefined;
   assert.equal(app.isPackaged, true);
   assert.equal(BrowserWindow.fromWebContents(wc).isVisible(), false);
   const native = typeof wc.setPageFrozen === 'function';
@@ -96,6 +99,7 @@ async function test(wc) {
   await js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))');
   const searchMs = performance.now() - search;
   const usableAt = Date.now();
+  if (memory) stages.usable = memory.readProcesses();
   let saveMs;
   if (phase === 'write') {
     const start = performance.now();
@@ -109,22 +113,155 @@ async function test(wc) {
     await until('editor autosave', async () => (await list())[0]?.contents[0]?.value === updated);
     saveMs = performance.now() - start;
   }
+  // WV3_PERF_DELAY (ms): idle first, so time-based reclamation (parked script
+  // sources, flushed bytecode) has happened before the scenarios run.
+  if (process.env.WV3_PERF === '1' && phase === 'read' && process.env.WV3_PERF_DELAY) {
+    await wait(Number(process.env.WV3_PERF_DELAY));
+    // WV3_PERF_PURGE: path of pagemap/purge.py; needs an elevated run. Pushes
+    // trimmed pages out to the pagefile so they come back as hard faults.
+    if (process.env.WV3_PERF_PURGE) {
+      require('node:child_process').execFileSync('python', [process.env.WV3_PERF_PURGE], { stdio: 'inherit' });
+      await wait(1000);
+    }
+  }
+  const perf = process.env.WV3_PERF === '1' && phase === 'read'
+    ? await require('./perf.cjs').run(wc, BrowserWindow.fromWebContents(wc), request)
+    : undefined;
   const metrics = app.getAppMetrics();
+  if (memory) {
+    stages.done = memory.readProcesses();
+    await wait(5000);
+    stages.idle = await memory.detail(wc);
+  }
   return {
     phase,
     version,
     native,
+    stages,
     readyAt,
     apiAt,
     usableAt,
     searchMs,
     saveMs,
+    // Highlighted tokens on screen; 0 means the grammar did not load.
+    highlight: process.env.WV3_HOLD === '1' ? (await wait(2000), await js(`[...document.querySelectorAll('.CodeMirror-line span[class*="cm-"]')].map((e) => e.className + ':' + e.textContent).join(' ')`)) : undefined,
+    perf,
     privateKiB: metrics.reduce((s, m) => s + m.memory.privateBytes, 0),
     processes: metrics.length
   };
 }
 
-const done = (payload, exitCode) => process.send(payload, () => app.exit(exitCode));
+// WV3_HOLD=1 (pagemap/masscode-hold.mjs): after a successful run, settle,
+// report every process and keep running for external memory analysis.
+const done = (payload, exitCode) => {
+  if (process.env.WV3_HOLD === '1' && exitCode === 0) {
+    const dir = process.env.WV3_HOLD_V8;
+    if (dir) {
+      // V8 breakdown for both processes: stats now, snapshots last.
+      const v8 = require('node:v8');
+      const stats = () => ({ heap: v8.getHeapStatistics(), spaces: v8.getHeapSpaceStatistics(),
+        code: v8.getHeapCodeStatistics(), modules: process.moduleLoadList?.length });
+      fs.writeFileSync(path.join(dir, 'v8-main.json'), JSON.stringify(stats()));
+      const wc = BrowserWindow.getAllWindows()[0]?.webContents;
+      const src = `(() => { if (typeof require !== 'function') return null; const v8 = require('v8');
+        const s = (${stats.toString().replace('process.moduleLoadList?.length', 'process.moduleLoadList && process.moduleLoadList.length')})();
+        v8.writeHeapSnapshot(${JSON.stringify(path.join(dir, 'renderer.heapsnapshot'))}); return s; })()`;
+      // Node lives in Electron's isolated world (999) under contextIsolation.
+      wc?.executeJavaScriptInIsolatedWorld(999, [{ code: src }]).then((s) => s ?? wc.executeJavaScript(src)).then((s) => {
+        fs.writeFileSync(path.join(dir, 'v8-renderer.json'), JSON.stringify(s));
+        v8.writeHeapSnapshot(path.join(dir, 'main.heapsnapshot'));
+      }, (e) => fs.writeFileSync(path.join(dir, 'v8-renderer.json'), JSON.stringify({ error: String(e) })));
+    }
+    // WV3_HOLD_HIDE (ms): hide the window at that time, as closing to the tray
+    // does. WV3_HOLD_SHOW (ms): show it again and time the way back.
+    if (process.env.WV3_HOLD_HIDE) {
+      const win = BrowserWindow.getAllWindows()[0];
+      // The harness starts massCode without showing it; a window that was never
+      // shown is not eligible for discarding.
+      // Windows ignores the first ShowWindow() of a process started hidden.
+      win.show();
+      win.hide();
+      win.show();
+      assert.equal(win.isVisible(), true);
+      // The benchmark turned throttling off above, which also rules out discards.
+      win.webContents.backgroundThrottling = true;
+      setTimeout(() => win.hide(), Number(process.env.WV3_HOLD_HIDE));
+      if (process.env.WV3_HOLD_SHOW) {
+        setTimeout(async () => {
+          const discarded = win.webContents.isDiscarded?.();
+          const start = performance.now();
+          const ready = discarded ? new Promise((resolve) => win.webContents.once('did-finish-load', resolve)) : undefined;
+          win.show();
+          await ready;
+          const loadedMs = performance.now() - start;
+          let editorMs;
+          while (performance.now() - start < 15000) {
+            const text = await win.webContents.executeJavaScript(
+              "document.querySelector('[data-editor-mount] .CodeMirror')?.CodeMirror.getValue()").catch(() => undefined);
+            if (text) { editorMs = performance.now() - start; break; }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          fs.writeFileSync(process.env.WV3_HOLD_SHOW_OUT, JSON.stringify({ discarded, loadedMs, editorMs }));
+        }, Number(process.env.WV3_HOLD_SHOW));
+      }
+    }
+    // WV3_HOLD_ACT (ms): use the app for a few seconds at that time (type in the
+    // editor, scroll, search, HTTP API), then write the marker file.
+    if (process.env.WV3_HOLD_ACT) {
+      setTimeout(async () => {
+        const wc = BrowserWindow.getAllWindows()[0]?.webContents;
+        const result = await wc?.executeJavaScript(`(async () => {
+          const cm = document.querySelector('[data-editor-mount] .CodeMirror').CodeMirror;
+          const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          cm.focus();
+          for (let i = 0; i < 150; i++) {
+            cm.replaceRange(i % 15 ? 'abcdefgh'[i % 8] : '\\n', { line: cm.lineCount(), ch: 0 }, undefined, '+input');
+            await pause(16);
+          }
+          for (let i = 0; i < 40; i++) { cm.scrollTo(0, i * 20 % 400); await pause(16); }
+          const input = document.querySelector('input[placeholder*="search" i]');
+          for (const text of ['a', 'ab', '']) {
+            input.value = text; input.dispatchEvent(new Event('input', { bubbles: true })); await pause(400);
+          }
+          return cm.getValue().length;
+        })()`).catch((e) => String(e));
+        let requests = 0;
+        try {
+          for (; requests < 60; requests++) await request('?search=x' + requests);
+        } catch (e) { requests = String(e); }
+        fs.writeFileSync(process.env.WV3_HOLD_ACT_OUT, JSON.stringify({ result, requests }));
+      }, Number(process.env.WV3_HOLD_ACT));
+    }
+    // WV3_HOLD_GC (ms): one full, compacting collection in both processes at
+    // that time, to see how much of the settled heap is garbage or slack.
+    if (process.env.WV3_HOLD_GC) {
+      setTimeout(async () => {
+        const collect = (v8, vm) => {
+          v8.setFlagsFromString('--expose-gc');
+          const gc = vm.runInNewContext('gc');
+          const before = v8.getHeapStatistics();
+          const start = performance.now();
+          gc({ type: 'major', execution: 'sync', flavor: 'last-resort' });
+          const after = v8.getHeapStatistics();
+          return { ms: performance.now() - start, usedMiB: [before.used_heap_size >> 20, after.used_heap_size >> 20],
+            totalMiB: [before.total_physical_size >> 20, after.total_physical_size >> 20] };
+        };
+        const wc = BrowserWindow.getAllWindows()[0]?.webContents;
+        const main = collect(require('node:v8'), require('node:vm'));
+        const renderer = await wc?.executeJavaScriptInIsolatedWorld(999, [{ code:
+          `(() => { if (typeof require !== 'function') return 'no node'; return (${collect})(require('v8'), require('vm')); })()` }])
+          .catch((e) => String(e));
+        fs.writeFileSync(process.env.WV3_HOLD_GC_OUT, JSON.stringify({ main, renderer }));
+      }, Number(process.env.WV3_HOLD_GC));
+    }
+    setTimeout(() => process.send({
+      ...payload,
+      pids: app.getAppMetrics().map(({ pid, type, serviceName }) => ({ pid, type, serviceName }))
+    }), 5000);
+    return;
+  }
+  process.send(payload, () => app.exit(exitCode));
+};
 app.on('web-contents-created', (_, wc) => {
   wc.on('console-message', (event, level, text) => {
     if (event.level === 'error' || level >= 3) console.error('renderer:', (event.message || text).slice(0, 350));
@@ -148,4 +285,22 @@ ipcMain.once('system:renderer-ready', (event) => {
 });
 process.on('uncaughtException', (e) => done({ error: e.stack }, 1));
 process.on('unhandledRejection', (e) => done({ error: e.stack || String(e) }, 1));
-require('../masscode.asar/build/main/index.js');
+if (phase === 'blank') {
+  clearTimeout(deadline);
+  app.whenReady().then(async () => {
+    const memory = require('./memory.cjs');
+    const win = new BrowserWindow({
+      show: false, width: 1200, height: 800,
+      webPreferences: { nodeIntegration: true, contextIsolation: true }
+    });
+    const readyAt = Date.now();
+    await win.loadURL('about:blank');
+    win.webContents.backgroundThrottling = false;
+    const usableAt = Date.now();
+    await wait(5000);
+    const idle = await memory.detail(win.webContents);
+    done({ data: { phase, version, readyAt, apiAt: null, usableAt, stages: { idle } } }, 0);
+  }).catch((e) => done({ error: e.stack }, 1));
+} else {
+  require('../masscode.asar/build/main/index.js');
+}

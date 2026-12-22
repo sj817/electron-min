@@ -17,7 +17,12 @@ async function verify() {
   assert.equal(features.isExtensionsEnabled(), false);
   assert.equal(features.isPDFViewerEnabled(), false);
   assert.equal(features.isPrintingEnabled(), false);
+  assert.equal(features.isBuiltinSpellCheckerEnabled(), false);
+  assert.equal(features.isPromptAPIEnabled(), false);
+  assert.equal(features.isContentTracingEnabled(), false);
+  assert.equal('contentTracing' in require('electron'), false);
   const ses = session.defaultSession;
+  assert.equal('registerLocalAIHandler' in ses, false);
   for (const name of ['extensions', 'loadExtension', 'removeExtension', 'getExtension', 'getAllExtensions']) {
     assert.equal(name in ses, false, name);
   }
@@ -40,14 +45,35 @@ async function verify() {
   });
   wc.openDevTools({ activate: false });
   wc.inspectElement(0, 0);
-  assert.throws(() => wc.debugger.attach(), /Debugging is disabled in this build/);
+  assert.equal('debugger' in wc, false);
   await wait(1000);
-  assert.equal(wc.debugger.isAttached(), false);
   assert.equal(wc.isDevToolsOpened(), false);
   assert.equal(opened, false);
   assert.equal(wc.setPageFrozen(true), true);
   assert.equal(wc.setPageFrozen(false), true);
   assert.equal(await wc.executeJavaScript('6 * 7'), 42);
+  let media;
+  if (process.env.WV3_CHECK_MEDIA === '1') {
+    const page = path.join(app.getPath('userData'), 'media-check.html');
+    fs.writeFileSync(page, '<!doctype html><title>Media check</title>');
+    await win.loadFile(page);
+    media = await wc.executeJavaScript(`(() => {
+      const construct = (fn) => {
+        try { fn(); return 'available'; } catch (e) { return e.name; }
+      };
+      return {
+        rtc: construct(() => new RTCPeerConnection()),
+        videoEncoder: construct(() => new VideoEncoder({ output() {}, error() {} })),
+        decoder: typeof VideoDecoder,
+        webmVideo: MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+      };
+    })()`);
+    console.log(JSON.stringify(media));
+    assert.equal(media.rtc, 'NotSupportedError');
+    assert.equal(media.videoEncoder, 'NotSupportedError');
+    assert.equal(media.decoder, 'function');
+    assert.equal(media.webmVideo, false);
+  }
   // The host must still be able to bind the requested port while Electron runs.
   const socket = net.createServer();
   socket.listen(port, '127.0.0.1');
@@ -63,9 +89,10 @@ async function verify() {
       bundledPdfViewer: features.isPDFViewerEnabled(),
       printing: features.isPrintingEnabled(),
       devTools: opened,
-      debugger: wc.debugger.isAttached(),
+      debugger: 'debugger' in wc,
       testingBinding: false,
       portAvailable: true,
+      media,
       nativeFreeze: true
     })
   );

@@ -10,7 +10,7 @@ async function freeze(contents, fallback) {
     contents.isCurrentlyAudible() ||
     contents.isBeingCaptured() ||
     contents.isDevToolsOpened() ||
-    contents.debugger.isAttached()
+    contents.debugger?.isAttached()
   ) {
     return null;
   }
