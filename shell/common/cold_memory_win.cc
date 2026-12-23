@@ -568,6 +568,7 @@ enum Rule : uint8_t {
   kCheckSystemClass,
   kCheckProcessClass,
   kCheckBuffer,
+  kCheckPost,
   kCheckMessage,
   kCheckConnection,
   kCheckDescriptor,
@@ -645,6 +646,9 @@ constexpr Call kCalls[] = {
     {"NtAssociateWaitCompletionPacket", kCheckPointers, 0b10000000, false},
     {"NtCancelWaitCompletionPacket", kCheckPointers, 0, false},
     {"NtQueryWnfStateData", kCheckPointers, 0b111111, false},
+    // DLLs of Windows count which of their features are used, and report it
+    // after 5 minutes. Windows takes at most 4096 bytes.
+    {"NtUpdateWnfStateData", kCheckPointers, 0b11011, false},
     {"NtQueryPerformanceCounter", kCheckPointers, 0b11, false},
     {"NtClose", kCheckPointers, 0, false},
     // V8 has a handle for each thread, which the thread makes when it starts.
@@ -685,6 +689,8 @@ constexpr Call kCalls[] = {
     {"NtUserSetTimer", kCheckPointers, 0, false},
     {"NtUserKillTimer", kCheckPointers, 0, false},
     {"NtUserPostThreadMessage", kCheckPointers, 0, false},
+    // How COM gives a call to the thread that an object belongs to.
+    {"NtUserPostMessage", kCheckPost, 0, false},
 };
 // The first 32 arguments of the others are not looked at. These are left alone:
 // they do not return to the stub, and get a structure on the stack.
@@ -2068,6 +2074,9 @@ bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
     }
     case kCheckBuffer:
       return !IsPacked(argument(2), number_in(3));
+    case kCheckPost:
+      // From here on, Windows passes both values on without looking at them.
+      return number_in(1) >= WM_USER;
     case kCheckMessage:
     case kCheckConnection: {
       // RPC of Windows, whose threads may wake up in an idle process. It has
