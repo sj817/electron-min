@@ -713,8 +713,9 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
   }
 
   // WebView3 thread cap applies to every child (renderer, GPU, utility).
-  static constexpr std::array<const char*, 3U> kWebView3Switches = {
+  static constexpr std::array<const char*, 4U> kWebView3Switches = {
       "webview3-lean-threads", "webview3-pack-cold-memory",
+      "webview3-pack-sandboxed-memory",
       "webview3-trace-cold-memory"};
   command_line->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
                                  kWebView3Switches);

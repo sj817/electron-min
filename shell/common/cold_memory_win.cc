@@ -211,6 +211,12 @@ uint64_t g_burst_start = 0;
 int g_burst_count = 0;
 
 HANDLE g_threads[kMaxThreads];
+uint32_t g_thread_ids[kMaxThreads];  // Only with g_thread_list.
+ThreadList g_thread_list = nullptr;  // Not null in the sandbox.
+// Whether to use it. Until the end of Initialize(), the sandbox is still open,
+// and there may be threads of Windows that load DLLs, which are not in the
+// list.
+bool g_is_sandboxed = false;
 ::CONTEXT g_context;
 
 uintptr_t g_pins[kMaxPins];  // Addresses of pages.
@@ -313,10 +319,147 @@ class ScopedRestoring {
   ScopedRestoring& operator=(const ScopedRestoring&) = delete;
 };
 
+// Whether `ids` are all threads that exist. Windows has a structure for each,
+// the TEB, in reservations of 2 MB of their own. A thread that is missing in
+// the list has just been created, or something unknown has started it.
+bool AreAllThreads(const uint32_t* ids, size_t count) {
+  constexpr uintptr_t kReservationSize = 2 << 20;
+  constexpr uintptr_t kEnd = 0x7FFFFFFF0000;
+  // The part of a TEB from 0x30 on.
+  struct Teb {
+    const void* self;
+    uintptr_t unused[1];
+    uintptr_t process_id;
+    uintptr_t thread_id;
+    uintptr_t unused_too[2];
+    const void* peb;
+  };
+  constexpr size_t kTebOffset = 0x30;
+  const auto* const own = reinterpret_cast<const Teb*>(
+      reinterpret_cast<const char*>(NtCurrentTeb()) + kTebOffset);
+  // As WIN32_MEMORY_REGION_INFORMATION.
+  struct Reservation {
+    void* base;
+    ULONG protection;
+    ULONG flags;
+    SIZE_T size;
+    SIZE_T committed;
+  };
+  constexpr int kReservationInformation = 3;
+  size_t found = 0;
+  for (uintptr_t address = 0; address < kEnd;) {
+    MEMORY_BASIC_INFORMATION info;
+    Reservation reservation;
+    if (g_nt.query_virtual_memory(Self(), reinterpret_cast<void*>(address),
+                                  kReservationInformation, &reservation,
+                                  sizeof(reservation), nullptr) < 0) {
+      // Free memory does not belong to one.
+      if (!Query(address, &info) || info.State != MEM_FREE)
+        return false;
+      address += info.RegionSize;
+      continue;
+    }
+    const uintptr_t end =
+        reinterpret_cast<uintptr_t>(reservation.base) + reservation.size;
+    if (end <= address)
+      return false;
+    if (reservation.size != kReservationSize ||
+        reservation.protection != PAGE_READWRITE) {
+      address = end;
+      continue;
+    }
+    const bool is_own =
+        reinterpret_cast<uintptr_t>(NtCurrentTeb()) - address <
+            kReservationSize ||
+        reinterpret_cast<uintptr_t>(own->peb) - address < kReservationSize;
+    while (address < end) {
+      if (!Query(address, &info))
+        return false;
+      const uintptr_t next = address + info.RegionSize;
+      // The first page tells whether this is something else, so that no memory
+      // of others is brought into the working set.
+      bool is_teb = is_own;
+      for (uintptr_t page = address;
+           page < next && info.State == MEM_COMMIT &&
+           info.Protect == PAGE_READWRITE && info.Type == MEM_PRIVATE &&
+           (is_teb || page == address);
+           page += kPageSize) {
+        Teb teb;
+        if (!Read(reinterpret_cast<void*>(page + kTebOffset), &teb,
+                  sizeof(teb))) {
+          return false;
+        }
+        if (reinterpret_cast<uintptr_t>(teb.self) != page ||
+            teb.peb != own->peb || teb.process_id != own->process_id) {
+          continue;
+        }
+        if (std::find(ids, ids + count, teb.thread_id) == ids + count)
+          return false;
+        is_teb = true;
+        ++found;
+      }
+      address = next;
+    }
+  }
+  return found == count;
+}
+
 // Suspends all other threads of the process. Requires the lock.
 class ScopedSuspendThreads {
  public:
   ScopedSuspendThreads() {
+    if (g_is_sandboxed)
+      SuspendListed();
+    else
+      SuspendAll();
+    // Suspending a thread does not wait until it has stopped, this does.
+    for (size_t i = 0; i < count_; ++i) {
+      g_context.ContextFlags = CONTEXT_CONTROL;
+      g_nt.get_context_thread(g_threads[i], &g_context);
+    }
+  }
+  ~ScopedSuspendThreads() {
+    for (size_t i = 0; i < count_; ++i) {
+      g_nt.resume_thread(g_threads[i], nullptr);
+      if (!is_listed_)
+        CloseHandle(g_threads[i]);
+    }
+  }
+  ScopedSuspendThreads(const ScopedSuspendThreads&) = delete;
+  ScopedSuspendThreads& operator=(const ScopedSuspendThreads&) = delete;
+
+  size_t count() const { return count_; }
+  // Threads that this process may not open are left out of the list without an
+  // error. That is so for all of them in the sandbox of a renderer.
+  bool is_complete() const { return is_complete_; }
+  // To pack, nothing may run. To restore, threads can be left out that do not
+  // use memory of ours yet: they wait for the lock before they do.
+  bool can_pack() const {
+    if (!is_listed_)
+      return is_complete_;
+    g_thread_ids[count_] = GetCurrentThreadId();
+    return is_complete_ && AreAllThreads(g_thread_ids, count_ + 1);
+  }
+
+ private:
+  void SuspendListed() {
+    is_listed_ = true;
+    // One is left free for this thread.
+    const size_t count =
+        g_thread_list(g_threads, g_thread_ids, std::size(g_threads) - 1);
+    const DWORD self = GetCurrentThreadId();
+    for (size_t i = 0; i < count; ++i) {
+      // Fails for a thread that has ended.
+      if (g_thread_ids[i] != self &&
+          g_nt.suspend_thread(g_threads[i], nullptr) >= 0) {
+        g_threads[count_] = g_threads[i];
+        g_thread_ids[count_++] = g_thread_ids[i];
+      }
+    }
+    is_complete_ = count != 0;
+  }
+
+  void SuspendAll() {
     const DWORD self = GetCurrentThreadId();
     HANDLE previous = nullptr;
     bool keep_previous = false;
@@ -348,28 +491,10 @@ class ScopedSuspendThreads {
         g_threads[count_++] = thread;
       }
     }
-    // Suspending a thread does not wait until it has stopped, this does.
-    for (size_t i = 0; i < count_; ++i) {
-      g_context.ContextFlags = CONTEXT_CONTROL;
-      g_nt.get_context_thread(g_threads[i], &g_context);
-    }
   }
-  ~ScopedSuspendThreads() {
-    for (size_t i = 0; i < count_; ++i) {
-      g_nt.resume_thread(g_threads[i], nullptr);
-      CloseHandle(g_threads[i]);
-    }
-  }
-  ScopedSuspendThreads(const ScopedSuspendThreads&) = delete;
-  ScopedSuspendThreads& operator=(const ScopedSuspendThreads&) = delete;
 
-  size_t count() const { return count_; }
-  // Threads that this process may not open are left out of the list without an
-  // error. That is so for all of them in the sandbox of a renderer.
-  bool is_complete() const { return is_complete_; }
-
- private:
   size_t count_ = 0;
+  bool is_listed_ = false;
   bool is_complete_ = false;
 };
 
@@ -425,6 +550,7 @@ enum Rule : uint8_t {
   kCheckRanges,
   kCheckSystemClass,
   kCheckProcessClass,
+  kCheckMessage,
 };
 
 struct Call {
@@ -450,7 +576,8 @@ constexpr Call kCalls[] = {
     {"NtRemoveIoCompletionEx", kCheckPointers, 0b11010, true},
     {"NtDelayExecution", kCheckPointers, 0b10, true},
     {"NtSignalAndWaitForSingleObject", kCheckPointers, 0b1000, true},
-    {"NtAlpcSendWaitReceivePort", kRestore, 0, true},
+    {"NtAlpcSendWaitReceivePort", kCheckMessage, 0, true},
+    {"NtAlpcQueryInformation", kCheckPointers, 0b10100, false},
     {"NtYieldExecution", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadId", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadIdEx", kCheckPointers, 0b10, false},
@@ -526,9 +653,11 @@ constexpr const char* kUnchangedCalls[] = {"NtContinue", "NtContinueEx",
 struct Module {
   uint8_t* first = nullptr;  // Stub.
   uint8_t* last = nullptr;
-  bool has_gate = false;
 };
-Module g_modules[2];  // ntdll.dll and win32u.dll
+bool g_has_gate = false;
+// ntdll.dll and win32u.dll. A process that may not use windows has no
+// win32u.dll and does not need it, since all of its calls fail.
+Module g_modules[2];
 // The distance of each stub from the first one of its module, in units of 16
 // bytes, plus one.
 uint16_t g_stubs[2][kNumbersPerModule];
@@ -538,6 +667,12 @@ uint8_t g_rules[2][kNumbersPerModule];  // Index in kCalls plus one, or 0.
 constexpr size_t kMaxExtraStubs = 64;
 uint8_t* g_extra_stubs[kMaxExtraStubs];
 size_t g_extra_stub_count = 0;
+// Copies of stubs that the sandbox has replaced, which are used instead.
+constexpr size_t kMaxCopies = 32;
+uint8_t* g_copies[kMaxCopies];
+uint32_t g_copy_numbers[kMaxCopies];
+size_t g_copy_count = 0;
+bool g_has_unknown_copies = false;
 uintptr_t g_waiting[64];  // Instruction pointers of waiting threads.
 size_t g_waiting_count = 0;
 uintptr_t g_callback_dispatcher = 0;
@@ -554,12 +689,26 @@ uint8_t* StubOf(uint32_t number) {
   const uint32_t index = number - (module ? kWindowNumbers : 0);
   if (index < kNumbersPerModule && g_stubs[module][index] != 0)
     return g_modules[module].first + (g_stubs[module][index] - 1) * size_t{16};
+  for (size_t i = 0; i < g_copy_count; ++i) {
+    if (g_copy_numbers[i] == number)
+      return g_copies[i];
+  }
   Crash();
 }
 
 bool IsStub(const uint8_t* code) {
   return memcmp(code, kStubStart, sizeof(kStubStart)) == 0 && code[6] == 0 &&
          code[7] == 0 && memcmp(code + 8, kStubEnd, sizeof(kStubEnd)) == 0;
+}
+
+// What the sandbox leaves of a stub: "mov rax, <address>; jmp rax", and the
+// end.
+bool IsReplaced(const uint8_t* stub) {
+  constexpr size_t kUnchanged = 16;
+  return stub[0] == 0x48 && stub[1] == 0xB8 && stub[10] == 0xFF &&
+         stub[11] == 0xE0 &&
+         memcmp(stub + kUnchanged, kStubEnd + kUnchanged - 8,
+                kStubSize - kUnchanged) == 0;
 }
 
 uint32_t NumberOf(const uint8_t* stub) {
@@ -612,16 +761,38 @@ uintptr_t EndOfModule(HMODULE handle) {
   return base + headers->OptionalHeader.SizeOfImage;
 }
 
+// Stubs are in the order of their numbers. This is only right if there is a
+// copy with the number.
+uint32_t NumberOfReplaced(const uint8_t* first, const uint8_t* stub) {
+  constexpr size_t kDistance = 32;
+  uint32_t distance = 0;
+  while (static_cast<size_t>(stub - first) >= kDistance) {
+    stub -= kDistance;
+    ++distance;
+    if (IsStub(stub))
+      return NumberOf(stub) + distance;
+  }
+  return ~0u;
+}
+
 // Finds all stubs of a module. Returns false if one of them was changed by
 // somebody else, or if anything looks different.
 bool FindStubs(size_t index, HMODULE handle) {
   Module& module = g_modules[index];
   const uintptr_t base = reinterpret_cast<uintptr_t>(handle);
   const uintptr_t end = EndOfModule(handle);
+  uint8_t* replaced[kMaxCopies];
+  size_t replaced_count = 0;
   if (!ForEachStub(base, end,
                    [&](uint8_t* stub) {
                      if (index == 0 && IsHooked(stub))
                        return true;
+                     if (index == 0 && IsReplaced(stub)) {
+                       if (replaced_count == g_copy_count)
+                         return false;
+                       replaced[replaced_count++] = stub;
+                       return true;
+                     }
                      if (!IsStub(stub))
                        return false;
                      if (!module.first)
@@ -656,14 +827,34 @@ bool FindStubs(size_t index, HMODULE handle) {
           })) {
     return false;
   }
+  if (index == 0) {
+    // Each of them needs its copy, and the other way round. There can be a
+    // further stub with the same number, which was not replaced.
+    if (replaced_count != g_copy_count)
+      return false;
+    for (size_t i = 0; i < replaced_count; ++i) {
+      const uint32_t number = NumberOfReplaced(module.first, replaced[i]);
+      uint32_t* const copies_end = g_copy_numbers + g_copy_count;
+      if (number >= kNumbersPerModule ||
+          std::find(g_copy_numbers, copies_end, number) == copies_end) {
+        return false;
+      }
+      for (size_t k = 0; k < i; ++k) {
+        if (NumberOfReplaced(module.first, replaced[k]) == number)
+          return false;
+      }
+    }
+  }
   for (size_t i = 0; i < std::size(kCalls); ++i) {
     const auto* stub = reinterpret_cast<const uint8_t*>(
         GetProcAddress(handle, kCalls[i].name));
     if (!stub)
       continue;
-    if (!IsStub(stub))
+    const bool is_replaced = index == 0 && IsReplaced(stub);
+    if (!IsStub(stub) && (!is_replaced || kCalls[i].waits))
       return false;
-    const uint32_t number = NumberOf(stub);
+    const uint32_t number =
+        is_replaced ? NumberOfReplaced(module.first, stub) : NumberOf(stub);
     g_rules[index][number - offset] = static_cast<uint8_t>(i + 1);
     if (!kCalls[i].waits)
       continue;
@@ -823,6 +1014,20 @@ bool AddGateToStub(uint8_t* stub) {
   return true;
 }
 
+// The code that the sandbox runs instead of a stub calls the copy in the end.
+bool AddGateToCopy(uint8_t* copy) {
+  if (!IsStub(copy) || g_code_used + 64 > kCodeSize)
+    return false;
+  if (!MakeWritable(copy, copy + kStubSize, true))
+    return false;
+  // jmp [rip]: 14 bytes, so the end with the system call stays.
+  const uint8_t* const target = EmitGatedStub(copy);
+  constexpr uint8_t kJump[] = {0xFF, 0x25, 0, 0, 0, 0};
+  memcpy(copy, kJump, sizeof(kJump));
+  memcpy(copy + sizeof(kJump), &target, sizeof(target));
+  return MakeWritable(copy, copy + kStubSize, false);
+}
+
 // Changes all stubs. No other thread may be in the middle of one, except behind
 // the syscall instruction, which stays the same: that is where FindPins() found
 // them all, and they cannot go on. If this fails half way, those that were
@@ -833,7 +1038,9 @@ bool InstallGate() {
   if (!g_gate_entry)
     EmitGateEntry();
   for (size_t index = 0; index < std::size(g_modules); ++index) {
-    Module& module = g_modules[index];
+    const Module& module = g_modules[index];
+    if (!module.first)
+      continue;
     if (!MakeWritable(module.first, module.last + 32, true))
       return false;
     for (uint32_t i = 0; i < kNumbersPerModule; ++i) {
@@ -849,8 +1056,12 @@ bool InstallGate() {
     }
     if (!MakeWritable(module.first, module.last + 32, false))
       return false;
-    module.has_gate = true;
   }
+  for (size_t i = 0; i < g_copy_count; ++i) {
+    if (!AddGateToCopy(g_copies[i]))
+      return false;
+  }
+  g_has_gate = true;
   return MakeWritable(g_code, g_code + kCodeSize, false);
 }
 
@@ -1814,6 +2025,17 @@ bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
       return number_in(1) == kPagePriority && number_in(2) == 1 && range &&
              restore_range(range[0], range[1]);
     }
+    case kCheckMessage: {
+      // RPC of Windows, whose threads may wake up in an idle process. It has its
+      // own memory, so anything else is somebody who is not known here.
+      for (size_t i = 2; i < 8; ++i) {
+        if (IsInRanges(address_in(i)))
+          return false;
+      }
+      // At 6, a message says where it lists memory for the receiver to read.
+      const auto* const message = static_cast<const uint16_t*>(argument(2));
+      return !message || message[3] == 0;
+    }
     case kCheckSystemClass: {
       // Basic, performance, file cache, memory usage, physical memory: numbers
       // only.
@@ -1988,6 +2210,15 @@ bool IsZero(const uint8_t* page) {
   return true;
 }
 
+// The sandbox does that to renderers. It cannot be undone.
+bool IsWindowSystemDisabled() {
+  PROCESS_MITIGATION_SYSTEM_CALL_DISABLE_POLICY policy = {};
+  return GetProcessMitigationPolicy(GetCurrentProcess(),
+                                    ProcessSystemCallDisablePolicy, &policy,
+                                    sizeof(policy)) &&
+         policy.DisallowWin32kSystemCalls;
+}
+
 // The addresses of pages whose age is being measured, later of those that did
 // not come back.
 uintptr_t* g_candidates = nullptr;
@@ -2020,11 +2251,11 @@ Step PackUnits(WorkArea* area, size_t count) {
   ScopedLock lock;
   const uint64_t start = Microseconds();
   ScopedSuspendThreads suspended;
-  if (!suspended.is_complete() || !FindPins(suspended.count())) {
+  if (!suspended.can_pack() || !FindPins(suspended.count())) {
     g_statistics.busy++;
     return Step::kBusy;
   }
-  if (!g_modules[1].has_gate && !InstallGate()) {
+  if (!g_has_gate && !InstallGate()) {
     g_initialized = false;
     return Step::kFull;
   }
@@ -2296,13 +2527,30 @@ bool PrepareUnit(WorkArea* area,
 
 }  // namespace
 
+void UseInSandbox(ThreadList threads, void* const* copies, size_t count) {
+  g_thread_list = threads;
+  for (size_t i = 0; i < count; ++i) {
+    if (!copies[i])
+      continue;
+    auto* const copy = static_cast<uint8_t*>(copies[i]);
+    if (g_copy_count == kMaxCopies || !IsStub(copy)) {
+      g_has_unknown_copies = true;
+      return;
+    }
+    g_copy_numbers[g_copy_count] = NumberOf(copy);
+    g_copies[g_copy_count++] = copy;
+  }
+}
+
 bool Initialize() {
   static bool attempted = false;
   if (attempted)
     return g_initialized;
   attempted = true;
-  if (*reinterpret_cast<const volatile uint8_t*>(kSystemCallFlag) & 1)
+  if (*reinterpret_cast<const volatile uint8_t*>(kSystemCallFlag) & 1 ||
+      g_has_unknown_copies) {
     return false;
+  }
   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
   const auto get = [ntdll](const char* name, auto* function) {
     *function = reinterpret_cast<std::remove_pointer_t<decltype(function)>>(
@@ -2329,11 +2577,13 @@ bool Initialize() {
     return false;
   // Otherwise it might be loaded later, without a gate.
   HMODULE win32u = GetModuleHandleW(L"win32u.dll");
-  if (!win32u)
+  if (!win32u && !IsWindowSystemDisabled()) {
     win32u = LoadLibraryW(L"win32u.dll");
-  if (!win32u)
-    return false;
-  const std::pair<HMODULE, HMODULE> modules = std::minmax(ntdll, win32u);
+    if (!win32u)
+      return false;
+  }
+  const std::pair<HMODULE, HMODULE> modules =
+      std::minmax(ntdll, win32u ? win32u : ntdll);
   g_code = AllocateNear(reinterpret_cast<uintptr_t>(modules.first),
                         EndOfModule(modules.second));
   if (!g_code)
@@ -2384,6 +2634,7 @@ bool Initialize() {
     if (!InstallHooks())
       Crash();
     g_initialized = true;
+    g_is_sandboxed = g_thread_list != nullptr;
   }
   VirtualProtect(g_code, kCodeSize, PAGE_EXECUTE_READ, &old);
   return g_initialized;
@@ -2451,10 +2702,13 @@ Result Mark(Scope scope) {
   ScopedTrust trust;
   if (!g_initialized)
     return Result::kNothing;
-  if (!g_modules[0].first && (!FindStubs(0, GetModuleHandleW(L"ntdll.dll")) ||
-                              !FindStubs(1, GetModuleHandleW(L"win32u.dll")))) {
-    g_initialized = false;
-    return Result::kNothing;
+  if (!g_modules[0].first) {
+    const HMODULE win32u = GetModuleHandleW(L"win32u.dll");
+    if (!FindStubs(0, GetModuleHandleW(L"ntdll.dll")) ||
+        (win32u ? !FindStubs(1, win32u) : !IsWindowSystemDisabled())) {
+      g_initialized = false;
+      return Result::kNothing;
+    }
   }
   if (!g_arena) {
     g_arena = static_cast<uint8_t*>(
@@ -2546,7 +2800,7 @@ Result Pack() {
       g_initialized = false;
       return Result::kNothing;
     }
-    if (!FindPins(suspended.count())) {
+    if (!suspended.can_pack() || !FindPins(suspended.count())) {
       g_statistics.busy++;
       return Result::kBusy;
     }

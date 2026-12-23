@@ -48,6 +48,14 @@ void IncludeProcessHeaps();
 // any thread but never on two at the same time.
 uint32_t Tick();
 
+// For a process in the sandbox, before Initialize(). There, Windows does not
+// let a process see its own threads, and the sandbox has replaced system calls.
+// `threads` stores the handle and the id of each thread and returns how many
+// there are; it is called with the lock below. `copies` are the original system
+// calls, which the replacements use; entries may be null.
+using ThreadList = size_t (*)(void** handles, uint32_t* ids, size_t capacity);
+void UseInSandbox(ThreadList threads, void* const* copies, size_t count);
+
 // Any thread.
 void RestoreAll();
 

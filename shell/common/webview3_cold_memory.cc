@@ -28,14 +28,24 @@
 #include "partition_alloc/internal/compressed_pages.h"
 #include "partition_alloc/internal/partition_address_space_internal.h"
 #include "sandbox/policy/switches.h"
+#include "sandbox/win/src/interceptors.h"
+#include "sandbox/win/src/sandbox_types.h"
 #include "shell/common/cold_memory_win.h"
 #include "third_party/blink/public/common/switches.h"
 #include "v8/include/cppgc/internal/caged-heap.h"
 #include "v8/include/v8-heap-packing.h"
 
+namespace sandbox {
+
+SANDBOX_INTERCEPT OriginalFunctions g_originals;
+
+}  // namespace sandbox
+
 namespace electron {
 
 const char kWebView3PackColdMemorySwitch[] = "webview3-pack-cold-memory";
+const char kWebView3PackSandboxedMemorySwitch[] =
+    "webview3-pack-sandboxed-memory";
 const char kWebView3TraceColdMemorySwitch[] = "webview3-trace-cold-memory";
 
 namespace {
@@ -194,6 +204,15 @@ void MaybeInitializeColdMemoryPacking(const base::CommandLine& command_line) {
   }
   // So that asynchronous I/O, which refers to malloc memory, is recognized.
   AddReservations();
+  // The browser process has filled them in before a process in the sandbox
+  // starts.
+  const auto& originals = sandbox::g_originals.functions;
+  if (std::ranges::any_of(originals, [](void* copy) { return copy; })) {
+    if (!command_line.HasSwitch(kWebView3PackSandboxedMemorySwitch))
+      return;
+    cold_memory::UseInSandbox(&v8::GetHeapPackingThreads, originals,
+                              std::size(originals));
+  }
   g_is_initialized = cold_memory::Initialize();
   if (g_is_initialized) {
     partition_alloc::g_compressed_pages_query.store(

@@ -22,6 +22,10 @@ enumerate its threads, so a TLS callback keeps a registry of them. It does so in
 every process, also without the flag. An embedder that suspends threads in an
 exception handler itself shares a lock through v8::SetHeapPackingLock().
 
+A thread stays in the registry until it has ended, so that it is still suspended
+while the destructors of its thread-local variables run, and an embedder that
+shares the lock gets the list from v8::GetHeapPackingThreads().
+
 Idle heap reductions visit all of the heap, which would restore it. Skip them
 while little is new since the last one, and keep the memory reducer from
 starting a GC that a pending reduction makes unnecessary.
@@ -71,10 +75,10 @@ index 0422764baa98b2c4117478602b2c94c648a85cad..cd67b24ff217777c49aee6670d2c3cc6
      "src/heap/memory-measurement.cc",
 diff --git a/include/v8-heap-packing.h b/include/v8-heap-packing.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a415069d30ccf12f42c5641b44f6ae7a43e6144
+index 0000000000000000000000000000000000000000..1b9c23e9d53204cdaaba75a04658ea7e2f05a765
 --- /dev/null
 +++ b/include/v8-heap-packing.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,73 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -132,11 +136,24 @@ index 0000000000000000000000000000000000000000..5a415069d30ccf12f42c5641b44f6ae7
 + */
 +V8_EXPORT void SetHeapPackingLock(std::atomic<uint32_t>* lock);
 +
++/**
++ * Lists the threads of the process, for such an embedder: in the sandbox of a
++ * renderer, Windows does not show a process its own threads. Stores up to
++ * `capacity` handles, which stay property of V8, and the id of each thread, and
++ * returns their number, or 0 if there are more. The caller has to hold the lock
++ * from before this call until it is done with the handles.
++ *
++ * A thread that has just been created is missing until it calls V8's TLS
++ * callback, which needs the lock. One that has ended may still be listed.
++ */
++V8_EXPORT size_t GetHeapPackingThreads(void** handles, uint32_t* ids,
++                                       size_t capacity);
++
 +}  // namespace v8
 +
 +#endif  // V8_HEAP_PACKING_H_
 diff --git a/src/api/api.cc b/src/api/api.cc
-index d57ff86963aaece89266bb81b674e3969cab603d..bb81b1ffbba2ed2c9fe6ca730249ab6e16f176b6 100644
+index d57ff86963aaece89266bb81b674e3969cab603d..62546e20c78488a682949d738e257724402931f5 100644
 --- a/src/api/api.cc
 +++ b/src/api/api.cc
 @@ -33,6 +33,7 @@
@@ -155,7 +172,7 @@ index d57ff86963aaece89266bb81b674e3969cab603d..bb81b1ffbba2ed2c9fe6ca730249ab6e
  #include "src/heap/heap-layout-inl.h"
  #include "src/heap/heap-write-barrier.h"
  #include "src/heap/safepoint.h"
-@@ -4421,6 +4423,18 @@ void CommitWasmMemoryRange(const void* start, size_t length) {
+@@ -4421,6 +4423,26 @@ void CommitWasmMemoryRange(const void* start, size_t length) {
  #endif
  }
  
@@ -168,6 +185,14 @@ index d57ff86963aaece89266bb81b674e3969cab603d..bb81b1ffbba2ed2c9fe6ca730249ab6e
 +void SetHeapPackingLock(std::atomic<uint32_t>* lock) {
 +#if V8_HEAP_PACKING_SUPPORTED
 +  i::PackedMemory::SetLock(lock);
++#endif
++}
++
++size_t GetHeapPackingThreads(void** handles, uint32_t* ids, size_t capacity) {
++#if V8_HEAP_PACKING_SUPPORTED
++  return i::PackedMemory::GetThreads(handles, ids, capacity);
++#else
++  return 0;
 +#endif
 +}
 +
@@ -1380,10 +1405,10 @@ index cad98d6f84cd9a0750bf672e0aa947e72b9a9185..0d105345729034eb5cd64f8a0283c362
    static State Step(const State& state, const Event& event);
 diff --git a/src/heap/packed-memory.cc b/src/heap/packed-memory.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d900315106d7ace0
+index 0000000000000000000000000000000000000000..fc842dca80d660314fa43332779efd1d1b8d0ecb
 --- /dev/null
 +++ b/src/heap/packed-memory.cc
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,951 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1557,13 +1582,27 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +    if (reason == DLL_PROCESS_ATTACH || reason == DLL_THREAD_ATTACH) {
 +      Add();
 +    } else if (reason == DLL_THREAD_DETACH) {
-+      Remove();
++      // It still runs destructors of thread-local variables, so it has to be
++      // suspended like others until it is gone.
++      Lock lock;
++      Thread* const thread = Find(GetCurrentThreadId());
++      if (thread != nullptr) thread->is_ending = true;
 +    }
 +  }
 +
 +  // Requires the lock.
 +  static bool AreAllKnown() {
++    RemoveEnded();
 +    return !is_incomplete_ && Find(GetCurrentThreadId()) != nullptr;
++  }
++
++  static size_t Get(void** handles, uint32_t* ids, size_t capacity) {
++    if (count_ > capacity) return 0;
++    for (size_t i = 0; i < count_; ++i) {
++      handles[i] = threads_[i].handle;
++      ids[i] = threads_[i].id;
++    }
++    return count_;
 +  }
 +
 + private:
@@ -1573,6 +1612,7 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +    HANDLE handle;
 +    DWORD id;
 +    bool is_suspended;
++    bool is_ending;
 +  };
 +
 +  static Thread* Find(DWORD id) {
@@ -1586,9 +1626,12 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +    HANDLE handle = nullptr;
 +    const bool success = DuplicateHandle(
 +        GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
-+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
++        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
++            THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++        FALSE, 0);
 +    const DWORD id = GetCurrentThreadId();
 +    Lock lock;
++    RemoveEnded();
 +    // One that was terminated did not remove itself.
 +    Thread* thread = Find(id);
 +    if (thread != nullptr) {
@@ -1603,15 +1646,20 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +      if (thread != nullptr) *thread = threads_[--count_];
 +      return;
 +    }
-+    *thread = {handle, id, false};
++    *thread = {handle, id, false, false};
 +  }
 +
-+  static void Remove() {
-+    Lock lock;
-+    Thread* const thread = Find(GetCurrentThreadId());
-+    if (thread == nullptr) return;
-+    CloseHandle(thread->handle);
-+    *thread = threads_[--count_];
++  // The id of a thread is not used again as long as there is a handle to it.
++  static void RemoveEnded() {
++    for (size_t i = 0; i < count_;) {
++      if (threads_[i].is_ending &&
++          WaitForSingleObject(threads_[i].handle, 0) == WAIT_OBJECT_0) {
++        CloseHandle(threads_[i].handle);
++        threads_[i] = threads_[--count_];
++      } else {
++        ++i;
++      }
++    }
 +  }
 +
 +  static Thread threads_[4096];
@@ -1622,6 +1670,11 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +PackedMemory::Threads::Thread PackedMemory::Threads::threads_[4096];
 +size_t PackedMemory::Threads::count_ = 0;
 +bool PackedMemory::Threads::is_incomplete_ = false;
++
++size_t PackedMemory::GetThreads(void** handles, uint32_t* ids,
++                                size_t capacity) {
++  return Threads::Get(handles, ids, capacity);
++}
 +
 +struct PackedMemoryThreadCallback {
 +  static void NTAPI Run(void* module, DWORD reason, void* reserved) {
@@ -2291,12 +2344,14 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +}  // namespace v8::internal
 +
 +// As in base/threading/thread_local_storage_win.cc: the linker collects all TLS
-+// callbacks between .CRT$XLA and .CRT$XLZ, and must not discard this one.
++// callbacks between .CRT$XLA and .CRT$XLZ, and must not discard this one. It
++// comes first: constructors of thread-local variables run in .CRT$XLC, and may
++// already use memory that another thread is restoring.
 +#ifdef _WIN64
 +#pragma comment(linker, "/INCLUDE:_tls_used")
 +#pragma comment(linker, "/INCLUDE:v8_packed_memory_thread_callback")
 +extern "C" {
-+#pragma const_seg(".CRT$XLC")
++#pragma const_seg(".CRT$XLAA")
 +extern const PIMAGE_TLS_CALLBACK v8_packed_memory_thread_callback;
 +const PIMAGE_TLS_CALLBACK v8_packed_memory_thread_callback =
 +    v8::internal::PackedMemoryThreadCallback::Run;
@@ -2307,10 +2362,10 @@ index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d9003151
 +#endif  // V8_HEAP_PACKING_SUPPORTED
 diff --git a/src/heap/packed-memory.h b/src/heap/packed-memory.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..317a675fc8cd9d6a0e38968663bfb39c396ee138
+index 0000000000000000000000000000000000000000..189abccbfa2e3fecb31ec814c5ee41dd06e9fcb2
 --- /dev/null
 +++ b/src/heap/packed-memory.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,190 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2377,6 +2432,8 @@ index 0000000000000000000000000000000000000000..317a675fc8cd9d6a0e38968663bfb39c
 +  static void SetCodec(const HeapPackingCodec& codec);
 +  // See v8::SetHeapPackingLock().
 +  static void SetLock(std::atomic<uint32_t>* lock);
++  // See v8::GetHeapPackingThreads().
++  static size_t GetThreads(void** handles, uint32_t* ids, size_t capacity);
 +  static bool HasCodec();
 +
 +  PackedMemory();
