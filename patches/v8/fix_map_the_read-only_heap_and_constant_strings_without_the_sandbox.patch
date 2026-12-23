@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: fix: map the read-only heap and constant strings without the sandbox
+
+Both replace reserved memory with views of their files, which Windows only
+allows for memory that was reserved as a placeholder. The sandbox reserves its
+address space like that. Without the sandbox, the pointer compression cage was
+an ordinary reservation, so nothing was mapped and each process kept private
+copies of the read-only heap and of all strings, about 2.4 MiB together,
+without any sign of it.
+
+Reserve the cage as a placeholder and turn it into one reservation. Views can
+be split out of that later. The page allocator frees only the first of the
+resulting pieces, so free the others before the cage goes away. If the cage
+cannot be reserved like that, it is an ordinary reservation as before.
+
+Say so on stderr if a file is there but was not mapped, or not completely.
+
+diff --git a/src/heap/read-only-heap-image.h b/src/heap/read-only-heap-image.h
+--- a/src/heap/read-only-heap-image.h
++++ b/src/heap/read-only-heap-image.h
+@@ -25,6 +25,16 @@
+ 
+   ReadOnlyHeapImage() = delete;
+ 
++#ifndef V8_ENABLE_SANDBOX
++  // Only memory that was reserved in a certain way can be replaced with views.
++  // The sandbox reserves all of its memory like that. Without it, this reserves
++  // the cage. Returns null if that is not possible. Any other reservation works
++  // then, but nothing can be mapped.
++  static void* ReserveCage(size_t size, size_t alignment);
++  // Views split the reservation. Has to be called before the page allocator
++  // frees the cage, which only frees the piece at the start.
++  static void FreeAllButFirstPiece(void* cage, size_t size);
++#endif
+   // Replaces sealed pages with views of the image, if one was set. Returns for
+   // each page whether it was replaced: those that contain absolute addresses,
+   // which depend on where the executable was loaded, may differ and stay.
+@@ -46,6 +56,8 @@
+   // read-only view. If that fails the memory stays reserved.
+   static bool MapAt(void* section, size_t file_offset, void* address,
+                     size_t size);
++  // Tells whoever starts the process with a file that has no effect.
++  static void ReportNotMapped(const char* what, const char* why);
+   // Turns a view back into reserved memory, as page allocators expect it.
+   static void UnmapPage(void* address, size_t allocation_size);
+ };
+diff --git a/src/heap/read-only-heap-image.cc b/src/heap/read-only-heap-image.cc
+--- a/src/heap/read-only-heap-image.cc
++++ b/src/heap/read-only-heap-image.cc
+@@ -54,6 +54,7 @@
+ // Not in the import libraries V8 links against.
+ constexpr DWORD kReplacePlaceholder = 0x00004000;
+ constexpr DWORD kPreservePlaceholder = 0x00000002;
++constexpr DWORD kReserveNewPlaceholder = 0x00040000;
+ 
+ template <typename Function>
+ Function GetKernelFunction(const char* name) {
+@@ -182,13 +183,20 @@
+   }
+   if (image_section == nullptr) return {};
+ 
++  constexpr char kName[] = "read-only heap";
+   const auto map_view_of_file_3 =
+       GetKernelFunction<MapViewOfFile3Function>("MapViewOfFile3");
+-  if (!map_view_of_file_3) return {};
++  if (!map_view_of_file_3) {
++    ReportNotMapped(kName, "Windows is too old");
++    return {};
++  }
+ 
+   const char* const file = static_cast<const char*>(
+       MapViewOfFile(image_section, FILE_MAP_READ, 0, 0, 0));
+-  if (file == nullptr) return {};
++  if (file == nullptr) {
++    ReportNotMapped(kName, "cannot read the file");
++    return {};
++  }
+ 
+   // The file holds one image per snapshot. Take the one that fits best.
+   const ImageHeader* header = nullptr;
+@@ -212,6 +220,13 @@
+     position += candidate->image_size;
+   }
+ 
++  if (std::count(equal.begin(), equal.end(), true) !=
++      static_cast<ptrdiff_t>(pages.size())) {
++    ReportNotMapped(kName, equal.empty() ? "the file is for a different heap"
++                                         : "some pages differ from the file");
++  }
++
++  bool is_replaceable = true;
+   for (size_t i = 0; i < equal.size(); i++) {
+     if (!equal[i]) continue;
+     void* const start = reinterpret_cast<void*>(pages[i].address);
+@@ -230,6 +245,10 @@
+ #endif
+     // Only memory that came from a placeholder can become one again.
+     if (!VirtualFree(start, size, MEM_RELEASE | kPreservePlaceholder)) {
++      if (is_replaceable) {
++        ReportNotMapped(kName, "its memory cannot be replaced");
++        is_replaceable = false;
++      }
+       equal[i] = false;
+       continue;
+     }
+@@ -254,6 +273,40 @@
+ }
+ 
+ #ifndef V8_ENABLE_SANDBOX
++// static
++void* ReadOnlyHeapImage::ReserveCage(size_t size, size_t alignment) {
++  const auto virtual_alloc_2 =
++      GetKernelFunction<VirtualAlloc2Function>("VirtualAlloc2");
++  if (!virtual_alloc_2) return nullptr;
++  MEM_ADDRESS_REQUIREMENTS requirements = {};
++  requirements.Alignment = alignment;
++  MEM_EXTENDED_PARAMETER parameter = {};
++  parameter.Type = MemExtendedParameterAddressRequirements;
++  parameter.Pointer = &requirements;
++  void* const cage =
++      virtual_alloc_2(GetCurrentProcess(), nullptr, size,
++                      MEM_RESERVE | kReserveNewPlaceholder, PAGE_NOACCESS,
++                      &parameter, 1);
++  // Memory in a placeholder cannot be committed. A reservation that replaces
++  // one can, and parts of it can still become placeholders again.
++  if (cage != nullptr) ReservePlaceholder(cage, size);
++  return cage;
++}
++
++// static
++void ReadOnlyHeapImage::FreeAllButFirstPiece(void* cage, size_t size) {
++  for (size_t offset = 0; offset < size;) {
++    MEMORY_BASIC_INFORMATION info;
++    CHECK_NE(0, VirtualQuery(static_cast<char*>(cage) + offset, &info,
++                             sizeof(info)));
++    // All views are gone by now.
++    if (info.State != MEM_FREE && info.AllocationBase != cage) {
++      CHECK(VirtualFree(info.AllocationBase, 0, MEM_RELEASE));
++    }
++    offset += info.RegionSize;
++  }
++}
++
+ // static
+ void ReadOnlyHeapImage::SetMetadata(uintptr_t page, uintptr_t metadata) {
+   uintptr_t* const field = reinterpret_cast<uintptr_t*>(page + kMetadataOffset);
+@@ -289,6 +342,13 @@
+ }
+ 
+ // static
++void ReadOnlyHeapImage::ReportNotMapped(const char* what, const char* why) {
++  fprintf(stderr, "WebView3: %s NOT MAPPED: %s (error %lu)\n", what, why,
++          GetLastError());
++  fflush(stderr);
++}
++
++// static
+ void ReadOnlyHeapImage::UnmapPage(void* address, size_t allocation_size) {
+   CHECK(GetKernelFunction<UnmapViewOfFile2Function>("UnmapViewOfFile2")(
+       GetCurrentProcess(), address, kPreservePlaceholder));
+@@ -310,6 +370,24 @@
+ 
+ namespace internal {
+ 
++#ifndef V8_ENABLE_SANDBOX
++// static
++void* ReadOnlyHeapImage::ReserveCage(size_t size, size_t alignment) {
++  return nullptr;
++}
++
++// static
++void ReadOnlyHeapImage::FreeAllButFirstPiece(void* cage, size_t size) {}
++
++// static
++void ReadOnlyHeapImage::SetMetadata(uintptr_t page, uintptr_t metadata) {
++  UNREACHABLE();
++}
++#endif
++
++// static
++void ReadOnlyHeapImage::ReportNotMapped(const char* what, const char* why) {}
++
+ // static
+ std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
+                                               const std::vector<Page>& pages,
+diff --git a/src/init/isolate-group.cc b/src/init/isolate-group.cc
+--- a/src/init/isolate-group.cc
++++ b/src/init/isolate-group.cc
+@@ -15,6 +15,7 @@
+ #include "src/execution/isolate.h"
+ #include "src/heap/code-range.h"
+ #include "src/heap/memory-pool.h"
++#include "src/heap/read-only-heap-image.h"
+ #include "src/heap/read-only-heap.h"
+ #include "src/heap/read-only-spaces.h"
+ #include "src/heap/safepoint.h"
+@@ -138,6 +139,10 @@
+ 
+ #ifdef V8_COMPRESS_POINTERS
+   DCHECK(reservation_.IsReserved());
++#ifndef V8_ENABLE_SANDBOX
++  ReadOnlyHeapImage::FreeAllButFirstPiece(
++      reinterpret_cast<void*>(reservation_.base()), reservation_.size());
++#endif  // V8_ENABLE_SANDBOX
+   reservation_.Free();
+ #endif  // V8_COMPRESS_POINTERS
+ 
+@@ -224,7 +229,13 @@
+   DCHECK(!reservation_.IsReserved());
+   process_wide_ = process_wide;
+   PtrComprCageReservationParams params;
+-  if (!reservation_.InitReservation(params)) {
++  base::AddressRegion existing_reservation;
++  if (void* const cage = ReadOnlyHeapImage::ReserveCage(
++          params.reservation_size, params.base_alignment)) {
++    existing_reservation = base::AddressRegion(reinterpret_cast<Address>(cage),
++                                               params.reservation_size);
++  }
++  if (!reservation_.InitReservation(params, existing_reservation)) {
+     V8::FatalProcessOutOfMemory(
+         nullptr,
+         "Failed to reserve virtual memory for process-wide V8 "
+diff --git a/src/objects/constant-strings.cc b/src/objects/constant-strings.cc
+--- a/src/objects/constant-strings.cc
++++ b/src/objects/constant-strings.cc
+@@ -136,6 +136,7 @@
+ // static
+ void ConstantStrings::SetUp(Isolate* isolate) {
+   if (section_ == nullptr || is_available()) return;
++  constexpr char kName[] = "constant strings";
+   static_assert(sizeof(Header) <= kFileAlignment);
+   if (file_size_ < kFileAlignment) return;
+   if (file_ == nullptr) {
+@@ -157,6 +158,8 @@
+       !base::bits::IsPowerOfTwo(header.table_capacity) ||
+       header.string_count >= header.table_capacity ||
+       header.table_offset + table_size > file_size_) {
++    ReadOnlyHeapImage::ReportNotMapped(kName,
++                                       "the file is for a different heap");
+     return;
+   }
+ 
+@@ -167,10 +170,14 @@
+   void* const reserved =
+       page_allocator->AllocatePages(start, header.pages_size, kRegularPageSize,
+                                     v8::PageAllocator::kNoAccess);
+-  if (reserved == nullptr) return;
++  if (reserved == nullptr) {
++    ReadOnlyHeapImage::ReportNotMapped(kName, "no space");
++    return;
++  }
+   if (reserved != start ||
+       !ReadOnlyHeapImage::MapAt(section_, kFileAlignment, start,
+                                 header.pages_size)) {
++    ReadOnlyHeapImage::ReportNotMapped(kName, "its memory cannot be replaced");
+     CHECK(page_allocator->FreePages(reserved, header.pages_size));
+     return;
+   }

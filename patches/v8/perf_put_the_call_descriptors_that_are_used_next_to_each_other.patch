@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: put the call descriptors that are used next to each other
+
+They are initialized on first use since they became lazy, but each in its own
+place in a table of 48 KiB: 28 descriptors of a process were on 9 pages. Hand out
+the entries in the order of first use, and find them by an index of 2 bytes.
+
+diff --git a/src/codegen/interface-descriptors.h b/src/codegen/interface-descriptors.h
+--- a/src/codegen/interface-descriptors.h
++++ b/src/codegen/interface-descriptors.h
+@@ -351,28 +351,28 @@
+   // any thread.
+   static CallInterfaceDescriptorData* call_descriptor_data(
+       CallDescriptors::Key key) {
+-    if (V8_UNLIKELY(states_[key].load(std::memory_order_acquire) !=
+-                    State::kInitialized)) {
+-      InitializeDescriptor(key);
+-    }
+-    return &call_descriptor_data_[key];
++    const uint16_t index = indexes_[key].load(std::memory_order_acquire);
++    if (V8_UNLIKELY(index == 0)) return InitializeDescriptor(key);
++    return &call_descriptor_data_[index - 1];
+   }
+ 
+   static Key GetKey(const CallInterfaceDescriptorData* data) {
+     ptrdiff_t index = data - call_descriptor_data_;
+     DCHECK_LE(0, index);
+     DCHECK_LT(index, CallDescriptors::NUMBER_OF_DESCRIPTORS);
+-    return static_cast<CallDescriptors::Key>(index);
++    return static_cast<CallDescriptors::Key>(keys_[index]);
+   }
+ 
+  private:
+-  enum class State : uint8_t { kUninitialized, kInitializing, kInitialized };
+-
+-  static void InitializeDescriptor(Key key);
+-
++  static CallInterfaceDescriptorData* InitializeDescriptor(Key key);
++
++  // In the order of first use, so that they are on few pages.
+   static CallInterfaceDescriptorData
+       call_descriptor_data_[NUMBER_OF_DESCRIPTORS];
+-  static std::atomic<State> states_[NUMBER_OF_DESCRIPTORS];
++  static uint16_t keys_[NUMBER_OF_DESCRIPTORS];
++  static int used_;
++  // By key: 1 + the index of the data; 0 before it is initialized.
++  static std::atomic<uint16_t> indexes_[NUMBER_OF_DESCRIPTORS];
+ };
+ 
+ #if defined(V8_TARGET_ARCH_IA32)
+diff --git a/src/codegen/interface-descriptors.cc b/src/codegen/interface-descriptors.cc
+--- a/src/codegen/interface-descriptors.cc
++++ b/src/codegen/interface-descriptors.cc
+@@ -111,11 +111,16 @@
+     CallDescriptors::call_descriptor_data_[NUMBER_OF_DESCRIPTORS];
+ 
+ // static
+-std::atomic<CallDescriptors::State>
+-    CallDescriptors::states_[NUMBER_OF_DESCRIPTORS];
+-
+-// static
+-void CallDescriptors::InitializeDescriptor(Key key) {
++uint16_t CallDescriptors::keys_[NUMBER_OF_DESCRIPTORS];
++
++// static
++int CallDescriptors::used_ = 0;
++
++// static
++std::atomic<uint16_t> CallDescriptors::indexes_[NUMBER_OF_DESCRIPTORS];
++
++// static
++CallInterfaceDescriptorData* CallDescriptors::InitializeDescriptor(Key key) {
+   using Initializer = void (*)(CallInterfaceDescriptorData*);
+   static constexpr Initializer kInitializers[] = {
+ #define INTERFACE_DESCRIPTOR(name, ...)   \
+@@ -131,12 +136,14 @@
+   // data asks for that same data.
+   static base::LazyRecursiveMutex mutex = LAZY_RECURSIVE_MUTEX_INITIALIZER;
+   base::RecursiveMutexGuard guard(mutex.Pointer());
+-  if (states_[key].load(std::memory_order_relaxed) != State::kUninitialized) {
+-    return;
+-  }
+-  states_[key].store(State::kInitializing, std::memory_order_relaxed);
+-  kInitializers[key](&call_descriptor_data_[key]);
+-  states_[key].store(State::kInitialized, std::memory_order_release);
++  for (int i = used_; i-- > 0;) {
++    if (keys_[i] == key) return &call_descriptor_data_[i];
++  }
++  const int index = used_++;
++  keys_[index] = key;
++  kInitializers[key](&call_descriptor_data_[index]);
++  indexes_[key].store(index + 1, std::memory_order_release);
++  return &call_descriptor_data_[index];
+ }
+ 
+ void CallDescriptors::InitializeOncePerProcess() {
+@@ -156,12 +163,12 @@
+ 
+ void CallDescriptors::TearDown() {
+   for (int key = 0; key < NUMBER_OF_DESCRIPTORS; key++) {
+-    if (states_[key].load(std::memory_order_relaxed) == State::kUninitialized) {
+-      continue;
+-    }
+-    call_descriptor_data_[key].Reset();
+-    states_[key].store(State::kUninitialized, std::memory_order_relaxed);
+-  }
++    const uint16_t index = indexes_[key].load(std::memory_order_relaxed);
++    if (index == 0) continue;
++    call_descriptor_data_[index - 1].Reset();
++    indexes_[key].store(0, std::memory_order_relaxed);
++  }
++  used_ = 0;
+ }
+ 
+ const char* CallInterfaceDescriptor::DebugName() const {

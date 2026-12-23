@@ -23,12 +23,10 @@
 #include "base/i18n/language_tag.h"
 #include "base/i18n/tag_converters.h"
 #include "base/memory/self_deleting.h"
-#include "base/native_library.h"
 #include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/process/process_metrics.h"
-#include "base/scoped_native_library.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/browser_process.h"
@@ -194,6 +192,7 @@
 #include "shell/browser/electron_crypto_module_delegate_nss.h"
 #elif BUILDFLAG(IS_WIN)
 #include "net/ssl/client_cert_store_win.h"
+#include "shell/browser/win/install_dir_access.h"
 #elif BUILDFLAG(IS_MAC)
 #include "net/ssl/client_cert_store_mac.h"
 #elif defined(USE_OPENSSL)
@@ -746,11 +745,15 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
 #if BUILDFLAG(IS_WIN)
     // Append --app-user-model-id.
     PWSTR current_app_id;
-    // Often the only function of shell32.dll that the process needs.
-    base::ScopedNativeLibrary shell32(base::LoadSystemLibrary(L"shell32.dll"));
-    const auto get_app_id = reinterpret_cast<
-        decltype(&::GetCurrentProcessExplicitAppUserModelID)>(
-        shell32.GetFunctionPointer("GetCurrentProcessExplicitAppUserModelID"));
+    // Whoever has set an ID has loaded shell32.dll. Do not load it to ask.
+    const HMODULE shell32 = ::GetModuleHandleW(L"shell32.dll");
+    const auto get_app_id =
+        shell32
+            ? reinterpret_cast<
+                  decltype(&::GetCurrentProcessExplicitAppUserModelID)>(
+                  ::GetProcAddress(shell32,
+                                   "GetCurrentProcessExplicitAppUserModelID"))
+            : nullptr;
     if (get_app_id && SUCCEEDED(get_app_id(&current_app_id))) {
       command_line->AppendSwitchNative(switches::kAppUserModelId,
                                        current_app_id);
@@ -797,6 +800,16 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
     renderer_process_sandboxed_[unsafe_process_id] =
         !command_line->HasSwitch(sandbox::policy::switches::kNoSandbox);
   }
+
+#if BUILDFLAG(IS_WIN)
+  // Before the first process with a sandbox.
+  if (!command_line->HasSwitch(sandbox::policy::switches::kNoSandbox)) {
+    [[maybe_unused]] static const bool checked = [] {
+      CheckSandboxedProcessesCanReadInstallDir();
+      return true;
+    }();
+  }
+#endif
 }
 
 // attempt to get api key from env

@@ -6,10 +6,12 @@
 #include "net/base/filename_util.h"
 #include "url/gurl.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -147,6 +149,28 @@ std::shared_ptr<Archive> GetOrCreateAsarArchive(const base::FilePath& path) {
 
   // didn't have it, couldn't create it
   return nullptr;
+}
+
+base::span<const uint8_t> FindMappedBytes(
+    base::span<const base::span<const uint8_t>> pieces,
+    std::shared_ptr<Archive>* archive) {
+  std::vector<std::shared_ptr<Archive>> archives;
+  {
+    base::AutoLock auto_lock(GetArchiveCacheLock());
+    for (const auto& [path, other] : GetArchiveCache()) {
+      if (std::ranges::find(archives, other) == archives.end())
+        archives.push_back(other);
+    }
+  }
+  for (std::shared_ptr<Archive>& candidate : archives) {
+    const base::span<const uint8_t> bytes = candidate->FindMappedBytes(pieces);
+    if (!bytes.empty()) {
+      if (archive)
+        *archive = std::move(candidate);
+      return bytes;
+    }
+  }
+  return {};
 }
 
 bool GetAsarArchivePath(const base::FilePath& full_path,

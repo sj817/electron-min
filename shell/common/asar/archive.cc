@@ -1139,6 +1139,60 @@ base::span<const uint8_t> Archive::MappedBytes(uint64_t offset,
   return bytes.subspan(static_cast<size_t>(offset), size);
 }
 
+base::span<const uint8_t> Archive::FindMappedBytes(
+    base::span<const base::span<const uint8_t>> pieces) {
+  if (!index_ || header_validated_)
+    return {};
+  size_t size = 0;
+  for (const auto& piece : pieces)
+    size += piece.size();
+  constexpr uint16_t kFlags = Index::kIsDict | Index::kLinkKey |
+                              Index::kFilesKey | Index::kSize |
+                              Index::kOffset | Index::kUnpacked;
+  constexpr uint16_t kIsFile = Index::kIsDict | Index::kSize | Index::kOffset;
+  for (const Index::Node& node : index_->nodes) {
+    if ((node.flags & kFlags) != kIsFile || node.size() < 0 ||
+        static_cast<size_t>(node.size()) != size) {
+      continue;
+    }
+    const base::span<const uint8_t> bytes =
+        MappedBytes(node.offset() + header_size_, node.size());
+    base::span<const uint8_t> rest = bytes;
+    for (const auto& piece : pieces) {
+      if (rest.size() < piece.size() || rest.first(piece.size()) != piece)
+        break;
+      rest = rest.subspan(piece.size());
+    }
+    if (!bytes.empty() && rest.empty())
+      return bytes;
+  }
+  return {};
+}
+
+std::unique_ptr<base::MemoryMappedFile> Archive::MapWritableCopy(
+    base::span<const uint8_t> bytes) {
+  base::File file;
+  int64_t offset = 0;
+  {
+    base::AutoLock auto_lock(mapping_lock_);
+    if (!mapping_)
+      return nullptr;
+    offset = bytes.data() - mapping_->bytes().data();
+    CHECK_GE(offset, 0);
+    CHECK_LE(static_cast<size_t>(offset) + bytes.size(),
+             mapping_->bytes().size());
+    electron::ScopedAllowBlockingForElectron allow_blocking;
+    file = file_.Duplicate();
+  }
+  auto copy = std::make_unique<base::MemoryMappedFile>();
+  electron::ScopedAllowBlockingForElectron allow_blocking;
+  if (!copy->Initialize(std::move(file), {offset, bytes.size()},
+                        base::MemoryMappedFile::READ_WRITE_COPY)) {
+    return nullptr;
+  }
+  return copy;
+}
+
 base::File Archive::DuplicateFile() {
   // Duplicate() on an invalid file returns an invalid file.
   electron::ScopedAllowBlockingForElectron allow_blocking;

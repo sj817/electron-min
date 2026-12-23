@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: do not load libraries into the main process that few apps need
+
+Each of these had 30 to 140 KiB of private memory in libraries and heaps, in
+every app from its start:
+
+- An extension of drag and drop, with which windows also take part in the drags
+  of Windows Runtime apps (dataexchange, twinapi.appcore, clbcatq). OLE registers
+  the window before that and goes on without the extension if there is none.
+- Access rights of the process token against processes of a lower integrity
+  level (ntmarta, advapi32, sechost, msvcrt).
+- Notifications of cameras and other devices (cfgmgr32), before anybody asked
+  for devices.
+- WinHTTP, to read the proxy settings (iphlpapi, dhcpcsvc, dhcpcsvc6), also if
+  the registry says that there is no proxy.
+- cryptbase, in case that something needs it later.
+
+diff --git a/ui/base/dragdrop/drop_target_win.cc b/ui/base/dragdrop/drop_target_win.cc
+--- a/ui/base/dragdrop/drop_target_win.cc
++++ b/ui/base/dragdrop/drop_target_win.cc
+@@ -7,8 +7,39 @@
+ #include <shlobj.h>
+ 
+ #include "base/check.h"
++#include "base/no_destructor.h"
++#include "base/win/iat_patch_function.h"
+ 
+ namespace ui {
++
++namespace {
++
++LSTATUS WINAPI OpenKeyButNotOfExtension(HKEY key,
++                                        LPCWSTR name,
++                                        DWORD options,
++                                        REGSAM access,
++                                        PHKEY result) {
++  if (key == HKEY_LOCAL_MACHINE && name &&
++      !::lstrcmpiW(name, L"SOFTWARE\\Microsoft\\Ole\\Extensions")) {
++    return ERROR_FILE_NOT_FOUND;
++  }
++  return ::RegOpenKeyExW(key, name, options, access, result);
++}
++
++// RegisterDragDrop() also makes an object of the class that this key names, and
++// tells it of the window. Its libraries have about 0.1 MiB of private memory.
++// It is for drags that start in the core window of a Windows Runtime app. OLE
++// ignores errors with it.
++void DoWithoutDragDropExtension() {
++  static base::NoDestructor<base::win::IATPatchFunction> patch;
++  if (!patch->is_patched()) {
++    patch->Patch(L"ole32.dll", "api-ms-win-core-registry-l1-1-0.dll",
++                 "RegOpenKeyExW",
++                 reinterpret_cast<void*>(&OpenKeyButNotOfExtension));
++  }
++}
++
++}  // namespace
+ 
+ IDropTargetHelper* DropTargetWin::cached_drop_target_helper_ = nullptr;
+ 
+@@ -19,6 +50,7 @@
+ void DropTargetWin::Init(HWND hwnd) {
+   CHECK(!hwnd_, base::NotFatalUntil::M163);
+   CHECK(hwnd, base::NotFatalUntil::M163);
++  DoWithoutDragDropExtension();
+   HRESULT result = RegisterDragDrop(hwnd, this);
+   // TODO(crbug.com/585893735): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+diff --git a/content/app/sandbox_helper_win.cc b/content/app/sandbox_helper_win.cc
+--- a/content/app/sandbox_helper_win.cc
++++ b/content/app/sandbox_helper_win.cc
+@@ -34,8 +34,7 @@
+ 
+     // Ensure the proper mitigations are enforced for the browser process.
+     info->broker_services->RatchetDownSecurityMitigations(
+-        sandbox::MITIGATION_DEP | sandbox::MITIGATION_DEP_NO_ATL_THUNK |
+-        sandbox::MITIGATION_HARDEN_TOKEN_IL_POLICY);
++        sandbox::MITIGATION_DEP | sandbox::MITIGATION_DEP_NO_ATL_THUNK);
+     // Note: these mitigations are "post-startup".  Some mitigations that need
+     // to be enabled sooner (e.g. MITIGATION_EXTENSION_POINT_DISABLE) are done
+     // so in Chrome_ELF.
+diff --git a/base/system/system_monitor.h b/base/system/system_monitor.h
+--- a/base/system/system_monitor.h
++++ b/base/system/system_monitor.h
+@@ -6,7 +6,10 @@
+ #define BASE_SYSTEM_SYSTEM_MONITOR_H_
+ 
+ #include "base/base_export.h"
++#include "base/functional/callback.h"
+ #include "base/observer_list_threadsafe.h"
++#include "base/synchronization/lock.h"
++#include "base/thread_annotations.h"
+ #include "build/build_config.h"
+ 
+ namespace base {
+@@ -50,6 +53,10 @@
+   // Must not be called from within a notification callback.
+   void AddDevicesChangedObserver(DevicesChangedObserver* obs);
+ 
++  // Called once, on the thread that adds the first observer: nobody has to watch
++  // the devices before that.
++  void SetFirstObserverCallback(OnceClosure callback);
++
+   // Remove an existing observer.
+   // Can be called from any thread.
+   // Must not be called from within a notification callback.
+@@ -68,6 +75,9 @@
+ 
+   scoped_refptr<ObserverListThreadSafe<DevicesChangedObserver>>
+       devices_changed_observer_list_;
++  Lock first_observer_lock_;
++  bool has_observer_ GUARDED_BY(first_observer_lock_) = false;
++  OnceClosure first_observer_callback_ GUARDED_BY(first_observer_lock_);
+ };
+ 
+ }  // namespace base
+diff --git a/base/system/system_monitor.cc b/base/system/system_monitor.cc
+--- a/base/system/system_monitor.cc
++++ b/base/system/system_monitor.cc
+@@ -36,6 +36,26 @@
+ 
+ void SystemMonitor::AddDevicesChangedObserver(DevicesChangedObserver* obs) {
+   devices_changed_observer_list_->AddObserver(obs);
++  OnceClosure callback;
++  {
++    AutoLock lock(first_observer_lock_);
++    has_observer_ = true;
++    callback = std::move(first_observer_callback_);
++  }
++  if (callback) {
++    std::move(callback).Run();
++  }
++}
++
++void SystemMonitor::SetFirstObserverCallback(OnceClosure callback) {
++  {
++    AutoLock lock(first_observer_lock_);
++    if (!has_observer_) {
++      first_observer_callback_ = std::move(callback);
++      return;
++    }
++  }
++  std::move(callback).Run();
+ }
+ 
+ void SystemMonitor::RemoveDevicesChangedObserver(DevicesChangedObserver* obs) {
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -46,6 +46,7 @@
+ #include "base/synchronization/lock_metrics_recorder.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/system/system_monitor.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/current_thread.h"
+ #include "base/task/deferred_sequenced_task_runner.h"
+ #include "base/task/execution_fence.h"
+@@ -1555,7 +1556,13 @@
+ #if BUILDFLAG(IS_WIN)
+   if (!base::FeatureList::IsEnabled(
+           video_capture::features::kWinCameraMonitoringInVideoCaptureService)) {
+-    system_message_window_ = std::make_unique<media::SystemMessageWindowWin>();
++    base::SystemMonitor::Get()->SetFirstObserverCallback(
++        base::BindPostTaskToCurrentDefault(base::BindOnce([] {
++          if (BrowserMainLoop* loop = GetInstance()) {
++            loop->system_message_window_ =
++                std::make_unique<media::SystemMessageWindowWin>();
++          }
++        })));
+   }
+ #elif (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && defined(USE_UDEV)
+   device_monitor_linux_ = std::make_unique<media::DeviceMonitorLinux>();
+diff --git a/services/network/network_service.cc b/services/network/network_service.cc
+--- a/services/network/network_service.cc
++++ b/services/network/network_service.cc
+@@ -127,22 +127,11 @@
+ #include "components/vrp_flags/vrp_flags_impl.h"  // nogncheck
+ #endif                                            // BUILDFLAG(ENABLE_VRP_FLAGS)
+ 
+-#if BUILDFLAG(IS_WIN)
+-#include "base/native_library.h"
+-#endif  // BUILDFLAG(IS_WIN)
+-
+ namespace network {
+ 
+ namespace {
+ 
+ NetworkService* g_network_service = nullptr;
+-
+-#if BUILDFLAG(IS_WIN)
+-void PrewarmCryptbaseLibrary() {
+-  TRACE_EVENT("loading", "PrewarmCryptbaseLibrary");
+-  base::PinSystemLibrary(FILE_PATH_LITERAL("cryptbase.dll"));
+-}
+-#endif  // BUILDFLAG(IS_WIN)
+ 
+ std::unique_ptr<net::NetworkChangeNotifier> CreateNetworkChangeNotifierIfNeeded(
+     net::NetworkChangeNotifier::ConnectionType initial_connection_type,
+@@ -410,16 +399,6 @@
+   if (base::FeatureList::IsEnabled(net::features::kNetTaskScheduler)) {
+     net::NetTaskScheduler::MaybeCreate();
+   }
+-
+-#if BUILDFLAG(IS_WIN)
+-  if (base::FeatureList::IsEnabled(features::kPrewarmCryptbase)) {
+-    base::ThreadPool::PostTask(
+-        FROM_HERE,
+-        {base::MayBlock(), base::ThreadPolicy::MUST_USE_FOREGROUND,
+-         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+-        base::BindOnce(&PrewarmCryptbaseLibrary));
+-  }
+-#endif  // BUILDFLAG(IS_WIN)
+ 
+   ContentDecodingInterceptor::SetIsNetworkServiceRunningInTheCurrentProcess(
+       true, {});
+diff --git a/net/proxy_resolution/win/proxy_config_service_win.cc b/net/proxy_resolution/win/proxy_config_service_win.cc
+--- a/net/proxy_resolution/win/proxy_config_service_win.cc
++++ b/net/proxy_resolution/win/proxy_config_service_win.cc
+@@ -9,6 +9,8 @@
+ #include <winhttp.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <string_view>
+ 
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+@@ -42,6 +44,60 @@
+   }
+ }
+ 
++// Whether no connection has a proxy or a script, going by the registry alone.
++// Settings of the computer instead of the user are left to WinHTTP. A VPN that
++// differs from the other connections only in looking for a proxy by itself is
++// not taken into account.
++bool IsDirectConfig(bool* auto_detect) {
++  constexpr wchar_t kPolicy[] =
++      L"SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\"
++      L"Internet Settings";
++  base::win::RegKey policy;
++  if (policy.Open(HKEY_LOCAL_MACHINE, kPolicy, KEY_QUERY_VALUE) !=
++          ERROR_FILE_NOT_FOUND &&
++      policy.HasValue(L"ProxySettingsPerUser")) {
++    return false;
++  }
++
++  base::win::RegKey connections(
++      HKEY_CURRENT_USER,
++      L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\"
++      L"Connections",
++      KEY_QUERY_VALUE);
++  bool has_default = false;
++  for (DWORD i = 0;; ++i) {
++    // A version, a counter and flags come before the names of the servers.
++    constexpr DWORD kDirect = 1;
++    constexpr DWORD kAutoDetect = 8;
++    std::array<DWORD, 512> settings;
++    std::array<wchar_t, 512> name;
++    DWORD size = sizeof(settings);
++    DWORD name_length = name.size();
++    const LSTATUS status = ::RegEnumValueW(
++        connections.Handle(), i, name.data(), &name_length, nullptr, nullptr,
++        reinterpret_cast<BYTE*>(settings.data()), &size);
++    if (status == ERROR_NO_MORE_ITEMS) {
++      return has_default;
++    }
++    if (status != ERROR_SUCCESS) {
++      return false;
++    }
++    const std::wstring_view connection(name.data(), name_length);
++    if (connection == L"WinHttpSettings" ||
++        connection == L"SavedLegacySettings") {
++      continue;  // Of services, and a copy for old programs.
++    }
++    if (size < 3 * sizeof(DWORD) ||
++        (settings[2] & ~(kDirect | kAutoDetect)) != 0) {
++      return false;
++    }
++    if (connection == L"DefaultConnectionSettings") {
++      has_default = true;
++      *auto_detect = (settings[2] & kAutoDetect) != 0;
++    }
++  }
++}
++
+ }  // namespace
+ 
+ ProxyConfigServiceWin::ProxyConfigServiceWin(
+@@ -176,6 +232,14 @@
+ void ProxyConfigServiceWin::GetCurrentProxyConfig(
+     const NetworkTrafficAnnotationTag traffic_annotation,
+     ProxyConfigWithAnnotation* config) {
++  if (bool auto_detect; IsDirectConfig(&auto_detect)) {
++    ProxyConfig proxy_config;
++    proxy_config.set_auto_detect(auto_detect);
++    proxy_config.set_from_system(true);
++    *config = ProxyConfigWithAnnotation(proxy_config, traffic_annotation);
++    return;
++  }
++
+   // Only keep the library for this call: the settings are read once, and again
+   // when they change. The proxy resolver loads it for itself if there is a
+   // script for the configuration.
+diff --git a/base/files/file_win.cc b/base/files/file_win.cc
+--- a/base/files/file_win.cc
++++ b/base/files/file_win.cc
+@@ -487,12 +487,9 @@
+       DCHECK(!base::FilePath::CompareEqualIgnoreCase(FILE_PATH_LITERAL(".dll"),
+                                                      path.Extension()));
+ 
+-      // It is possible that the ACE could not be added if the file was created
+-      // in a path for which the caller does not have WRITE_DAC access. In this
+-      // case, ignore the error since if this is occurring then it's likely the
+-      // file cannot be opened for write and more serious I/O failures are
+-      // occurring or about to occur.
+-      std::ignore = PreventExecuteMapping(path);
++      // The file does not get an entry that denies to run it, as it does
++      // upstream: that is against a page which writes a program into a file of
++      // the profile, and needs the security libraries of Windows.
+     }
+   } else {
+     error_details_ = GetLastFileError();

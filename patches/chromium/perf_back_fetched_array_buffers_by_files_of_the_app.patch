@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: back fetched array buffers by files of the app
+
+An array buffer with exactly the bytes of a file of the app can be a private view
+of that file, which only takes memory for the pages that are written to. An app
+that fetches a WebAssembly module and keeps the buffer has it in memory twice
+otherwise.
+
+diff --git a/third_party/blink/public/BUILD.gn b/third_party/blink/public/BUILD.gn
+index e4de3f3..2794f29 100644
+--- a/third_party/blink/public/BUILD.gn
++++ b/third_party/blink/public/BUILD.gn
+@@ -219,6 +219,7 @@ source_set("blink_headers") {
+     "platform/web_input_event_result.h",
+     "platform/web_isolated_world_info.h",
+     "platform/web_loader_freeze_mode.h",
++    "platform/web_mapped_copy.h",
+     "platform/web_mapped_resource.h",
+     "platform/web_media_key_system_configuration.h",
+     "platform/web_media_key_system_media_capability.h",
+diff --git a/third_party/blink/public/platform/web_mapped_copy.h b/third_party/blink/public/platform/web_mapped_copy.h
+new file mode 100644
+index 0000000..cd8a01f
+--- /dev/null
++++ b/third_party/blink/public/platform/web_mapped_copy.h
+@@ -0,0 +1,40 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_COPY_H_
++#define THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_COPY_H_
++
++#include <cstdint>
++#include <memory>
++
++#include "base/containers/span.h"
++#include "third_party/blink/public/platform/web_common.h"
++
++namespace blink {
++
++// A copy of bytes that are also in a file of the app. It is a view of that file:
++// its pages are shared, and cost private memory only once they are written to.
++class BLINK_PLATFORM_EXPORT WebMappedCopy {
++ public:
++  using Provider = std::unique_ptr<WebMappedCopy> (*)(
++      base::span<const base::span<const uint8_t>> bytes);
++
++  virtual ~WebMappedCopy() = default;
++
++  // May start at any address.
++  virtual base::span<uint8_t> Bytes() = 0;
++
++  // Sets the function that looks for the bytes, which it gets in pieces. It
++  // returns null if no file has them. Called on any thread. Call before the
++  // first page is loaded.
++  static void SetProvider(Provider provider);
++
++  // Null for what is too small to be worth it, too.
++  static std::unique_ptr<WebMappedCopy> Create(
++      base::span<const base::span<const uint8_t>> bytes);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_COPY_H_
+diff --git a/third_party/blink/renderer/core/fetch/fetch_data_loader.cc b/third_party/blink/renderer/core/fetch/fetch_data_loader.cc
+index 236090e..9f325f7 100644
+--- a/third_party/blink/renderer/core/fetch/fetch_data_loader.cc
++++ b/third_party/blink/renderer/core/fetch/fetch_data_loader.cc
+@@ -17,6 +17,7 @@
+ #include "third_party/blink/renderer/core/fileapi/file.h"
+ #include "third_party/blink/renderer/core/html/forms/form_data.h"
+ #include "third_party/blink/renderer/core/html/parser/text_resource_decoder.h"
++#include "third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h"
+ #include "third_party/blink/renderer/platform/file_metadata.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/heap/prefinalizer.h"
+@@ -231,6 +232,10 @@ class FetchDataLoaderAsArrayBuffer final : public FetchDataLoader,
+ 
+   // Builds a DOMArrayBuffer from the received bytes.
+   DOMArrayBuffer* BuildArrayBuffer() {
++    if (DOMArrayBuffer* mapped = CreateMappedArrayBuffer(*buffer_)) {
++      buffer_->Clear();
++      return mapped;
++    }
+     DOMArrayBuffer* result = DOMArrayBuffer::CreateUninitializedOrNull(
+         base::checked_cast<unsigned>(buffer_->size()), 1);
+     // Handle a failed allocation.
+diff --git a/third_party/blink/renderer/core/typed_arrays/build.gni b/third_party/blink/renderer/core/typed_arrays/build.gni
+index 0f1f25b..cdf890e 100644
+--- a/third_party/blink/renderer/core/typed_arrays/build.gni
++++ b/third_party/blink/renderer/core/typed_arrays/build.gni
+@@ -7,6 +7,8 @@ blink_core_sources_typed_arrays = [
+   "array_buffer/array_buffer_contents.h",
+   "array_buffer_view_helpers.h",
+   "dom_array_buffer.cc",
++  "mapped_array_buffer.cc",
++  "mapped_array_buffer.h",
+   "dom_array_buffer.h",
+   "dom_array_buffer_base.h",
+   "dom_array_buffer_util.cc",
+diff --git a/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.cc b/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.cc
+new file mode 100644
+index 0000000..66d0231
+--- /dev/null
++++ b/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.cc
+@@ -0,0 +1,44 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "third_party/blink/public/platform/web_mapped_copy.h"
++#include "third_party/blink/renderer/core/typed_arrays/array_buffer/array_buffer_contents.h"
++#include "third_party/blink/renderer/core/typed_arrays/dom_array_buffer.h"
++#include "third_party/blink/renderer/platform/wtf/shared_buffer.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
++#include "v8/include/v8-array-buffer.h"
++
++namespace blink {
++
++DOMArrayBuffer* CreateMappedArrayBuffer(const SharedBuffer& bytes) {
++#if defined(V8_ENABLE_SANDBOX)
++  // All array buffers have to be inside of the sandbox.
++  return nullptr;
++#else
++  Vector<base::span<const uint8_t>> pieces;
++  for (const auto& piece : bytes) {
++    pieces.push_back(base::as_bytes(piece));
++  }
++  std::unique_ptr<WebMappedCopy> copy = WebMappedCopy::Create(pieces);
++  if (!copy) {
++    return nullptr;
++  }
++  const base::span<uint8_t> data = copy->Bytes();
++  return DOMArrayBuffer::Create(
++      ArrayBufferContents(v8::ArrayBuffer::NewBackingStore(
++          data.data(), data.size(),
++          [](void*, size_t, void* copy) {
++            delete static_cast<WebMappedCopy*>(copy);
++          },
++          copy.release())));
++#endif  // defined(V8_ENABLE_SANDBOX)
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h b/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h
+new file mode 100644
+index 0000000..d4f6509
+--- /dev/null
++++ b/third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h
+@@ -0,0 +1,21 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_TYPED_ARRAYS_MAPPED_ARRAY_BUFFER_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_TYPED_ARRAYS_MAPPED_ARRAY_BUFFER_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++
++namespace blink {
++
++class DOMArrayBuffer;
++class SharedBuffer;
++
++// An array buffer with `bytes` that takes no private memory until it is written
++// to, if they are what a file of the app contains. Otherwise null.
++CORE_EXPORT DOMArrayBuffer* CreateMappedArrayBuffer(const SharedBuffer& bytes);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_TYPED_ARRAYS_MAPPED_ARRAY_BUFFER_H_
+diff --git a/third_party/blink/renderer/core/xmlhttprequest/xml_http_request.cc b/third_party/blink/renderer/core/xmlhttprequest/xml_http_request.cc
+index d2725d4..de5585c 100644
+--- a/third_party/blink/renderer/core/xmlhttprequest/xml_http_request.cc
++++ b/third_party/blink/renderer/core/xmlhttprequest/xml_http_request.cc
+@@ -79,6 +79,7 @@
+ #include "third_party/blink/renderer/core/typed_arrays/dom_array_buffer.h"
+ #include "third_party/blink/renderer/core/typed_arrays/dom_array_buffer_view.h"
+ #include "third_party/blink/renderer/core/typed_arrays/dom_typed_array.h"
++#include "third_party/blink/renderer/core/typed_arrays/mapped_array_buffer.h"
+ #include "third_party/blink/renderer/core/url/url_search_params.h"
+ #include "third_party/blink/renderer/core/xmlhttprequest/xml_http_request_upload.h"
+ #include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
+@@ -417,9 +418,15 @@ DOMArrayBuffer* XMLHttpRequest::ResponseArrayBuffer() {
+ 
+   if (!response_array_buffer_ && !response_array_buffer_failure_) {
+     if (binary_response_builder_ && binary_response_builder_->size()) {
+-      DOMArrayBuffer* buffer = DOMArrayBuffer::CreateUninitializedOrNull(
+-          binary_response_builder_->size(), 1);
++      DOMArrayBuffer* buffer =
++          CreateMappedArrayBuffer(*binary_response_builder_);
+       if (buffer) {
++        response_array_buffer_ = buffer;
++      } else {
++        buffer = DOMArrayBuffer::CreateUninitializedOrNull(
++            binary_response_builder_->size(), 1);
++      }
++      if (buffer && !response_array_buffer_) {
+         bool result = binary_response_builder_->GetBytes(buffer->ByteSpan());
+         DCHECK(result);
+         response_array_buffer_ = buffer;
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+index 128c895..324f81e 100644
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -682,6 +682,7 @@ component("platform") {
+     "exported/web_http_body.cc",
+     "exported/web_icon_sizes_parser.cc",
+     "exported/web_image_generator.cc",
++    "exported/web_mapped_copy.cc",
+     "exported/web_media_player_client.cc",
+     "exported/web_media_player_encrypted_media_client.cc",
+     "exported/web_media_player_source.cc",
+diff --git a/third_party/blink/renderer/platform/exported/web_mapped_copy.cc b/third_party/blink/renderer/platform/exported/web_mapped_copy.cc
+new file mode 100644
+index 0000000..a0da91b
+--- /dev/null
++++ b/third_party/blink/renderer/platform/exported/web_mapped_copy.cc
+@@ -0,0 +1,39 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/public/platform/web_mapped_copy.h"
++
++#include <cstddef>
++#include <memory>
++
++#include "base/containers/span.h"
++
++namespace blink {
++
++namespace {
++
++WebMappedCopy::Provider g_provider = nullptr;
++
++// A view takes 64 KiB of address space, and two of its pages also have other
++// bytes in them.
++constexpr size_t kMinSize = 32 * 1024;
++
++}  // namespace
++
++// static
++void WebMappedCopy::SetProvider(Provider provider) {
++  g_provider = provider;
++}
++
++// static
++std::unique_ptr<WebMappedCopy> WebMappedCopy::Create(
++    base::span<const base::span<const uint8_t>> bytes) {
++  size_t size = 0;
++  for (const auto& piece : bytes) {
++    size += piece.size();
++  }
++  return g_provider && size >= kMinSize ? g_provider(bytes) : nullptr;
++}
++
++}  // namespace blink

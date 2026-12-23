@@ -1148,16 +1148,16 @@ bool InstallGate() {
 
 // Everything that the kernel may write to, or read, after the call returned.
 struct Operation {
-  std::atomic<IO_STATUS_BLOCK*> status;
-  std::atomic<uint32_t> busy;  // The call has not returned yet.
-  uint32_t unknown;            // Not 0: refers to memory in an unknown way.
+  std::atomic<IO_STATUS_BLOCK*> status{nullptr};
+  std::atomic<uint32_t> busy{0};  // The call has not returned yet.
+  uint32_t unknown = 0;           // Not 0: refers to memory in an unknown way.
   // Not one array of pairs, to do without padding.
-  const void* buffers[6];
-  uint32_t sizes[6];
+  const void* buffers[6] = {};
+  uint32_t sizes[6] = {};
 };
 constexpr size_t kMaxOperations = 256;
 constexpr size_t kProbes = 32;
-Operation g_operations[kMaxOperations];
+constinit Operation g_operations[kMaxOperations];
 std::atomic<uint32_t> g_lost_operations{0};
 
 bool IsPending(IO_STATUS_BLOCK* block) {

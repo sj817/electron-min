@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: do not load the window and media libraries into every renderer
+
+A renderer has no windows, but asked user32 for the caret blink time, system
+colors and high contrast, told it that the process has started, watched three
+keys of the registry for themes, and set up ffmpeg before there was any media.
+That kept user32, gdi32, gdi32full, win32u, imm32, msvcp_win, uxtheme, combase,
+shcore and ffmpeg in memory, about 0.3 MiB of private pages.
+
+Answer in renderers as if the system kept them from using user32, which is how
+Chrome's sandboxed renderers run. The browser process sends them all of these
+settings. FilePath compared names with user32, too. CharUpperW comes from
+kernelbase (see the executable's build file), which is always there.
+
+Split the command line with kernelbase, if it can. Set up ffmpeg, libvpx and
+libaom when one of them is used for the first time.
+
+diff --git a/base/win/win_util.cc b/base/win/win_util.cc
+--- a/base/win/win_util.cc
++++ b/base/win/win_util.cc
+@@ -980,6 +980,14 @@
+ 
+ bool IsUser32AndGdi32Available() {
+   static const bool is_user32_and_gdi32_available = [] {
++    // Renderers have no windows. Nothing keeps them from using the libraries,
++    // but nothing should load them there without need.
++    if (CommandLine::InitializedForCurrentProcess() &&
++        CommandLine::ForCurrentProcess()->GetSwitchValueNative("type") ==
++            L"renderer") {
++      return false;
++    }
++
+     // USER32 and GDI32 cannot be used if win32k syscalls are disabled.
+     PROCESS_MITIGATION_SYSTEM_CALL_DISABLE_POLICY policy = {};
+     if (::GetProcessMitigationPolicy(::GetCurrentProcess(),
+diff --git a/base/files/file_path.cc b/base/files/file_path.cc
+--- a/base/files/file_path.cc
++++ b/base/files/file_path.cc
+@@ -1022,7 +1022,6 @@
+   // conversions regardless of locale. The STL alternative, towupper, has a
+   // locale consideration that prevents it from converting all characters by
+   // default.
+-  CHECK(win::IsUser32AndGdi32Available());
+   // Perform character-wise upper case comparison rather than using the
+   // fully Unicode-aware CompareString(). For details see:
+   // http://blogs.msdn.com/michkap/archive/2005/10/17/481600.aspx
+diff --git a/base/command_line.cc b/base/command_line.cc
+--- a/base/command_line.cc
++++ b/base/command_line.cc
+@@ -620,9 +620,13 @@
+   wchar_t** args = NULL;
+   // When calling CommandLineToArgvW, use the apiset if available.
+   // Doing so will bypass loading shell32.dll on Windows.
+-  HMODULE downlevel_shell32_dll =
+-      ::LoadLibraryEx(L"api-ms-win-downlevel-shell32-l1-1-0.dll", nullptr,
+-                      LOAD_LIBRARY_SEARCH_SYSTEM32);
++  // The apiset stands for shcore.dll, unless kernelbase.dll has the function.
++  HMODULE downlevel_shell32_dll = ::LoadLibraryEx(
++      ::GetProcAddress(::GetModuleHandle(L"kernelbase.dll"),
++                       "CommandLineToArgvW")
++          ? L"kernelbase.dll"
++          : L"api-ms-win-downlevel-shell32-l1-1-0.dll",
++      nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (downlevel_shell32_dll) {
+     auto command_line_to_argv_w_proc =
+         reinterpret_cast<decltype(::CommandLineToArgvW)*>(
+diff --git a/content/renderer/render_thread_impl.cc b/content/renderer/render_thread_impl.cc
+--- a/content/renderer/render_thread_impl.cc
++++ b/content/renderer/render_thread_impl.cc
+@@ -122,7 +122,6 @@
+ #include "gpu/ipc/client/gpu_channel_host.h"
+ #include "ipc/ipc_channel.h"
+ #include "media/base/decoder_factory.h"
+-#include "media/base/media.h"
+ #include "media/base/media_switches.h"
+ #include "media/media_buildflags.h"
+ #include "media/mojo/clients/mojo_codec_factory.h"
+@@ -625,10 +624,6 @@
+     is_gpu_compositing_disabled_ = true;
+   }
+ 
+-  // Note that under Linux, the media library will normally already have
+-  // been initialized by the Zygote before this instance became a Renderer.
+-  media::InitializeMediaLibrary();
+-
+   mojo::PendingRemote<discardable_memory::mojom::DiscardableSharedMemoryManager>
+       manager_remote;
+   BindHostReceiver(manager_remote.InitWithNewPipeAndPassReceiver());
+diff --git a/media/filters/ffmpeg_glue.cc b/media/filters/ffmpeg_glue.cc
+--- a/media/filters/ffmpeg_glue.cc
++++ b/media/filters/ffmpeg_glue.cc
+@@ -14,6 +14,7 @@
+ #include "base/numerics/safe_conversions.h"
+ #include "build/buildflag.h"
+ #include "media/base/container_names.h"
++#include "media/base/media.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/supported_types.h"
+ #include "media/ffmpeg/ffmpeg_common.h"
+@@ -95,6 +96,7 @@
+   // Initialize an AVIOContext using our custom read and seek operations.  Don't
+   // keep pointers to the buffer since FFmpeg may reallocate it on the fly.  It
+   // will be cleaned up
++  InitializeMediaLibrary();
+   format_context_ = avformat_alloc_context();
+   avio_context_.reset(avio_alloc_context(
+       static_cast<unsigned char*>(av_malloc(kBufferSize)), kBufferSize, 0,
+diff --git a/media/filters/ffmpeg_audio_decoder.cc b/media/filters/ffmpeg_audio_decoder.cc
+--- a/media/filters/ffmpeg_audio_decoder.cc
++++ b/media/filters/ffmpeg_audio_decoder.cc
+@@ -24,6 +24,7 @@
+ #include "media/base/channel_layout.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/limits.h"
++#include "media/base/media.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/timestamp_constants.h"
+ #include "media/ffmpeg/ffmpeg_common.h"
+@@ -397,6 +398,7 @@
+   ReleaseFFmpegResources();
+ 
+   // Initialize AVCodecContext structure.
++  InitializeMediaLibrary();
+   codec_context_.reset(avcodec_alloc_context3(nullptr));
+   AudioDecoderConfigToAVCodecContext(config, codec_context_.get());
+ 
+diff --git a/media/filters/ffmpeg_video_decoder.cc b/media/filters/ffmpeg_video_decoder.cc
+--- a/media/filters/ffmpeg_video_decoder.cc
++++ b/media/filters/ffmpeg_video_decoder.cc
+@@ -21,6 +21,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/limits.h"
++#include "media/base/media.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/supported_types.h"
+@@ -545,6 +546,7 @@
+   ReleaseFFmpegResources();
+ 
+   // Initialize AVCodecContext structure.
++  InitializeMediaLibrary();
+   codec_context_.reset(avcodec_alloc_context3(nullptr));
+   VideoDecoderConfigToAVCodecContext(config, codec_context_.get());
+ 
+diff --git a/media/filters/vpx_video_decoder.cc b/media/filters/vpx_video_decoder.cc
+--- a/media/filters/vpx_video_decoder.cc
++++ b/media/filters/vpx_video_decoder.cc
+@@ -23,6 +23,7 @@
+ #include "media/base/agtm.h"
+ #include "media/base/decoder_buffer.h"
+ #include "media/base/limits.h"
++#include "media/base/media.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/video_aspect_ratio.h"
+ #include "media/filters/ffmpeg_video_decoder.h"
+@@ -56,6 +57,7 @@
+ 
+ static std::unique_ptr<vpx_codec_ctx> InitializeVpxContext(
+     const VideoDecoderConfig& config) {
++  InitializeMediaLibrary();
+   auto context = std::make_unique<vpx_codec_ctx>();
+   vpx_codec_dec_cfg_t vpx_config = {0};
+   vpx_config.w = config.coded_size().width();
+diff --git a/media/video/vpx_video_encoder.cc b/media/video/vpx_video_encoder.cc
+--- a/media/video/vpx_video_encoder.cc
++++ b/media/video/vpx_video_encoder.cc
+@@ -16,6 +16,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
++#include "media/base/media.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/svc_scalability_mode.h"
+ #include "media/base/timestamp_constants.h"
+@@ -348,6 +349,7 @@
+     return;
+   }
+ 
++  InitializeMediaLibrary();
+   auto vpx_error = vpx_codec_enc_config_default(iface, &codec_config_, 0);
+   if (vpx_error != VPX_CODEC_OK) {
+     auto status =
+diff --git a/media/video/av1_video_encoder.cc b/media/video/av1_video_encoder.cc
+--- a/media/video/av1_video_encoder.cc
++++ b/media/video/av1_video_encoder.cc
+@@ -15,6 +15,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
++#include "media/base/media.h"
+ #include "media/base/svc_scalability_mode.h"
+ #include "media/base/timestamp_constants.h"
+ #include "media/base/video_color_space.h"
+@@ -325,6 +326,7 @@
+     return;
+   }
+ 
++  InitializeMediaLibrary();
+   // libaom is compiled with CONFIG_REALTIME_ONLY, so we can't use anything
+   // but AOM_USAGE_REALTIME.
+   auto error = aom_codec_enc_config_default(aom_codec_av1_cx(), &config_,
+diff --git a/content/renderer/renderer_main_platform_delegate_win.cc b/content/renderer/renderer_main_platform_delegate_win.cc
+--- a/content/renderer/renderer_main_platform_delegate_win.cc
++++ b/content/renderer/renderer_main_platform_delegate_win.cc
+@@ -19,6 +19,7 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/renderer/render_thread.h"
+ #include "content/renderer/render_thread_impl.h"
++#include "media/base/media.h"
+ #include "sandbox/policy/features.h"
+ #include "sandbox/policy/switches.h"
+ #include "sandbox/policy/win/sandbox_warmup.h"
+@@ -82,6 +83,9 @@
+       base::UmaHistogramBoolean("Process.Sandbox.DwriteHookStatus", hooked);
+     }
+ 
++    // With a sandbox it cannot be loaded later, on first use.
++    media::InitializeMediaLibrary();
++
+     target_services->LowerToken();
+     return true;
+   }

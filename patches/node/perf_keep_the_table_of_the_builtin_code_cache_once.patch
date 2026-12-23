@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: keep the table of the builtin code cache once
+
+Each BuiltinLoader copied the table of the code cache, which is constant, into a
+map. A process has up to three of them. Look the entries up in the original.
+
+Create the data of the embedded snapshot when it is needed, which is never in a
+renderer process.
+
+diff --git a/src/node_builtins.cc b/src/node_builtins.cc
+index 49496ae..5a35591 100644
+--- a/src/node_builtins.cc
++++ b/src/node_builtins.cc
+@@ -367,11 +367,8 @@ MaybeLocal<Data> BuiltinLoader::LookupAndCompile(
+     // there is a syntax error during bootstrap (because the fatal exception
+     // handler is invoked, which may load built-in modules).
+     RwLock::ScopedLock lock(code_cache_->mutex);
+-    auto cache_it = code_cache_->map.find(builtin_source->id);
+-    if (cache_it != code_cache_->map.end()) {
+-      // Transfer ownership to ScriptCompiler::Source later.
+-      cached_data = cache_it->second;
+-    }
++    // Transfer ownership to ScriptCompiler::Source later.
++    cached_data = code_cache_->Find(builtin_source->id);
+   }
+ 
+   const bool has_cache = cached_data.data != nullptr;
+@@ -563,9 +560,7 @@ MaybeLocal<Function> BuiltinLoader::LookupAndCompileFunction(
+   BuiltinCodeCacheData cached_data{};
+   {
+     RwLock::ScopedLock lock(code_cache_->mutex);
+-    auto it = code_cache_->map.find(builtin_source->id);
+-    if (it != code_cache_->map.end())
+-      cached_data = it->second;
++    cached_data = code_cache_->Find(builtin_source->id);
+   }
+   const bool has_cache = cached_data.data != nullptr;
+   ScriptCompiler::CachedData* cached_data_ptr =
+@@ -714,7 +709,7 @@ bool BuiltinLoader::CompileAllBuiltinsAndCopyCodeCache(
+   }
+ 
+   RwLock::ScopedReadLock lock(code_cache_->mutex);
+-  for (const auto& [id, data] : code_cache_->map) {
++  for (const auto& [id, data] : code_cache_->GetAll()) {
+     out->push_back({id, data});
+   }
+   return all_succeeded;
+@@ -726,13 +721,36 @@ void BuiltinLoader::RefreshCodeCache(const std::vector<CodeCacheInfo>& in) {
+   // the snapshot and then by an embedder with caches it built for additional
+   // (or the same) builtin ids against this isolate: merge, and let the entry
+   // supplied last win for an id present in both.
+-  code_cache_->map.reserve(code_cache_->map.size() + in.size());
+-  for (auto const& [id, data] : in) {
+-    code_cache_->map.insert_or_assign(id, data);
++  if (!code_cache_->map.empty()) {
++    for (auto const& [id, data] : in) {
++      code_cache_->map.erase(id);
++    }
+   }
++  std::erase(code_cache_->constant, &in);
++  code_cache_->constant.push_back(&in);
+   code_cache_->has_code_cache = true;
+ }
+ 
++BuiltinCodeCacheData BuiltinLoader::BuiltinCodeCache::Find(
++    const std::string& id) const {
++  if (auto it = map.find(id); it != map.end()) return it->second;
++  for (const auto* entries : std::views::reverse(constant)) {
++    for (const CodeCacheInfo& entry : *entries) {
++      if (entry.id == id) return entry.data;
++    }
++  }
++  return BuiltinCodeCacheData{};
++}
++
++BuiltinCodeCacheMap BuiltinLoader::BuiltinCodeCache::GetAll() const {
++  BuiltinCodeCacheMap all;
++  for (const auto* entries : constant) {
++    for (const auto& [id, data] : *entries) all.insert_or_assign(id, data);
++  }
++  for (const auto& [id, data] : map) all.insert_or_assign(id, data);
++  return all;
++}
++
+ void BuiltinLoader::GetBuiltinCategories(
+     Local<Name> property, const PropertyCallbackInfo<Value>& info) {
+   Environment* env = Environment::GetCurrent(info);
+diff --git a/src/node_builtins.h b/src/node_builtins.h
+index 0c993ac..7f27900 100644
+--- a/src/node_builtins.h
++++ b/src/node_builtins.h
+@@ -138,7 +138,8 @@ class NODE_EXTERN_PRIVATE BuiltinLoader {
+       std::vector<CodeCacheInfo>* out);
+   // Adds the given code cache entries, replacing existing entries with the
+   // same id. Can be called more than once (e.g. with the snapshot's code cache
+-  // and then with caches an embedder built for further builtin ids).
++  // and then with caches an embedder built for further builtin ids). Refers to
++  // `in`, which must outlive the loader and what shares its cache.
+   void RefreshCodeCache(const std::vector<CodeCacheInfo>& in);
+   // Electron: a process-wide code cache every BuiltinLoader constructed
+   // afterwards starts out with (the Environment's, the thread_local one that
+@@ -253,8 +254,16 @@ class NODE_EXTERN_PRIVATE BuiltinLoader {
+   std::unordered_set<std::string> to_eager_compile_;
+ 
+   struct BuiltinCodeCache {
++    // Without data if there is none for `id`. The caller holds the lock.
++    BuiltinCodeCacheData Find(const std::string& id) const;
++    BuiltinCodeCacheMap GetAll() const;
++
+     RwLock mutex;
++    // What this process added.
+     BuiltinCodeCacheMap map;
++    // What RefreshCodeCache() was called with. A copy in the map takes 45 KiB
++    // for each loader, and a process has up to three.
++    std::vector<const std::vector<CodeCacheInfo>*> constant;
+     bool has_code_cache = false;
+   };
+   std::shared_ptr<BuiltinCodeCache> code_cache_;
+diff --git a/src/node_snapshotable.cc b/src/node_snapshotable.cc
+index d93d8aa..8430929 100644
+--- a/src/node_snapshotable.cc
++++ b/src/node_snapshotable.cc
+@@ -841,7 +841,10 @@ namespace node {
+                            use_array_literals);
+   }
+ 
+-  ss << R"(const SnapshotData snapshot_data {
++  // Not a global: a process that does not start from the snapshot, such as a
++  // renderer process of Electron, never needs the vectors.
++  ss << R"(const SnapshotData* SnapshotBuilder::GetEmbeddedSnapshotData() {
++static const SnapshotData snapshot_data {
+   // -- data_ownership begins --
+   SnapshotData::DataOwnership::kNotOwned,
+   // -- data_ownership ends --
+@@ -874,8 +877,6 @@ namespace node {
+   }
+   // -- code_cache ends --
+ };
+-
+-const SnapshotData* SnapshotBuilder::GetEmbeddedSnapshotData() {
+   return &snapshot_data;
+ }
+ }  // namespace node
+diff --git a/test/cctest/test_per_process.cc b/test/cctest/test_per_process.cc
+index 807f8c5..12bbb70 100644
+--- a/test/cctest/test_per_process.cc
++++ b/test/cctest/test_per_process.cc
+@@ -28,7 +28,7 @@ class PerProcessTest : public ::testing::Test {
+     std::vector<std::pair<std::string, uint8_t>> out;
+     node::RwLock::ScopedReadLock lock(loader.code_cache_->mutex);
+     EXPECT_TRUE(loader.code_cache_->has_code_cache);
+-    for (const auto& [id, data] : loader.code_cache_->map) {
++    for (const auto& [id, data] : loader.code_cache_->GetAll()) {
+       out.emplace_back(id, data.data[0]);
+     }
+     std::sort(out.begin(), out.end());

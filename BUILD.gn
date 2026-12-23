@@ -1949,6 +1949,23 @@ if (is_mac) {
     }
   }
 
+  if (webview3_core && current_cpu == "x64") {
+    action("webview3_kernelbase") {
+      _linker = "//third_party/llvm-build/Release+Asserts/bin/lld-link.exe"
+      _definitions = "build/webview3/kernelbase.def"
+      script = "build/webview3/import_lib.py"
+      inputs = [
+        _definitions,
+        _linker,
+      ]
+      outputs = [ "$target_gen_dir/webview3_kernelbase.lib" ]
+      args = [
+               rebase_path(_linker, root_build_dir),
+               rebase_path(_definitions, root_build_dir),
+             ] + rebase_path(outputs, root_build_dir)
+    }
+  }
+
   config("webview3_fixed_address") {
     # Addresses of the executable are in v8_read_only_heap.bin.
     ldflags = [
@@ -2051,6 +2068,10 @@ if (is_mac) {
           # to its name. The hash changes with every edit. Add the name of the
           # source file instead, so that the order file stays valid.
           "/mllvm:-use-source-filename-for-promoted-locals",
+
+          # Zeros stay in the file: a page of .bss gets private already when it
+          # is read, a page of the file only when it is written.
+          "/mllvm:-nozero-initialized-in-bss",
         ]
       }
 
@@ -2068,6 +2089,19 @@ if (is_mac) {
       if (webview3_core) {
         # After the default configs, which ask for the opposite.
         configs += [ ":webview3_fixed_address" ]
+
+        # Few main processes draw text that needs DirectWrite, and few renderers
+        # open sockets. Processes with a sandbox load both at their start.
+        ldflags += [
+          "/DELAYLOAD:dwrite.dll",
+          "/DELAYLOAD:ws2_32.dll",
+        ]
+
+        if (current_cpu == "x64") {
+          # A target's own libraries come first, so they win over advapi32.lib.
+          libs += [ "$target_gen_dir/webview3_kernelbase.lib" ]
+          deps += [ ":webview3_kernelbase" ]
+        }
       }
 
       if (current_cpu == "x86") {

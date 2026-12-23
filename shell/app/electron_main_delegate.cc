@@ -56,6 +56,7 @@
 #include "shell/common/electron_paths.h"
 #include "shell/common/logging.h"
 #include "shell/common/process_util.h"
+#include "shell/common/webview3_constant_wasm.h"
 #include "shell/renderer/electron_renderer_client.h"
 #include "shell/renderer/electron_sandboxed_renderer_client.h"
 #include "shell/utility/electron_content_utility_client.h"
@@ -74,6 +75,7 @@
 
 #include "base/win/win_util.h"
 #include "chrome/child/v8_crashpad_support_win.h"
+#include "shell/common/loop_wakeup_win.h"
 #include "shell/common/webview3_cold_memory.h"
 #include "shell/common/webview3_constant_strings.h"
 #endif
@@ -265,6 +267,10 @@ std::optional<int> ElectronMainDelegate::BasicStartupComplete() {
 
 #if BUILDFLAG(IS_WIN)
   MaybeInitializeColdMemoryPacking(*command_line);
+
+  // Both call WakeLoopsAfterResume().
+  if (IsBrowserProcess() || IsRendererProcess())
+    KeepLoopsFromDetectingWakeup();
 #endif
 
   chrome::RegisterPathProvider();
@@ -332,6 +338,7 @@ void ElectronMainDelegate::PreSandboxStartup() {
   if (process_type.empty() || process_type == ::switches::kRendererProcess)
     SetUpWebView3ConstantStrings(process_type);
 #endif
+  SetUpWebView3ConstantWasm();
 #endif
 
 #if !BUILDFLAG(IS_WIN)

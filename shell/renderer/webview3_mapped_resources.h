@@ -9,6 +9,7 @@ namespace electron {
 
 // Lets Blink use the scripts that a page loads from an asar archive in place,
 // in the archive that this process has mapped, instead of keeping their text.
+// The same for what a page fetches into array buffers.
 void UseMappedAsarResources();
 
 }  // namespace electron

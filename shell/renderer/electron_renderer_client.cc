@@ -15,6 +15,7 @@
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/event_emitter_caller.h"
+#include "shell/common/loop_wakeup_win.h"
 #include "shell/common/node_bindings.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
@@ -77,6 +78,13 @@ ElectronRendererClient::ElectronRendererClient()
 }
 
 ElectronRendererClient::~ElectronRendererClient() = default;
+
+#if BUILDFLAG(IS_WIN)
+void ElectronRendererClient::RenderThreadStarted() {
+  RendererClientBase::RenderThreadStarted();
+  WakeLoopsAfterResume();
+}
+#endif
 
 void ElectronRendererClient::PostIOThreadCreated(
     base::SingleThreadTaskRunner* io_thread_task_runner) {

@@ -126,6 +126,18 @@ class Archive {
   // the range is out of bounds or the file cannot be mapped.
   base::span<const uint8_t> MappedBytes(uint64_t offset, uint32_t size);
 
+  // The view that MappedBytes() returns for the first file in the archive that
+  // has exactly the bytes in |pieces|. Empty if there is none, and for archives
+  // whose files have to be checked when they are read.
+  base::span<const uint8_t> FindMappedBytes(
+      base::span<const base::span<const uint8_t>> pieces);
+
+  // Maps |bytes|, which must be part of what MappedBytes() returned, once more.
+  // The new view can be written to, which copies the page and leaves the file as
+  // it is. Null if it fails.
+  std::unique_ptr<base::MemoryMappedFile> MapWritableCopy(
+      base::span<const uint8_t> bytes);
+
   // Returns a duplicate of the archive's retained file handle, for consumers
   // that need exclusive ownership of a base::File (e.g. concurrent streaming
   // reads). The duplicate refers to the same underlying file as |file_|, so

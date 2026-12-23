@@ -105,7 +105,7 @@
 
 #include "chrome/browser/win/chrome_select_file_dialog_factory.h"
 #include "components/os_crypt/async/browser/os_crypt_win.h"
-#include "shell/browser/win/install_dir_access.h"
+#include "shell/common/loop_wakeup_win.h"
 #include "shell/common/webview3_cold_memory.h"
 #include "shell/common/webview3_constant_strings.h"
 #include "ui/base/l10n/l10n_util_win.h"
@@ -422,11 +422,6 @@ int ElectronBrowserMainParts::PreCreateThreads() {
     layout_provider_ = std::make_unique<views::LayoutProvider>();
   }
 
-#if BUILDFLAG(IS_WIN)
-  // Before the first sandboxed child (the GPU process) is launched.
-  CheckSandboxedProcessesCanReadInstallDir();
-#endif
-
   // Fetch the system locale for Electron.
 #if BUILDFLAG(IS_MAC)
   fake_browser_process_->SetSystemLocale(GetCurrentSystemLocale());
@@ -604,6 +599,7 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   node_bindings_->StartPolling();
 
 #if BUILDFLAG(IS_WIN)
+  WakeLoopsAfterResume();
   MaybeRecordWebView3ConstantStrings(js_env_->isolate());
 #endif
 

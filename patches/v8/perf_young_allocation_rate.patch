@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: young allocation rate
+
+See dist/webview3/cut, merged for WebView3 v34.
+
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -3188,9 +3188,10 @@ void Heap::FreeSharedLinearAllocationAreasAndResetFreeLists() {
+ 
+ namespace {
+ 
++constexpr double kConservativeGcSpeedInBytesPerMillisecond = 200000;
++
+ double ComputeMutatorUtilizationImpl(double mutator_speed,
+                                      std::optional<double> gc_speed) {
+-  constexpr double kConservativeGcSpeedInBytesPerMillisecond = 200000;
+   if (!gc_speed) gc_speed = kConservativeGcSpeedInBytesPerMillisecond;
+   // Derivation:
+   // mutator_utilization = mutator_time / (mutator_time + gc_time)
+@@ -3217,11 +3218,18 @@ double Heap::ComputeMutatorUtilization(const char* tag, double mutator_speed,
+ }
+ 
+ bool Heap::HasLowYoungGenerationAllocationRate() {
++  std::optional<double> gc_speed =
++      tracer()->YoungGenerationSpeedInBytesPerMillisecond(
++          YoungGenerationSpeedMode::kOnlyAtomicPause);
++  // The speed counts what survived. Without survivors a scavenge is cheap, but
++  // looks so slow that a few allocated bytes per millisecond pass for a busy
++  // mutator, and an idle heap is never reduced. Such a speed says nothing.
++  if (gc_speed) {
++    gc_speed = std::max(*gc_speed, kConservativeGcSpeedInBytesPerMillisecond);
++  }
+   double mu = ComputeMutatorUtilization(
+       "Young generation",
+-      tracer()->NewSpaceAllocationThroughputInBytesPerMillisecond(),
+-      tracer()->YoungGenerationSpeedInBytesPerMillisecond(
+-          YoungGenerationSpeedMode::kOnlyAtomicPause));
++      tracer()->NewSpaceAllocationThroughputInBytesPerMillisecond(), gc_speed);
+   constexpr double kHighMutatorUtilization = 0.993;
+   return mu > kHighMutatorUtilization;
+ }

@@ -87,12 +87,16 @@ void WINAPI FiberBinder(void* params) {
 
 namespace {
 
-// As base::CommandLine does it: the API set does not load shell32.dll, which has
-// 0.1 MiB of private data together with the libraries that it needs.
+// As base::CommandLine does it: kernelbase.dll and the API set do not load
+// shell32.dll, which has 0.1 MiB of private data together with the libraries
+// that it needs.
 wchar_t** SplitCommandLine(int* argc) {
-  HMODULE downlevel_shell32 =
-      ::LoadLibraryExW(L"api-ms-win-downlevel-shell32-l1-1-0.dll", nullptr,
-                       LOAD_LIBRARY_SEARCH_SYSTEM32);
+  HMODULE downlevel_shell32 = ::GetModuleHandleW(L"kernelbase.dll");
+  if (!::GetProcAddress(downlevel_shell32, "CommandLineToArgvW")) {
+    downlevel_shell32 =
+        ::LoadLibraryExW(L"api-ms-win-downlevel-shell32-l1-1-0.dll", nullptr,
+                         LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
   if (downlevel_shell32) {
     auto* split = reinterpret_cast<decltype(&::CommandLineToArgvW)>(
         ::GetProcAddress(downlevel_shell32, "CommandLineToArgvW"));

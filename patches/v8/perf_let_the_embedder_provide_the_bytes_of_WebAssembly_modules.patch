@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: let the embedder provide the bytes of WebAssembly modules
+
+V8 keeps a copy of the bytes of every module. If the embedder has the same bytes
+in memory that never goes away, such as a mapped file, use these instead.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 9b27dd3..c663ca7 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4139,6 +4139,7 @@ v8_header_set("v8_headers") {
+     # of `gn gen $dir --check` requires all header files to be available on all
+     # platforms.
+     "include/v8-read-only-heap-image.h",
++    "include/v8-wasm-constant-bytes.h",
+     "include/v8-wasm-lazy-commit.h",
+     "include/v8-wasm-trap-handler-posix.h",
+     "include/v8-wasm-trap-handler-win.h",
+@@ -5467,6 +5468,7 @@ v8_header_set("v8_internal_headers") {
+       "src/wasm/compilation-hints-generation.h",
+       "src/wasm/constant-expression-interface.h",
+       "src/wasm/constant-expression.h",
++      "src/wasm/constant-wire-bytes.h",
+       "src/wasm/decoder.h",
+       "src/wasm/effect-handler.h",
+       "src/wasm/function-body-decoder-impl.h",
+@@ -7110,6 +7112,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+       "src/wasm/compilation-hints-generation.cc",
+       "src/wasm/constant-expression-interface.cc",
+       "src/wasm/constant-expression.cc",
++      "src/wasm/constant-wire-bytes.cc",
+       "src/wasm/function-body-decoder.cc",
+       "src/wasm/function-compiler.cc",
+       "src/wasm/jump-table-assembler.cc",
+diff --git a/include/v8-wasm-constant-bytes.h b/include/v8-wasm-constant-bytes.h
+new file mode 100644
+index 0000000..a025c17
+--- /dev/null
++++ b/include/v8-wasm-constant-bytes.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_WASM_CONSTANT_BYTES_H_
++#define V8_WASM_CONSTANT_BYTES_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "v8config.h"  // NOLINT(build/include_directory)
++
++namespace v8 {
++
++/**
++ * V8 needs the bytes of a WebAssembly module for as long as the module exists,
++ * for example to compile a function when it is first called. It makes a copy of
++ * them, because the buffer that they come in can change. An embedder that has
++ * the same bytes in memory that never changes, such as the mapping of a file
++ * that is part of the application, can save that copy.
++ *
++ * The function gets the bytes of a new module and returns where the same bytes
++ * are, or null. What it returns must stay valid and unchanged until the process
++ * ends. It is called on the thread that compiles the module.
++ */
++using FindConstantWasmBytes = const uint8_t* (*)(const uint8_t* bytes,
++                                                 size_t length);
++
++/**
++ * Must be called before the first module is compiled.
++ */
++V8_EXPORT void SetFindConstantWasmBytes(FindConstantWasmBytes find);
++
++}  // namespace v8
++
++#endif  // V8_WASM_CONSTANT_BYTES_H_
+diff --git a/src/base/unique-array.h b/src/base/unique-array.h
+index d649334..709d883 100644
+--- a/src/base/unique-array.h
++++ b/src/base/unique-array.h
+@@ -62,6 +62,14 @@ class UniqueArray final {
+     return CopiedFrom(that.data(), that.size());
+   }
+ 
++  // Refers to memory that is never freed, instead of owning a copy.
++  static UniqueArray<T> Unowned(std::span<T> memory)
++    requires std::is_const_v<T>
++  {
++    return UniqueArray<T>(Data(memory.data(), DeleteIfOwned(false)),
++                          memory.size());
++  }
++
+   UniqueArray() = default;
+ 
+   // Disallow copying.
+@@ -136,7 +144,7 @@ class UniqueArray final {
+ 
+   // Releases the backing data from this array and transfers ownership to the
+   // caller. This array will be empty afterwards.
+-  std::unique_ptr<T[]> ReleaseData() {
++  auto ReleaseData() {
+     length_ = 0;
+     return std::move(data_);
+   }
+@@ -147,12 +155,26 @@ class UniqueArray final {
+   template <typename U>
+   friend class UniqueArray;
+ 
+-  UniqueArray(std::unique_ptr<T[]> data, size_t length)
++  // Only arrays of constants can be in memory that is not owned.
++  struct DeleteIfOwned {
++    explicit DeleteIfOwned(bool owned = true) : owned(owned) {}
++    template <typename U>
++    DeleteIfOwned(std::default_delete<U[]>) : owned(true) {}  // NOLINT
++    void operator()(T* data) const {
++      if (owned) delete[] data;
++    }
++    bool owned;
++  };
++  using Data = std::conditional_t<std::is_const_v<T>,
++                                  std::unique_ptr<T[], DeleteIfOwned>,
++                                  std::unique_ptr<T[]>>;
++
++  UniqueArray(Data data, size_t length)
+       : data_(std::move(data)), length_(length) {
+     DCHECK_IMPLIES(length_ > 0, data_ != nullptr);
+   }
+ 
+-  std::unique_ptr<T[]> data_;
++  Data data_;
+   size_t length_ = 0;
+ };
+ 
+diff --git a/src/wasm/constant-wire-bytes.cc b/src/wasm/constant-wire-bytes.cc
+new file mode 100644
+index 0000000..96e0b09
+--- /dev/null
++++ b/src/wasm/constant-wire-bytes.cc
+@@ -0,0 +1,32 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/wasm/constant-wire-bytes.h"
++
++#include "include/v8-wasm-constant-bytes.h"
++
++namespace v8 {
++
++namespace {
++FindConstantWasmBytes find_constant_wasm_bytes = nullptr;
++}  // namespace
++
++void SetFindConstantWasmBytes(FindConstantWasmBytes find) {
++  find_constant_wasm_bytes = find;
++}
++
++namespace internal::wasm {
++
++base::UniqueArray<const uint8_t> FindConstantWireBytes(
++    std::span<const uint8_t> bytes) {
++  const uint8_t* constant =
++      find_constant_wasm_bytes
++          ? find_constant_wasm_bytes(bytes.data(), bytes.size())
++          : nullptr;
++  if (!constant) return {};
++  return base::UniqueArray<const uint8_t>::Unowned({constant, bytes.size()});
++}
++
++}  // namespace internal::wasm
++}  // namespace v8
+diff --git a/src/wasm/constant-wire-bytes.h b/src/wasm/constant-wire-bytes.h
+new file mode 100644
+index 0000000..007f610
+--- /dev/null
++++ b/src/wasm/constant-wire-bytes.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_WASM_CONSTANT_WIRE_BYTES_H_
++#define V8_WASM_CONSTANT_WIRE_BYTES_H_
++
++#include <cstdint>
++#include <span>
++
++#include "src/base/unique-array.h"
++
++namespace v8::internal::wasm {
++
++// The same bytes in memory of the embedder that never changes, or an empty
++// array. See include/v8-wasm-constant-bytes.h.
++base::UniqueArray<const uint8_t> FindConstantWireBytes(
++    std::span<const uint8_t> bytes);
++
++}  // namespace v8::internal::wasm
++
++#endif  // V8_WASM_CONSTANT_WIRE_BYTES_H_
+diff --git a/src/wasm/streaming-decoder.cc b/src/wasm/streaming-decoder.cc
+index 3a5cff0..83ae253 100644
+--- a/src/wasm/streaming-decoder.cc
++++ b/src/wasm/streaming-decoder.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "src/base/unique-array.h"
+ #include "src/logging/counters.h"
++#include "src/wasm/constant-wire-bytes.h"
+ #include "src/wasm/decoder.h"
+ #include "src/wasm/leb-helper.h"
+ #include "src/wasm/module-decoder.h"
+@@ -395,6 +396,10 @@ void StreamingDecoder::Finish(
+     }
+     DCHECK_EQ(all_bytes.end(), ptr);
+     bytes_copy = std::move(all_bytes);
++    if (auto constant = FindConstantWireBytes(bytes_copy.as_span());
++        !constant.empty()) {
++      bytes_copy = std::move(constant);
++    }
+   }
+ 
+   // If we have a caching callback, then get the serialized module now via the
+diff --git a/src/wasm/wasm-js.cc b/src/wasm/wasm-js.cc
+index 146c195..3e8b7c6 100644
+--- a/src/wasm/wasm-js.cc
++++ b/src/wasm/wasm-js.cc
+@@ -32,6 +32,7 @@
+ #include "src/objects/objects-inl.h"
+ #include "src/objects/shared-function-info.h"
+ #include "src/objects/templates.h"
++#include "src/wasm/constant-wire-bytes.h"
+ #include "src/wasm/function-compiler.h"
+ #include "src/wasm/streaming-decoder.h"
+ #include "src/wasm/value-type.h"
+@@ -379,6 +380,11 @@ base::UniqueArray<const uint8_t> GetAndCopyArgumentAsBytes(
+     return {};
+   }
+ 
++  if (auto constant = wasm::FindConstantWireBytes({start, length});
++      !constant.empty()) {
++    return constant;
++  }
++
+   // Use relaxed reads (and writes, which is unnecessary here) to avoid TSan
+   // reports in case the buffer is shared and is being modified concurrently.
+   auto result = base::UniqueArray<uint8_t>::NewForOverwrite(length);

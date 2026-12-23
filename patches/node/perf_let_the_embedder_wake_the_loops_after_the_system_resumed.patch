@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: let the embedder wake the loops after the system resumed
+
+libuv loads powrprof.dll to be told when the system resumes. That needs two
+libraries and a thread pool in each process, and Electron hears of it anyway.
+
+diff --git a/deps/uv/src/win/detect-wakeup.c b/deps/uv/src/win/detect-wakeup.c
+--- a/deps/uv/src/win/detect-wakeup.c
++++ b/deps/uv/src/win/detect-wakeup.c
+@@ -25,7 +25,12 @@
+ 
+ static void uv__register_system_resume_callback(void);
+ 
++int uv__embedder_detects_wakeup;
++
+ void uv__init_detect_system_wakeup(void) {
++  if (uv__embedder_detects_wakeup)
++    return;
++
+   /* Try registering system power event callback. This is the cleanest
+    * method, but it will only work on Win8 and above.
+    */
+diff --git a/deps/uv/src/win/winapi.c b/deps/uv/src/win/winapi.c
+--- a/deps/uv/src/win/winapi.c
++++ b/deps/uv/src/win/winapi.c
+@@ -133,9 +133,11 @@
+     uv_fatal_error(GetLastError(), "GetProcAddress");
+   }
+ 
+-  powrprof_module = LoadLibraryExA("powrprof.dll",
+-                                   NULL,
+-                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
++  powrprof_module = NULL;
++  if (!uv__embedder_detects_wakeup)
++    powrprof_module = LoadLibraryExA("powrprof.dll",
++                                     NULL,
++                                     LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (powrprof_module != NULL) {
+     u.proc = GetProcAddress(powrprof_module,
+                             "PowerRegisterSuspendResumeNotification");
+diff --git a/deps/uv/src/win/internal.h b/deps/uv/src/win/internal.h
+--- a/deps/uv/src/win/internal.h
++++ b/deps/uv/src/win/internal.h
+@@ -330,6 +330,10 @@
+  * Init system wake-up detection
+  */
+ void uv__init_detect_system_wakeup(void);
++/* Not zero if the embedder calls uv__wake_all_loops() when the system resumes.
++ * It has to set this before there is a loop.
++ */
++extern int uv__embedder_detects_wakeup;
+ 
+ int uv_translate_write_sys_error(int sys_errno);
+ 

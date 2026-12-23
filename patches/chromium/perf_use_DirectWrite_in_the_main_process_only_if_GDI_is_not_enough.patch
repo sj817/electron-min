@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: use DirectWrite in the main process only if GDI is not enough
+
+The main process set up DirectWrite in every app: 0.19 MiB of private memory for
+the texts of a menu bar, and to find out which of the default fonts of a page are
+installed. GDI, which user32 needs anyway, can do both.
+
+Give Skia a font manager that finds fonts by name with GDI, and makes that of
+DirectWrite for everything else: characters that a font does not have, and fonts
+from files. Leave it as it was if pages are drawn in the same process.
+
+diff --git a/ui/gfx/win/gdi_font_manager.h b/ui/gfx/win/gdi_font_manager.h
+new file mode 100644
+--- /dev/null
++++ b/ui/gfx/win/gdi_font_manager.h
+@@ -0,0 +1,19 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_GFX_WIN_GDI_FONT_MANAGER_H_
++#define UI_GFX_WIN_GDI_FONT_MANAGER_H_
++
++#include "base/component_export.h"
++
++namespace gfx::win {
++
++// Instead of InitializeDirectWrite(), for a process with little text: installed
++// fonts come from GDI. DirectWrite is only loaded when something asks for a
++// fallback font, a list of all fonts, a font file or the factory.
++COMPONENT_EXPORT(GFX) void InitializeGdiFonts();
++
++}  // namespace gfx::win
++
++#endif  // UI_GFX_WIN_GDI_FONT_MANAGER_H_
+diff --git a/ui/gfx/win/gdi_font_manager.cc b/ui/gfx/win/gdi_font_manager.cc
+new file mode 100644
+--- /dev/null
++++ b/ui/gfx/win/gdi_font_manager.cc
+@@ -0,0 +1,145 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/gfx/win/gdi_font_manager.h"
++
++#include <windows.h>
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "skia/ext/font_utils.h"
++#include "third_party/skia/include/core/SkData.h"
++#include "third_party/skia/include/core/SkFontArguments.h"
++#include "third_party/skia/include/core/SkFontMgr.h"
++#include "third_party/skia/include/core/SkStream.h"
++#include "third_party/skia/include/core/SkString.h"
++#include "third_party/skia/include/core/SkTypeface.h"
++#include "third_party/skia/include/ports/SkTypeface_win.h"
++#include "ui/gfx/win/direct_write.h"
++
++namespace gfx::win {
++
++namespace {
++
++int CALLBACK TakeFont(const LOGFONT* font,
++                      const TEXTMETRIC*,
++                      DWORD,
++                      LPARAM result) {
++  *reinterpret_cast<std::optional<LOGFONT>*>(result) = *font;
++  return 0;  // One is enough.
++}
++
++// Any font of a family.
++std::optional<LOGFONT> FindFamily(const char* name) {
++  const std::wstring family = base::UTF8ToWide(name ? name : "");
++  LOGFONT pattern = {};
++  if (family.empty() || family.size() >= std::size(pattern.lfFaceName)) {
++    return std::nullopt;
++  }
++  pattern.lfCharSet = DEFAULT_CHARSET;
++  std::ranges::copy(family, pattern.lfFaceName);
++  std::optional<LOGFONT> font;
++  const HDC dc = ::CreateCompatibleDC(nullptr);
++  ::EnumFontFamiliesExW(dc, &pattern, &TakeFont,
++                        reinterpret_cast<LPARAM>(&font), 0);
++  ::DeleteDC(dc);
++  if (font) {
++    // With the character set that the font does have, GDI does not replace it.
++    pattern.lfCharSet = font->lfCharSet;
++    return pattern;
++  }
++  return std::nullopt;
++}
++
++sk_sp<SkTypeface> MakeTypeface(LOGFONT font, const SkFontStyle& style) {
++  font.lfWeight = style.weight();
++  font.lfItalic = style.slant() != SkFontStyle::kUpright_Slant;
++  return SkCreateTypefaceFromLOGFONT(font);
++}
++
++class GdiFontManager final : public SkFontMgr {
++ public:
++  GdiFontManager() = default;
++
++ private:
++  static const SkFontMgr& DirectWrite() {
++    static const base::NoDestructor<sk_sp<SkFontMgr>> manager(
++        SkFontMgr_New_DirectWrite(GetDirectWriteFactory()));
++    return **manager;
++  }
++
++  // SkFontMgr:
++  int onCountFamilies() const override { return DirectWrite().countFamilies(); }
++  void onGetFamilyName(int index, SkString* name) const override {
++    DirectWrite().getFamilyName(index, name);
++  }
++  sk_sp<SkFontStyleSet> onCreateStyleSet(int index) const override {
++    return DirectWrite().createStyleSet(index);
++  }
++  sk_sp<SkFontStyleSet> onMatchFamily(const char name[]) const override {
++    return DirectWrite().matchFamily(name);
++  }
++  sk_sp<SkTypeface> onMatchFamilyStyle(
++      const char name[],
++      const SkFontStyle& style) const override {
++    if (const auto font = FindFamily(name)) {
++      return MakeTypeface(*font, style);
++    }
++    // DirectWrite puts some fonts into other families than GDI does.
++    return name && *name ? nullptr : DirectWrite().matchFamilyStyle(name, style);
++  }
++  sk_sp<SkTypeface> onMatchFamilyStyleCharacter(
++      const char name[],
++      const SkFontStyle& style,
++      const char* bcp47[],
++      int bcp47_count,
++      SkUnichar character) const override {
++    return DirectWrite().matchFamilyStyleCharacter(name, style, bcp47,
++                                                   bcp47_count, character);
++  }
++  sk_sp<SkTypeface> onMatch(const Request& request) const override {
++    return DirectWrite().match(request);
++  }
++  sk_sp<SkTypeface> onFallback(const Request& request) const override {
++    return DirectWrite().fallback(request);
++  }
++  sk_sp<SkTypeface> onMakeFromData(sk_sp<SkData> data,
++                                   int index) const override {
++    return DirectWrite().makeFromData(std::move(data), index);
++  }
++  sk_sp<SkTypeface> onMakeFromStreamIndex(std::unique_ptr<SkStreamAsset> stream,
++                                          int index) const override {
++    return DirectWrite().makeFromStream(std::move(stream), index);
++  }
++  sk_sp<SkTypeface> onMakeFromStreamArgs(
++      std::unique_ptr<SkStreamAsset> stream,
++      const SkFontArguments& arguments) const override {
++    return DirectWrite().makeFromStream(std::move(stream), arguments);
++  }
++  sk_sp<SkTypeface> onMakeFromFile(const char path[],
++                                   int index) const override {
++    return DirectWrite().makeFromFile(path, index);
++  }
++  sk_sp<SkTypeface> onLegacyMakeTypeface(const char name[],
++                                         SkFontStyle style) const override {
++    if (const auto font = FindFamily(name)) {
++      return MakeTypeface(*font, style);
++    }
++    return DirectWrite().legacyMakeTypeface(name, style);
++  }
++};
++
++}  // namespace
++
++void InitializeGdiFonts() {
++  skia::OverrideDefaultSkFontMgr(sk_make_sp<GdiFontManager>());
++}
++
++}  // namespace gfx::win
+diff --git a/ui/gfx/BUILD.gn b/ui/gfx/BUILD.gn
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -347,6 +347,8 @@
+       "win/d3d_shared_fence.h",
+       "win/direct_write.cc",
+       "win/direct_write.h",
++      "win/gdi_font_manager.cc",
++      "win/gdi_font_manager.h",
+       "win/gdi_util.cc",
+       "win/gdi_util.h",
+       "win/get_elevation_icon.cc",
+diff --git a/ui/gfx/win/direct_write.cc b/ui/gfx/win/direct_write.cc
+--- a/ui/gfx/win/direct_write.cc
++++ b/ui/gfx/win/direct_write.cc
+@@ -175,11 +175,17 @@
+ }
+ 
+ IDWriteFactory* GetDirectWriteFactory() {
+-  // Some unittests may access this accessor without any previous call to
+-  // |InitializeDirectWrite|. A call to |InitializeDirectWrite| after this
+-  // function being called is still invalid.
+-  if (!g_direct_write_factory)
+-    InitializeDirectWrite();
++  // Without |InitializeDirectWrite|, as after |InitializeGdiFonts|, make the
++  // factory now. It is leaked, like the other one.
++  if (!g_direct_write_factory) {
++    static IDWriteFactory* const factory = [] {
++      Microsoft::WRL::ComPtr<IDWriteFactory> new_factory;
++      CreateDWriteFactory(&new_factory);
++      CHECK(!!new_factory);
++      return new_factory.Detach();
++    }();
++    return factory;
++  }
+   return g_direct_write_factory;
+ }
+ 
+diff --git a/ui/gfx/font_util.cc b/ui/gfx/font_util.cc
+--- a/ui/gfx/font_util.cc
++++ b/ui/gfx/font_util.cc
+@@ -13,11 +13,12 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "ui/gfx/win/direct_write.h"
++#include "ui/gfx/win/gdi_font_manager.h"
+ #endif
+ 
+ namespace gfx {
+ 
+-void InitializeFonts() {
++void InitializeFonts(bool for_pages) {
+   // Implicit initialization can cause a long delay on the first rendering if
+   // the font cache has to be regenerated for some reason. Doing it explicitly
+   // here helps in cases where the browser process is starting up in the
+@@ -30,7 +31,11 @@
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ 
+ #if BUILDFLAG(IS_WIN)
+-  gfx::win::InitializeDirectWrite();
++  if (for_pages) {
++    gfx::win::InitializeDirectWrite();
++  } else {
++    gfx::win::InitializeGdiFonts();
++  }
+ #endif  // BUILDFLAG(IS_WIN)
+   skia::InitializeFontRendering();
+ }
+diff --git a/content/browser/browser_main_runner_impl.cc b/content/browser/browser_main_runner_impl.cc
+--- a/content/browser/browser_main_runner_impl.cc
++++ b/content/browser/browser_main_runner_impl.cc
+@@ -102,7 +102,9 @@
+     ole_initializer_ = std::make_unique<ui::ScopedOleInitializer>();
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-    gfx::InitializeFonts();
++    gfx::InitializeFonts(
++        /*for_pages=*/parameters.command_line->HasSwitch(
++            switches::kSingleProcess));
+ 
+     auto created_main_parts_closure =
+         std::move(parameters.created_main_parts_closure);
+diff --git a/skia/BUILD.gn b/skia/BUILD.gn
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -451,6 +451,7 @@
+   if (is_win) {
+     # See SK_TYPEFACE_FACTORY_DIRECTWRITE
+     sources += skia_ports_windows_fonts_sources
++    sources += skia_ports_fonthost_win_sources
+     sources += skia_ports_windows_sources
+   } else {
+     sources += [ "//third_party/skia/src/ports/SkOSFile_posix.cpp" ]
+diff --git a/ui/gfx/font_util.h b/ui/gfx/font_util.h
+--- a/ui/gfx/font_util.h
++++ b/ui/gfx/font_util.h
+@@ -9,8 +9,9 @@
+ 
+ namespace gfx {
+ 
+-// Initialize the library fonts.
+-COMPONENT_EXPORT(GFX) void InitializeFonts();
++// Initialize the library fonts. A process that does not lay out pages can do
++// with less.
++COMPONENT_EXPORT(GFX) void InitializeFonts(bool for_pages = true);
+ 
+ }  // namespace gfx
+ 
+diff --git a/ui/gfx/font_util_win.cc b/ui/gfx/font_util_win.cc
+--- a/ui/gfx/font_util_win.cc
++++ b/ui/gfx/font_util_win.cc
+@@ -5,8 +5,6 @@
+ #include "ui/gfx/font_util_win.h"
+ 
+ #include <windows.h>
+-
+-#include <wrl/client.h>
+ 
+ #include <algorithm>
+ #include <limits>
+@@ -16,7 +14,6 @@
+ #include "third_party/skia/include/core/SkSurfaceProps.h"
+ #include "third_party/skia/include/core/SkTypes.h"
+ #include "ui/base/ui_base_features.h"
+-#include "ui/gfx/win/direct_write.h"
+ 
+ namespace gfx {
+ 
+@@ -32,24 +29,18 @@
+   std::call_once(flag, [&] {
+     text_parameters.contrast = SK_GAMMA_CONTRAST;
+     text_parameters.gamma = SK_GAMMA_EXPONENT;
+-    // Only apply values from `IDWriteRenderingParams` if the user has
+-    // the appropriate registry keys set. Otherwise, `IDWriteRenderingParams`
+-    // values will use DirectWrite's default values, which do no match Skia's
+-    // defaults.
++    // The values of `IDWriteRenderingParams`, but only if the user has the
++    // appropriate registry key set. Its defaults for a value that is not there
++    // do not match those of Skia. It is not asked itself, since the main
++    // process does not load DirectWrite otherwise.
+     base::win::RegKey key = FontUtilWin::GetTextSettingsRegistryKey();
+     if (key.Valid()) {
+-      Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+-      gfx::win::CreateDWriteFactory(&factory);
+-      if (factory) {
+-        // We only support the primary device currently.
+-        Microsoft::WRL::ComPtr<IDWriteRenderingParams> text_params;
+-        if (SUCCEEDED(factory->CreateRenderingParams(&text_params))) {
+-          text_parameters.contrast =
+-              FontUtilWin::ClampContrast(text_params->GetEnhancedContrast());
+-          text_parameters.gamma =
+-              FontUtilWin::ClampGamma(text_params->GetGamma());
+-        }
+-      }
++      DWORD contrast = 50;  // Percent.
++      DWORD gamma = 1800;   // Thousandths.
++      key.ReadValueDW(L"EnhancedContrastLevel", &contrast);
++      key.ReadValueDW(L"GammaLevel", &gamma);
++      text_parameters.contrast = FontUtilWin::ClampContrast(contrast / 100.f);
++      text_parameters.gamma = FontUtilWin::ClampGamma(gamma / 1000.f);
+     }
+   });
+   return text_parameters;
+diff --git a/sandbox/win/src/target_services.cc b/sandbox/win/src/target_services.cc
+--- a/sandbox/win/src/target_services.cc
++++ b/sandbox/win/src/target_services.cc
+@@ -125,6 +125,12 @@
+ 
+ // Failure here is a breach of security so the process is terminated.
+ void TargetServicesBase::LowerToken() {
++  // Libraries that the program loads on first use, which would fail from here
++  // on. Without a sandbox, a process that does not use them does not have them.
++  for (const wchar_t* name : {L"dwrite.dll", L"ws2_32.dll"}) {
++    ::LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++  }
++
+   if (!SetProcessIntegrityLevel(g_shared_delayed_integrity_level)) {
+     ::TerminateProcess(::GetCurrentProcess(), SBOX_FATAL_INTEGRITY);
+   }

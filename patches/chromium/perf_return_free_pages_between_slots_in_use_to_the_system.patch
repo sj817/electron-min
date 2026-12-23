@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: return free pages between slots in use to the system
+
+PartitionAlloc only discards the free pages behind the last slot in use of a
+slot span, and those within a slot. A page between slots in use stays, although
+all slots in it are free, because the freelist is in the slots. After the start
+of a large app these are most of the free pages of a process.
+
+Discard them too, and take their slots out of the freelist. The slot span knows
+the pages by a bit for each, in spare bits of its metadata. The slots return to
+the freelist, one page at a time, once the slot span has no other free slot.
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/internal/partition_page_internal.h b/base/allocator/partition_allocator/src/partition_alloc/internal/partition_page_internal.h
+index bdc68a2..0593aa8 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/internal/partition_page_internal.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/internal/partition_page_internal.h
+@@ -106,7 +106,8 @@ inline constexpr SlotSpanMetadata::SlotSpanMetadata() noexcept
+       marked_full(0u),
+       freelist_is_sorted_(1u),
+       in_empty_cache_(0u),
+-      empty_cache_index_(0u) {}
++      empty_cache_index_(0u),
++      discarded_pages_(0u) {}
+ 
+ inline SlotSpanMetadata::SlotSpanMetadata(const SlotSpanMetadata&) = default;
+ PA_ALWAYS_INLINE PartitionPageMetadata* PartitionSuperPageToMetadataArea(
+@@ -450,6 +451,41 @@ PA_ALWAYS_INLINE size_t SlotSpanMetadata::GetRawSizeUnsynchronized() const {
+   return subsequent_page_metadata->raw_size.load(std::memory_order_relaxed);
+ }
+ 
++PA_ALWAYS_INLINE uint32_t SlotSpanMetadata::discarded_pages() const {
++  if (!discarded_pages_ || bucket->num_system_pages_per_slot_span <= 4)
++      [[likely]] {
++    return discarded_pages_;
++  }
++  const auto* subsequent_page_metadata = GetSubsequentPageMetadata(
++      reinterpret_cast<const PartitionPageMetadata*>(this));
++  return static_cast<uint32_t>(
++      subsequent_page_metadata->raw_size.load(std::memory_order_relaxed));
++}
++
++PA_ALWAYS_INLINE void SlotSpanMetadata::set_discarded_pages(uint32_t pages,
++                                                            PartitionRoot* root)
++    PA_EXCLUSIVE_LOCKS_REQUIRED(PartitionRootLock(root)) {
++  DCheckRootLockIsAcquired(root);
++  PA_DCHECK(!CanStoreRawSize());
++  if (bucket->num_system_pages_per_slot_span <= 4) {
++    discarded_pages_ = pages;
++    return;
++  }
++  // More than 4 system pages are more than one partition page.
++  discarded_pages_ = pages != 0;
++  auto* subsequent_page_metadata =
++      GetSubsequentPageMetadata(reinterpret_cast<PartitionPageMetadata*>(this));
++  subsequent_page_metadata->raw_size.store(pages, std::memory_order_relaxed);
++}
++
++PA_ALWAYS_INLINE uint32_t SlotSpanMetadata::GetPagesOfSlot(size_t slot) const {
++  const size_t slot_size = bucket->slot_size;
++  const size_t first = slot * slot_size / SystemPageSize();
++  const size_t last = ((slot + 1) * slot_size - 1) / SystemPageSize();
++  PA_DCHECK(last < kMaxDiscardablePages);
++  return (2u << last) - (1u << first);
++}
++
+ PA_ALWAYS_INLINE void SlotSpanMetadata::SetFreelistHead(FreelistEntry* new_head,
+                                                         PartitionRoot* root)
+     PA_EXCLUSIVE_LOCKS_REQUIRED(PartitionRootLock(root)) {
+@@ -563,7 +599,8 @@ PA_ALWAYS_INLINE void SlotSpanMetadata::AppendFreeList(FreelistEntry* head,
+ PA_ALWAYS_INLINE bool SlotSpanMetadata::is_active() const {
+   PA_DCHECK(this != get_sentinel_slot_span());
+   bool ret =
+-      (num_allocated_slots > 0 && (freelist_head || num_unprovisioned_slots));
++      (num_allocated_slots > 0 &&
++       (freelist_head || num_unprovisioned_slots || discarded_pages_));
+   if (ret) {
+     PA_DCHECK(!marked_full);
+     PA_DCHECK(num_allocated_slots < bucket->get_slots_per_span());
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
+index 33fa955..399274d 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
+@@ -1486,6 +1486,13 @@ SlotStart PartitionBucket::SlowPathAlloc(PartitionRoot* root,
+     *stored_raw_size = true;
+   }
+ 
++  // WebView3: slots in discarded pages come before unprovisioned ones, which
++  // ProvisionMoreSlotsAndAllocOne() relies on.
++  if (new_slot_span->discarded_pages() && !new_slot_span->get_freelist_head())
++      [[unlikely]] {
++    new_slot_span->RestoreDiscardedSlots(root);
++  }
++
+   // If we found an active slot span with free slots, or an empty slot span, we
+   // have a usable freelist head.
+   if (new_slot_span->get_freelist_head() != nullptr) [[likely]] {
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
+index 03eec63..2dfbb8c 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <bit>
+ #include <cstdint>
+ 
+ #include "partition_alloc/address_pool_manager.h"
+@@ -174,6 +175,7 @@ SlotSpanMetadata::SlotSpanMetadata(PartitionBucket* bucket)
+       freelist_is_sorted_(1u),
+       in_empty_cache_(0u),
+       empty_cache_index_(0u),
++      discarded_pages_(0u),
+       can_store_raw_size_(bucket->CanStoreRawSize()) {}
+ 
+ void SlotSpanMetadata::FreeSlowPath(size_t number_of_freed,
+@@ -263,6 +265,7 @@ void SlotSpanMetadata::Decommit(PartitionRoot* root) {
+   // to 32 bytes in size.
+   SetFreelistHead(nullptr, root);
+   num_unprovisioned_slots = 0;
++  discarded_pages_ = 0;
+   PA_DCHECK(is_decommitted());
+   PA_DCHECK(bucket);
+ }
+@@ -304,7 +307,7 @@ void SlotSpanMetadata::SortFreelist(PartitionRoot* root) {
+     PA_DCHECK(slot_number < num_provisioned_slots);
+     free_slots[slot_number] = true;
+   }
+-  PA_DCHECK(num_free_slots == GetFreelistLength());
++  PA_DCHECK(num_free_slots == GetFreelistLength() || discarded_pages_);
+ 
+   // Empty or single-element list is always sorted.
+   if (num_free_slots > 1) {
+@@ -332,6 +335,44 @@ void SlotSpanMetadata::SortFreelist(PartitionRoot* root) {
+   freelist_is_sorted_ = true;
+ }
+ 
++void SlotSpanMetadata::RestoreDiscardedSlots(PartitionRoot* root) {
++  PartitionRootLock(root).AssertAcquired();
++  PA_DCHECK(!freelist_head);
++  const uint32_t pages = discarded_pages();
++  PA_CHECK(pages);
++  const size_t slot_size = bucket->slot_size;
++  const size_t num_provisioned_slots =
++      bucket->get_slots_per_span() - num_unprovisioned_slots;
++  const SlotSpanStart slot_span_start = ToSlotSpanStart(this, root);
++
++  // The slot at the start of the first of the pages, with all its pages, and
++  // then what else is in them.
++  size_t slot = std::countr_zero(pages) * SystemPageSize() / slot_size;
++  const uint32_t restored = pages & GetPagesOfSlot(slot);
++  const uint32_t still_discarded = pages & ~restored;
++  FreelistEntry* back = nullptr;
++  for (; slot < num_provisioned_slots; ++slot) {
++    const uint32_t pages_of_slot = GetPagesOfSlot(slot);
++    if (!(pages_of_slot & restored)) {
++      break;
++    }
++    if (pages_of_slot & still_discarded) {
++      continue;
++    }
++    auto* entry = FreelistEntry::EmplaceAndInitNull(
++        slot_span_start.GetNthSlotStart(slot, slot_size));
++    if (back) {
++      back->SetNext(entry);
++    } else {
++      SetFreelistHead(entry, root);
++    }
++    back = entry;
++  }
++  PA_CHECK(freelist_head);
++  set_discarded_pages(still_discarded, root);
++  freelist_is_sorted_ = true;
++}
++
+ namespace {
+ 
+ void UnmapNow(uintptr_t reservation_start,
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_page.h b/base/allocator/partition_allocator/src/partition_alloc/partition_page.h
+index 15d9652..1ce2625 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_page.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_page.h
+@@ -86,6 +86,8 @@ struct SlotSpanMetadata {
+   // [0, `kMaxEmptySlotSpanRingSize - 1`] so it fits in
+   // `std::bit_width(kMaxEmptySlotSpanRingSize - 1)`.
+   uint16_t empty_cache_index_ : std::bit_width(kMaxEmptySlotSpanRingSize - 1);
++  // WebView3: not zero if some pages are discarded, see discarded_pages().
++  uint16_t discarded_pages_ : 4;
+   // Stored as a standalone byte rather than a bitfield so unlocked readers of
+   // `CanStoreRawSize()` cannot race with locked mutations of adjacent bitfields
+   // such as `marked_full` (crbug.com/437026570). Together with the 48 bits (6B)
+@@ -207,6 +209,22 @@ struct SlotSpanMetadata {
+   PA_ALWAYS_INLINE bool is_decommitted() const;
+   PA_ALWAYS_INLINE bool freelist_is_sorted() const;
+ 
++  // WebView3: the system pages of a slot span with nothing but free slots in
++  // them, one bit for each, that were given back to the system although there
++  // are slots in use behind them. The slots that are at least partly in these
++  // pages are free but not in the freelist, because its entries are in the
++  // slots. Only for slot spans with several slots.
++  static constexpr size_t kMaxDiscardablePages = 16;
++  PA_ALWAYS_INLINE uint32_t discarded_pages() const;
++  PA_ALWAYS_INLINE void set_discarded_pages(uint32_t pages, PartitionRoot* root)
++      PA_EXCLUSIVE_LOCKS_REQUIRED(PartitionRootLock(root));
++  // The pages, as above, that slot number `slot` is in.
++  PA_ALWAYS_INLINE uint32_t GetPagesOfSlot(size_t slot) const;
++  // Puts at least one of these slots back into the freelist, which must be
++  // empty, and as few pages as possible into use.
++  void RestoreDiscardedSlots(PartitionRoot* root)
++      PA_EXCLUSIVE_LOCKS_REQUIRED(PartitionRootLock(root));
++
+  private:
+   // sentinel_slot_span_ is used as a sentinel to indicate that there is no slot
+   // span in the active list. We could use nullptr, but in that case we need to
+@@ -287,6 +305,9 @@ struct SubsequentPageMetadata {
+   // Stored atomically because live-slot queries (`GetRawSizeUnsynchronized()`)
+   // read `raw_size` without `PartitionRootLock()`, whereas writers and
+   // background heap walkers access it under `PartitionRootLock()`.
++  //
++  // WebView3: slot spans with several slots have their discarded pages here,
++  // see SlotSpanMetadata::discarded_pages().
+   std::atomic<size_t> raw_size;
+ };
+ static_assert(sizeof(SubsequentPageMetadata) == sizeof(size_t));
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+index a066610..5007a6f 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+@@ -7,6 +7,7 @@
+ // clang-format on
+ 
+ #include <algorithm>
++#include <bit>
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
+@@ -453,6 +454,16 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+ #endif
+   }
+ 
++  // WebView3: the slots in discarded pages are not in the freelist.
++  const uint32_t discarded_pages = slot_span->discarded_pages();
++  if (discarded_pages) {
++    for (size_t i = 0; i < num_provisioned_slots; ++i) {
++      if (slot_span->GetPagesOfSlot(i) & discarded_pages) {
++        slot_usage[i] = 0;
++      }
++    }
++  }
++
+   // If the slot(s) at the end of the slot span are not in use, we can truncate
+   // them entirely and rewrite the freelist.
+   size_t truncated_slots = 0;
+@@ -492,12 +503,32 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+     }
+   }
+ 
++  // WebView3: upstream only discards the pages behind the last slot in use, and
++  // those within a slot. Also discard the ones between slots in use that have
++  // only free slots in them, and take these slots out of the freelist.
++  const bool discard_between_slots =
++      bucket->num_system_pages_per_slot_span <=
++      internal::SlotSpanMetadata::kMaxDiscardablePages;
++  uint32_t pages_to_discard = 0;
++  if (discard_between_slots) {
++    pages_to_discard =
++        (1u << (num_provisioned_slots * slot_size / SystemPageSize())) - 1;
++    for (size_t i = 0; i < num_provisioned_slots; ++i) {
++      if (slot_usage[i]) {
++        pages_to_discard &= ~slot_span->GetPagesOfSlot(i);
++      }
++    }
++  }
++  const uint32_t new_pages_to_discard = pages_to_discard & ~discarded_pages;
++  discardable_bytes += std::popcount(new_pages_to_discard) * SystemPageSize();
++
+   // If `accounting_only` isn't set and there are unprovisioned slots, then take
+   // action to remove them from the free list and "straighten" the list to help
+   // reduce fragmentation in the future. Then discard/decommit the pages hosting
+   // the unprovisioned slots.
+   PA_DCHECK((unprovisioned_bytes > 0) == (truncated_slots > 0));
+-  if (!accounting_only && unprovisioned_bytes) {
++  if (!accounting_only && (unprovisioned_bytes || new_pages_to_discard)) {
++    slot_span->set_discarded_pages(pages_to_discard, root);
+     size_t new_unprovisioned_slots =
+         truncated_slots + slot_span->num_unprovisioned_slots;
+     PA_DCHECK(new_unprovisioned_slots <= bucket->get_slots_per_span());
+@@ -513,7 +544,9 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+     // fragmentation.
+     for (size_t slot_index = 0; slot_index < num_provisioned_slots;
+          ++slot_index) {
+-      if (slot_usage[slot_index]) {
++      if (slot_usage[slot_index] ||
++          (pages_to_discard &&
++           (slot_span->GetPagesOfSlot(slot_index) & pages_to_discard))) {
+         continue;
+       }
+       // Add the slot to the end of the list. The most proper thing to do
+@@ -551,9 +584,21 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+       slot_span->SetFreelistHead(nullptr, root);
+     }
+     PA_DCHECK(num_new_freelist_entries ==
+-              num_provisioned_slots - slot_span->num_allocated_slots);
++                  num_provisioned_slots - slot_span->num_allocated_slots ||
++              pages_to_discard);
++
++    for (uint32_t pages = new_pages_to_discard; pages;) {
++      const size_t first = std::countr_zero(pages);
++      const size_t count = std::countr_one(pages >> first);
++      ScopedSyscallTimer timer{root};
++      DiscardSystemPages(slot_span_start.value() + first * SystemPageSize(),
++                         count * SystemPageSize());
++      pages &= ~((((1u << count) - 1)) << first);
++    }
+ 
+-    if (!kUseLazyCommit) {
++    if (!unprovisioned_bytes) {
++      // Nothing to truncate.
++    } else if (!kUseLazyCommit) {
+       // Discard the memory.
+       ScopedSyscallTimer timer{root};
+       DiscardSystemPages(begin_addr, unprovisioned_bytes);
+@@ -571,7 +616,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+     }
+   }
+ 
+-  if (slot_size < SystemPageSize()) {
++  if (slot_size < SystemPageSize() || discard_between_slots) {
+     // Returns here because implementing the following steps for smaller slot
+     // size will need a complicated logic and make the code messy.
+     return discardable_bytes;

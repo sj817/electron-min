@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: make the resources of the built-in modules constant data
+
+js2c wrote one object per built-in module that was filled at the start of every
+process: 340 constructors, as many destructors, 12 to 16 KiB of written pages.
+Their contents are known when the program is built.
+
+diff --git a/src/node_union_bytes.h b/src/node_union_bytes.h
+--- a/src/node_union_bytes.h
++++ b/src/node_union_bytes.h
+@@ -59,6 +59,10 @@
+                                       std::shared_ptr<void> owning_ptr)
+       : data_(data), length_(length), owning_ptr_(owning_ptr) {}
+ 
++  // For static data: needs no code at the start of the program.
++  constexpr StaticExternalByteResource(const uint8_t* data, size_t length)
++      : data_(data), length_(length) {}
++
+   // Key function; defined in node_builtins.cc to anchor the vtable.
+   ~StaticExternalByteResource() override;
+ 
+@@ -93,6 +97,10 @@
+                                       size_t length,
+                                       std::shared_ptr<void> owning_ptr)
+       : data_(data), length_(length), owning_ptr_(owning_ptr) {}
++
++  // For static data: needs no code at the start of the program.
++  constexpr StaticExternalByteResource(const uint16_t* data, size_t length)
++      : data_(data), length_(length) {}
+ 
+   // Key function; defined in node_builtins.cc to anchor the vtable.
+   ~StaticExternalByteResource() override;
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -461,14 +461,14 @@
+ //  ....
+ // };
+ //
+-// static StaticExternalOneByteResource fs_resource(fs_raw, 1234, nullptr);
++// static constinit StaticExternalOneByteResource fs_resource(fs_raw, 1234);
+ //
+ // static const uint16_t internal_cli_table_raw[] = {
+ //  ....
+ // };
+ //
+-// static StaticExternalTwoByteResource
+-// internal_cli_table_resource(internal_cli_table_raw, 1234, nullptr);
++// static constinit StaticExternalTwoByteResource
++// internal_cli_table_resource(internal_cli_table_raw, 1234);
+ //
+ // If NODE_JS2C_USE_STRING_LITERALS is defined, the data is output as C++
+ // raw strings (i.e. R"JS2C1b732aee(...)JS2C1b732aee") rather than as an
+@@ -670,7 +670,8 @@
+ 
+   int end_size = snprintf(result.data() + cur,
+                           result.size() - cur,
+-                          "static %s %s_resource(%s_raw, %zu, nullptr);\n",
++                          "[[clang::no_destroy]] static constinit %s "
++                          "%s_resource(%s_raw, %zu);\n",
+                           resource_type,
+                           var.c_str(),
+                           var.c_str(),

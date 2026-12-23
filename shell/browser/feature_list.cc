@@ -13,6 +13,7 @@
 #include "base/feature_list.h"
 #include "base/metrics/field_trial.h"
 #include "components/spellcheck/common/spellcheck_features.h"
+#include "content/public/browser/network_service_instance.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switch_dependent_feature_overrides.h"
 #include "electron/buildflags/buildflags.h"
@@ -61,11 +62,14 @@ void InitializeFeatureList() {
   //   page load failures.
   // - Compression dictionaries only make some downloads smaller; servers fall
   //   back to ordinary compression.
+  // This one costs a thread: the network service has enough room on the IO
+  // thread.
   for (const std::string_view feature :
        {std::string_view(features::kSpareRendererForSitePerProcess.name),
         std::string_view(features::kBtm.name),
         std::string_view(
             network::features::kCompressionDictionaryTransport.name),
+        std::string_view(content::kNetworkServiceDedicatedThread.name),
         std::string_view("DeclarativePerformanceObserver")}) {
     if (!std::ranges::any_of(
             base::FeatureList::SplitFeatureListString(enable_features),

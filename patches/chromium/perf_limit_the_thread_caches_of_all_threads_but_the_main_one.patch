@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: limit the thread caches of all threads but the main one
+
+Only the thread itself can empty its cache. Threads that seldom run therefore
+hold their free slots for good, together with the pages around them.
+
+Also return free pages once more when a large app has loaded its data.
+
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index e2e5460..d79b362 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -152,6 +152,8 @@ constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
+ // threads returned from their thread caches because of the first one.
+ constexpr base::TimeDelta kStartupReclaimDelay = base::Seconds(4);
+ constexpr base::TimeDelta kSecondStartupReclaimDelay = base::Seconds(7);
++// When a large app has also loaded its data.
++constexpr base::TimeDelta kLastStartupReclaimDelay = base::Seconds(20);
+ 
+ DEFINE_LOCK_METRIC_TAG(kPartitionAllocLockMetricTag, "PartitionAllocLock");
+ 
+@@ -294,6 +296,11 @@ void MemoryReclaimerSupport::Start(scoped_refptr<TaskRunner> task_runner) {
+         BindOnce(&MemoryReclaimerSupport::RunStartupReclaim,
+                  base::Unretained(this)),
+         kSecondStartupReclaimDelay);
++    task_runner_->PostDelayedTask(
++        FROM_HERE,
++        BindOnce(&MemoryReclaimerSupport::RunStartupReclaim,
++                 base::Unretained(this)),
++        kLastStartupReclaimDelay);
+   }
+   if (!in_foreground_) {
+     MaybeScheduleBackgroundReclaim();
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/thread_cache.cc b/base/allocator/partition_allocator/src/partition_alloc/thread_cache.cc
+index 22a6928..7617690 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/thread_cache.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/thread_cache.cc
+@@ -516,6 +516,15 @@ ThreadCache::ThreadCache(PartitionRoot* root)
+   scheduler_loop_quarantine_branch_.Configure(
+       root_->scheduler_loop_quarantine_root_, scheduler_loop_quarantine_config);
+ 
++  // WebView3: a process has a dozen threads or more that allocate now and then.
++  // What their caches hold stays there, because only the thread itself can empty
++  // its cache, and it keeps the pages around it in use. So only the main thread,
++  // which is the first to get a cache, has full limits.
++  static constexpr uint8_t kOtherThreadsDivisor = 8;
++  static std::atomic<bool> has_main_thread_cache = false;
++  const bool is_main_thread =
++      !has_main_thread_cache.exchange(true, std::memory_order_relaxed);
++
+   {
+     internal::ScopedGuard scoped_locker(PartitionTlsRegistry::GetLock());
+     for (int index = 0; index < kBucketCount; index++) {
+@@ -523,8 +532,12 @@ ThreadCache::ThreadCache(PartitionRoot* root)
+       Bucket* tcache_bucket = &buckets_[index];
+       tcache_bucket->freelist_head = nullptr;
+       tcache_bucket->count = 0;
+-      tcache_bucket->limit.store(global_limits_[index],
+-                                 std::memory_order_relaxed);
++      tcache_bucket->limit.store(
++          is_main_thread || !global_limits_[index]
++              ? global_limits_[index]
++              : std::max<uint8_t>(global_limits_[index] / kOtherThreadsDivisor,
++                                  1),
++          std::memory_order_relaxed);
+ 
+       tcache_bucket->slot_size = root_bucket.slot_size;
+       // Invalid bucket.

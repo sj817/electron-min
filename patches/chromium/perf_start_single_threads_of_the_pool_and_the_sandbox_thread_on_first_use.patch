@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: start single threads of the pool and the sandbox thread on first use
+
+A SingleThreadTaskRunner of the thread pool got its thread when it was made, not
+with its first task. In every process there were runners without a task: of the
+device service, of tracing, of service workers in the renderer. Start the thread
+with the first task that is posted.
+
+The thread of the sandbox broker waits for events of sandboxed processes. Start it
+with the first of them; there is none if the renderers are not sandboxed.
+
+A thread costs 12 to 20 KiB of private memory: TEB, stack and a heap entry.
+
+diff --git a/base/task/thread_pool/pooled_single_thread_task_runner_manager.h b/base/task/thread_pool/pooled_single_thread_task_runner_manager.h
+--- a/base/task/thread_pool/pooled_single_thread_task_runner_manager.h
++++ b/base/task/thread_pool/pooled_single_thread_task_runner_manager.h
+@@ -128,6 +128,10 @@
+       const TaskTraits& traits,
+       ThreadType originating_thread_type) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+ 
++  // Starts the thread of |worker| if nothing did so far. If Start() was not
++  // called yet, it starts the thread.
++  void StartWorkerThread(WorkerThread* worker);
++
+   void UnregisterWorkerThread(WorkerThread* worker);
+ 
+   void ReleaseSharedWorkerThreads();
+diff --git a/base/task/thread_pool/pooled_single_thread_task_runner_manager.cc b/base/task/thread_pool/pooled_single_thread_task_runner_manager.cc
+--- a/base/task/thread_pool/pooled_single_thread_task_runner_manager.cc
++++ b/base/task/thread_pool/pooled_single_thread_task_runner_manager.cc
+@@ -127,6 +127,15 @@
+     return thread_label_;
+   }
+ 
++  // Whether there was a task, and so the thread has to run. Written under the
++  // lock of the manager.
++  bool needs_thread() const {
++    return needs_thread_.load(std::memory_order_acquire);
++  }
++  void set_needs_thread() {
++    needs_thread_.store(true, std::memory_order_release);
++  }
++
+   void OnMainEntry(WorkerThread* /* worker */) override {
+     thread_ref_checker_.Set();
+     PlatformThread::SetName(thread_name_);
+@@ -291,6 +300,8 @@
+            task_tracker_->CanRunThreadType(
+                priority_queue_.PeekSortKey().thread_type());
+   }
++
++  std::atomic<bool> needs_thread_{false};
+ 
+   const std::string thread_name_;
+   const WorkerThread::ThreadLabel thread_label_;
+@@ -574,6 +585,10 @@
+       return false;
+     }
+ 
++    if (!GetDelegate()->needs_thread()) {
++      outer_->StartWorkerThread(worker_);
++    }
++
+     if (task.delayed_run_time.is_null()) {
+       auto* delegate = GetDelegate();
+       // See https://crbug.com/437901065 for an instance of this occurring.
+@@ -654,10 +669,15 @@
+     started_ = true;
+     inherit_task_importance_by_default_ =
+         FeatureList::IsEnabled(kInheritTaskImportanceByDefault);
+-    workers_to_start = workers_;
+-  }
+-
+-  // Start workers that were created before this method was called.
++    for (const scoped_refptr<WorkerThread>& worker : workers_) {
++      if (static_cast<WorkerThreadDelegate*>(worker->delegate())
++              ->needs_thread()) {
++        workers_to_start.push_back(worker);
++      }
++    }
++  }
++
++  // Start workers that got a task before this method was called.
+   // Workers that already need to wake up are already signaled as part of
+   // PooledSingleThreadTaskRunner::PostTaskNow(). As a result, it's
+   // unnecessary to call WakeUp() for each worker (in fact, an extraneous
+@@ -732,8 +752,6 @@
+   ThreadType originating_thread_type = GetCurrentTaskImportance();
+   WorkerThread* dedicated_worker = nullptr;
+   WorkerThread* worker_to_return = nullptr;
+-  bool new_worker = false;
+-  bool started;
+   bool inherit_task_importance_by_default = false;
+   {
+     CheckedAutoLock auto_lock(lock_);
+@@ -755,14 +773,8 @@
+       worker_name += environment_params.name_suffix;
+       worker = CreateAndRegisterWorkerThread<DelegateType>(
+           worker_name, thread_mode, environment_params.thread_type_hint);
+-      new_worker = true;
+     }
+     worker_to_return = worker;
+-    started = started_;
+-  }
+-
+-  if (new_worker && started) {
+-    worker_to_return->Start(io_thread_task_runner_, worker_thread_observer_);
+   }
+ 
+   return MakeRefCounted<PooledSingleThreadTaskRunner>(
+@@ -865,6 +877,22 @@
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++void PooledSingleThreadTaskRunnerManager::StartWorkerThread(
++    WorkerThread* worker) {
++  {
++    CheckedAutoLock auto_lock(lock_);
++    auto* delegate = static_cast<WorkerThreadDelegate*>(worker->delegate());
++    if (delegate->needs_thread()) {
++      return;
++    }
++    delegate->set_needs_thread();
++    if (!started_) {
++      return;
++    }
++  }
++  worker->Start(io_thread_task_runner_, worker_thread_observer_);
++}
++
+ void PooledSingleThreadTaskRunnerManager::UnregisterWorkerThread(
+     WorkerThread* worker) {
+   // Cleanup uses a CheckedLock, so call Cleanup() after releasing |lock_|.
+diff --git a/sandbox/win/src/broker_services.h b/sandbox/win/src/broker_services.h
+--- a/sandbox/win/src/broker_services.h
++++ b/sandbox/win/src/broker_services.h
+@@ -91,6 +91,10 @@
+ 
+  private:
+   // Implements Init and InitForTesting.
++  // Starts the thread that handles the events of sandboxed processes, with the
++  // first of them.
++  ResultCode StartEventsThread();
++
+   ResultCode InitInternal(
+       std::unique_ptr<BrokerServicesDelegate> delegate,
+       std::unique_ptr<BrokerServicesTargetTracker> target_tracker);
+@@ -170,6 +174,9 @@
+   // Test-only replacement requires quiescing users of the delegate.
+   std::unique_ptr<BrokerServicesDelegate> broker_services_delegate_;
+ 
++  // For tests; handed over to the thread when it starts.
++  std::unique_ptr<BrokerServicesTargetTracker> target_tracker_;
++
+   bool is_shutdown_ GUARDED_BY_CONTEXT(launch_sequence_checker_) = false;
+ 
+   // Shutdown() dooms the factory on the launch sequence before CRT teardown
+diff --git a/sandbox/win/src/broker_services.cc b/sandbox/win/src/broker_services.cc
+--- a/sandbox/win/src/broker_services.cc
++++ b/sandbox/win/src/broker_services.cc
+@@ -369,10 +369,17 @@
+ ResultCode BrokerServicesBase::InitInternal(
+     std::unique_ptr<BrokerServicesDelegate> delegate,
+     std::unique_ptr<BrokerServicesTargetTracker> target_tracker) {
++  if (broker_services_delegate_) {
++    return SBOX_ERROR_UNEXPECTED_CALL;
++  }
+   broker_services_delegate_ = std::move(delegate);
+-
+-  if (job_port_.is_valid() || thread_pool_) {
+-    return SBOX_ERROR_UNEXPECTED_CALL;
++  target_tracker_ = std::move(target_tracker);
++  return SBOX_ALL_OK;
++}
++
++ResultCode BrokerServicesBase::StartEventsThread() {
++  if (thread_pool_) {
++    return SBOX_ALL_OK;
+   }
+ 
+   job_port_.Set(::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0));
+@@ -382,7 +389,7 @@
+ 
+   // We transfer ownership of this memory to the thread.
+   auto params = std::make_unique<TargetEventsThreadParams>(
+-      job_port_.get(), std::move(target_tracker),
++      job_port_.get(), std::move(target_tracker_),
+       std::make_unique<ThreadPool>());
+ 
+   // We keep the thread alive until our destructor so we can use a raw
+@@ -666,8 +673,11 @@
+     return initial_result;
+   }
+ 
+-  ResultCode result = policy_base->InitProcess(process_info.process_handle(),
+-                                               thread_pool_, last_error);
++  ResultCode result = StartEventsThread();
++  if (result == SBOX_ALL_OK) {
++    result = policy_base->InitProcess(process_info.process_handle(),
++                                      thread_pool_, last_error);
++  }
+   if (result != SBOX_ALL_OK) {
+     ::TerminateProcess(process_info.process_handle(), 0);
+     return result;
+@@ -690,7 +700,10 @@
+ 
+ ResultCode BrokerServicesBase::GetPolicyDiagnostics(
+     std::unique_ptr<PolicyDiagnosticsReceiver> receiver) {
+-  CHECK(job_thread_.is_valid());
++  if (StartEventsThread() != SBOX_ALL_OK) {
++    receiver->OnError(SBOX_ERROR_GENERIC);
++    return SBOX_ERROR_GENERIC;
++  }
+   // Post to the job thread.
+   if (!::PostQueuedCompletionStatus(
+           job_port_.get(), 0, THREAD_CTRL_GET_POLICY_INFO,

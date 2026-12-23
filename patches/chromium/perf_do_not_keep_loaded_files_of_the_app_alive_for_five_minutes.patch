@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: do not keep loaded files of the app alive for five minutes
+
+Blink holds strong references to scripts, style sheets and fonts of the last five
+minutes in case a page loads them again. Files of the app are on this computer.
+
+diff --git a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+index 1aa58b7..e56dc77 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+@@ -3378,6 +3378,12 @@ void ResourceFetcher::MaybeSaveResourceToStrongReference(Resource* resource) {
+     return;
+   }
+ 
++  // WebView3: a file of the app is on this computer. To load it again costs
++  // less than to keep every script for five minutes.
++  if (!resource->Url().ProtocolIsInHttpFamily()) {
++    return;
++  }
++
+   const size_t total_size_threshold = static_cast<size_t>(
+       features::kMemoryCacheStrongReferenceTotalSizeThresholdParam.Get());
+   const size_t resource_size_threshold = static_cast<size_t>(
