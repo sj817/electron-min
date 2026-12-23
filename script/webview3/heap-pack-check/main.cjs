@@ -143,11 +143,14 @@ app.whenReady().then(async () => {
     // out what the timer uses. Then it has to stay that way.
     const settled = events().length;
     await sleep(30000);
-    const packs = (from, to) => events().slice(from, to).filter((l) => isolateOf(l).startsWith(page + ':') && isPacked(l))
-      .map((l) => Number(l.match(/packed: (\d+) chunks/)[1]));
-    const settling = packs(before, settled); const later = packs(settled);
-    result(settling.length >= 1 && later.length <= 1 && [...settling, ...later].at(-1) > 100 && await inPage('ticks') > 150,
-      `timer: packed ${settling.length} times in 45 s (${settling.join(', ')} chunks), then ${later.length} times in 30 s`);
+    // Packing again only what the timer has used takes 2 or 3 ms and is fine.
+    const passes = (from, to) => events().slice(from, to).filter((l) => isolateOf(l).startsWith(page + ':') && isPacked(l))
+      .map((l) => ({ chunks: Number(l.match(/packed: (\d+) chunks/)[1]), ms: Number(l.match(/([\d.]+) ms/)[1]) }));
+    const full = (list) => list.filter(({ ms }) => ms > 10).length;
+    const settling = passes(before, settled); const later = passes(settled);
+    result(full(later) <= 1 && passes(0).at(-1)?.chunks > 100 && await inPage('ticks') > 150,
+      `timer: ${full(settling)} full and ${settling.length - full(settling)} partial passes in 45 s, then ${full(later)} and ${later.length - full(later)} in 30 s, ` +
+      `${passes(0).at(-1)?.chunks} chunks packed`);
     await inPage('clearInterval(timer); 0');
   }
 

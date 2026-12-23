@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 16:00:00 +0000
+Subject: perf: allocate large lazy objects on the heap
+
+The operator caches of TurboFan (MachineOperator 43 KB, SimplifiedOperator 21 KB,
+CommonOperator 6 KB) and a few smaller objects are static variables that are
+constructed when the first function is optimized. From then on, 72 KB of .bss per
+process are private memory for good, because pages of an image cannot be
+decommitted. Memory from malloc can be compressed while the process is idle
+(--webview3-pack-cold-memory).
+
+diff --git a/src/base/lazy-instance.h b/src/base/lazy-instance.h
+index 1d1353211335392903f98f76a51c47e7f1bf4329..42312012c7e2d9ddccee90c24e04353487204597 100644
+--- a/src/base/lazy-instance.h
++++ b/src/base/lazy-instance.h
+@@ -226,21 +226,38 @@ struct LazyDynamicInstance {
+ // LeakyObject<T> wraps an object of type T, which is initialized in the
+ // constructor but never destructed. Thus LeakyObject<T> is trivially
+ // destructible and can be used in static (lazily initialized) variables.
++//
++// Large objects are allocated on the heap: static memory cannot be released or
++// compressed while a process is idle. The caches of all operators of TurboFan,
++// 70 KB, are only used while something is compiled.
+ template <typename T>
+ class LeakyObject {
+  public:
+   template <typename... Args>
+   explicit LeakyObject(Args&&... args) {
+-    new (storage_) T(std::forward<Args>(args)...);
++    if constexpr (kIsOnHeap) {
++      storage_ = new T(std::forward<Args>(args)...);
++    } else {
++      new (storage_) T(std::forward<Args>(args)...);
++    }
+   }
+ 
+   LeakyObject(const LeakyObject&) = delete;
+   LeakyObject& operator=(const LeakyObject&) = delete;
+ 
+-  T* get() { return reinterpret_cast<T*>(storage_); }
++  T* get() {
++    if constexpr (kIsOnHeap) {
++      return storage_;
++    } else {
++      return reinterpret_cast<T*>(storage_);
++    }
++  }
+ 
+  private:
+-  alignas(T) char storage_[sizeof(T)];
++  static constexpr bool kIsOnHeap = sizeof(T) >= 1024;
++  using Storage = std::conditional_t<kIsOnHeap, T*, char[sizeof(T)]>;
++
++  alignas(kIsOnHeap ? alignof(T*) : alignof(T)) Storage storage_;
+ };
+ 
+ // Define a function which returns a pointer to a lazily initialized and never

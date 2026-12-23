@@ -26,6 +26,10 @@ Idle heap reductions visit all of the heap, which would restore it. Skip them
 while little is new since the last one, and keep the memory reducer from
 starting a GC that a pending reduction makes unnecessary.
 
+While the heap is packed, single functions are not compiled on other threads,
+because that restores all of it. They keep their code or are compiled on the
+thread of the isolate, until many of them ask within a second.
+
 Cost: the first input after a while is slower, in trials with the codec injected
 17-29 ms instead of 12 ms for a key press, and a full GC has to restore the heap
 first (about 15 ms). Repacking uses about a second of CPU time once per long
@@ -170,6 +174,36 @@ index d57ff86963aaece89266bb81b674e3969cab603d..bb81b1ffbba2ed2c9fe6ca730249ab6e
  void SetWasmMemoryCodec(
      size_t (*compress)(const void* source, size_t source_size, void* target,
                         size_t target_capacity),
+diff --git a/src/baseline/baseline-batch-compiler.cc b/src/baseline/baseline-batch-compiler.cc
+index fff166804c03060cbab308f8370a5dbe6900eb15..7cd5d85cd95891f30333ded57f46a1ad29e85447 100644
+--- a/src/baseline/baseline-batch-compiler.cc
++++ b/src/baseline/baseline-batch-compiler.cc
+@@ -296,7 +296,8 @@ BaselineBatchCompiler::~BaselineBatchCompiler() {
+ }
+ 
+ bool BaselineBatchCompiler::concurrent() const {
+-  return v8_flags.concurrent_sparkplug && !isolate_->EfficiencyModeEnabled();
++  return v8_flags.concurrent_sparkplug && !isolate_->EfficiencyModeEnabled() &&
++         isolate_->heap()->MayCompileOnOtherThread();
+ }
+ 
+ void BaselineBatchCompiler::EnqueueFunction(DirectHandle<JSFunction> function) {
+diff --git a/src/codegen/compiler.cc b/src/codegen/compiler.cc
+index 0ebbb72f0d4a87f884e60cdff1c42fe779c8c6e4..9e1d9daa74fbff65f9b95b34fbf147763155b882 100644
+--- a/src/codegen/compiler.cc
++++ b/src/codegen/compiler.cc
+@@ -1389,6 +1389,11 @@ MaybeHandle<Code> GetOrCompileOptimized(
+ 
+   DCHECK(shared->is_compiled());
+ 
++  // The function asks again if it goes on being used (--idle-heap-packing).
++  if (IsConcurrent(mode) && !isolate->heap()->MayCompileOnOtherThread()) {
++    return {};
++  }
++
+   if (code_kind == CodeKind::TURBOFAN_JS) {
+     return CompileTurbofan(isolate, indirect_handle(function, isolate), shared,
+                            mode, osr_offset, result_behavior);
 diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
 index 6f33d7bddc5e64e561b3d826f4b02821db1dc1c3..d869f359d785d438939042c1ab623cabc6a2970b 100644
 --- a/src/flags/flag-definitions.h
@@ -199,16 +233,20 @@ index 6f33d7bddc5e64e561b3d826f4b02821db1dc1c3..d869f359d785d438939042c1ab623cab
  DEFINE_STRING(trace_idle_heap_reduction_file, nullptr,
                "append --trace-idle-heap-reduction output to this file")
 diff --git a/src/flags/flags.cc b/src/flags/flags.cc
-index e11eb529d951f5e0453e0c49e6bc2f5eb1ac04da..dd4139f1fa9827970ae02810c8d14e0942577e58 100644
+index e11eb529d951f5e0453e0c49e6bc2f5eb1ac04da..6def75f68ed130b0b2f59618b8e68e8ef1ccfda7 100644
 --- a/src/flags/flags.cc
 +++ b/src/flags/flags.cc
-@@ -759,6 +759,9 @@ uint32_t ComputeFlagListHash() {
+@@ -759,6 +759,13 @@ uint32_t ComputeFlagListHash() {
      if (flag.PointsTo(&v8_flags.idle_heap_reduction) ||
          flag.PointsTo(&v8_flags.idle_heap_reduction_delay_ms) ||
          flag.PointsTo(&v8_flags.idle_heap_reduction_min_kb) ||
 +        flag.PointsTo(&v8_flags.idle_heap_packing) ||
 +        flag.PointsTo(&v8_flags.idle_cppheap_packing) ||
 +        flag.PointsTo(&v8_flags.idle_heap_packing_max_mb) ||
++        flag.PointsTo(&v8_flags.idle_heap_repacking) ||
++        flag.PointsTo(&v8_flags.idle_heap_repacking_delay_ms) ||
++        flag.PointsTo(&v8_flags.idle_pointer_table_packing) ||
++        flag.PointsTo(&v8_flags.idle_read_only_heap_packing) ||
          flag.PointsTo(&v8_flags.shrink_string_table) ||
          flag.PointsTo(&v8_flags.cppgc_decommit_free_memory)) {
        continue;
@@ -228,7 +266,7 @@ index 1438cef9e42d624d0ee67db06c502b7ac3e75913..23f85967479ca74bcfd447379a150581
        heap_->ShouldUseBackgroundThreads()) {
      state_->StartBackgroundSweeping();
 diff --git a/src/heap/heap.cc b/src/heap/heap.cc
-index 7bb54d4b92fab806676c0407f897c56cd57b8639..13f5906b674f10f8c6b5f4e378d27d1c0b8da3dd 100644
+index 7bb54d4b92fab806676c0407f897c56cd57b8639..735a89074bc0dd21ac56d8077851ef44e121442b 100644
 --- a/src/heap/heap.cc
 +++ b/src/heap/heap.cc
 @@ -1455,6 +1455,16 @@ void Heap::CollectGarbage(
@@ -256,7 +294,7 @@ index 7bb54d4b92fab806676c0407f897c56cd57b8639..13f5906b674f10f8c6b5f4e378d27d1c
  
    if (gc_callbacks_depth_ > 0) {
      // Do not start incremental marking while invoking GC callbacks.
-@@ -5846,7 +5857,17 @@ bool Heap::ShouldCheckForTLSOnStack() const {
+@@ -5846,7 +5857,25 @@ bool Heap::ShouldCheckForTLSOnStack() const {
    return true;
  }
  
@@ -268,6 +306,14 @@ index 7bb54d4b92fab806676c0407f897c56cd57b8639..13f5906b674f10f8c6b5f4e378d27d1c
 +  return idle_heap_reducer_ && idle_heap_reducer_->HasPackedMemory();
 +}
 +
++bool Heap::MayCompileOnOtherThread() {
++  return !idle_heap_reducer_ || idle_heap_reducer_->MayCompileOnOtherThread();
++}
++
++bool Heap::HasPackedV8Memory() const {
++  return idle_heap_reducer_ && idle_heap_reducer_->HasPackedV8Memory();
++}
++
  void Heap::StartTearDown() {
 +  RestorePackedMemory();
 +
@@ -275,10 +321,10 @@ index 7bb54d4b92fab806676c0407f897c56cd57b8639..13f5906b674f10f8c6b5f4e378d27d1c
    if (V8_UNLIKELY(!CanCollectCppHeapWithStack())) {
      // Teardown is allowed to run stackless GCs without conservative stack
 diff --git a/src/heap/heap.h b/src/heap/heap.h
-index 89596c1b6321d4c92b4ee40bdaad108fe1f6e92e..be425c78d55fb909227f8b0f40a00158c0f59bec 100644
+index 89596c1b6321d4c92b4ee40bdaad108fe1f6e92e..48fd8c725299d79111500809cc862bb5e262eceb 100644
 --- a/src/heap/heap.h
 +++ b/src/heap/heap.h
-@@ -1126,6 +1126,12 @@ class Heap final {
+@@ -1126,6 +1126,19 @@ class Heap final {
      return idle_heap_reducer_.get();
    }
  
@@ -287,16 +333,23 @@ index 89596c1b6321d4c92b4ee40bdaad108fe1f6e92e..be425c78d55fb909227f8b0f40a00158
 +  void RestorePackedMemory();
 +  // Main thread only. Whether other threads may not access the heap now.
 +  bool HasPackedMemory() const;
++  // Main thread only, before a function is compiled on another thread. That
++  // needs all of the heap. If it is packed, the isolate is idle and runs little,
++  // so this returns false: the function keeps the code that it has, or is
++  // compiled on this thread. Returns true once many functions ask for it.
++  bool MayCompileOnOtherThread();
++  // Main thread only. As HasPackedMemory(), but without the CppHeap.
++  bool HasPackedV8Memory() const;
 +
    HeapLimits* limits() const { return limits_.get(); }
  
    IncrementalMarking* incremental_marking() const {
 diff --git a/src/heap/idle-heap-packer.cc b/src/heap/idle-heap-packer.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778f295d195
+index 0000000000000000000000000000000000000000..b0ddb3c2709f5b0fa1846b12e576cfa040758389
 --- /dev/null
 +++ b/src/heap/idle-heap-packer.cc
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,501 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -304,6 +357,8 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +#include "src/heap/idle-heap-packer.h"
 +
 +#if V8_HEAP_PACKING_SUPPORTED
++
++#include <algorithm>
 +
 +#include "include/cppgc/internal/persistent-node.h"
 +#include "src/base/platform/platform.h"
@@ -346,6 +401,11 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +base::TimeDelta WatchInterval() {
 +  return base::TimeDelta::FromMilliseconds(
 +      2 * int64_t{v8_flags.idle_heap_reduction_delay_ms});
++}
++
++base::TimeDelta RepackingDelay() {
++  return base::TimeDelta::FromMilliseconds(
++      int64_t{v8_flags.idle_heap_repacking_delay_ms});
 +}
 +
 +}  // namespace
@@ -394,7 +454,7 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +    return;
 +  }
 +  if (phase_ == Phase::kRepacking) {
-+    // Its task may be far away. This comes after activity, so wait again.
++    // Its task may be far away. It gets another one unless there is more to do.
 +    task_pending_ = false;
 +    ++task_id_;
 +  }
@@ -428,7 +488,8 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +      pack_again = true;
 +    }
 +    if (!pack_again) {
-+      ScheduleRepacking();
++      // A timer that compiles something must not put that off forever.
++      ScheduleRepacking(true);
 +      return;
 +    }
 +    WithReadOnlyMemory([](PackedMemory* memory) {
@@ -668,6 +729,7 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +    Trace("packed read-only heap", *memory);
 +  });
 +  checks_ = 0;
++  repacking_time_ = base::TimeTicks::Now() + RepackingDelay();
 +  phase_ = Phase::kWatching;
 +  Schedule(WatchInterval());
 +}
@@ -683,12 +745,25 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +    // Wait until it is quiet again.
 +    restore_count_ = count;
 +    was_used_ = true;
++    // It may take long until then, and this process is awake anyway.
++    memory_.Compact();
++    cpp_memory_.Compact();
++    WithReadOnlyMemory([](PackedMemory* memory) { memory->Compact(); });
 +    Schedule(WatchInterval());
 +    return;
 +  }
 +  phase_ = Phase::kInactive;
 +  if (!was_used_) {
 +    ScheduleRepacking();
++    return;
++  }
++  // What is still packed was not used in all that time. It does not have to
++  // wait until a timer leaves the rest alone.
++  if (v8_flags.idle_heap_repacking &&
++      base::TimeTicks::Now() >= repacking_time_ && !Recompress()) {
++    phase_ = Phase::kWatching;
++    --checks_;
++    Schedule(kPause);
 +    return;
 +  }
 +  // What is used while the isolate is idle, for example by a timer, comes back
@@ -713,16 +788,17 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +  if (phase_ == Phase::kInactive) ScheduleRepacking();
 +}
 +
-+void IdleHeapPacker::ScheduleRepacking() {
++void IdleHeapPacker::ScheduleRepacking(bool keep_time) {
 +  DCHECK_EQ(phase_, Phase::kInactive);
 +  if (!v8_flags.idle_heap_repacking || !memory_.is_packed()) return;
 +  phase_ = Phase::kRepacking;
 +  packing_time_ = base::TimeDelta();
-+  Schedule(base::TimeDelta::FromMilliseconds(
-+      int64_t{v8_flags.idle_heap_repacking_delay_ms}));
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (!keep_time) repacking_time_ = now + RepackingDelay();
++  Schedule(std::max(repacking_time_ - now, kPause));
 +}
 +
-+void IdleHeapPacker::Repack() {
++bool IdleHeapPacker::Recompress() {
 +  // Only reads and writes the compressed copies: other threads do not matter.
 +  const base::TimeTicks start = base::TimeTicks::Now();
 +  bool done = memory_.Recompress(start + kStep) &&
@@ -733,7 +809,11 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +    });
 +  }
 +  packing_time_ += base::TimeTicks::Now() - start;
-+  if (!done) {
++  return done;
++}
++
++void IdleHeapPacker::Repack() {
++  if (!Recompress()) {
 +    Schedule(kPause);
 +    return;
 +  }
@@ -773,10 +853,10 @@ index 0000000000000000000000000000000000000000..fdd546acf5633c9bbb49399a1d43f778
 +#endif  // V8_HEAP_PACKING_SUPPORTED
 diff --git a/src/heap/idle-heap-packer.h b/src/heap/idle-heap-packer.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f18509a1f919b
+index 0000000000000000000000000000000000000000..25880b365acf242189fa27f85774e2d546e3b752
 --- /dev/null
 +++ b/src/heap/idle-heap-packer.h
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,130 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -802,7 +882,9 @@ index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f1850
 +// the thread of the isolate is the only one that accesses the heap.
 +//
 +//  - Background threads that access the heap have a LocalHeap. None may exist
-+//    while something is packed, and creating one restores everything.
++//    while something is packed, and creating one restores everything. That is
++//    why little is compiled there while the heap is packed, see
++//    IdleHeapReducer::MayCompileOnOtherThread().
 +//  - The threads of the garbage collector only run between the start of a full
 +//    GC, which restores everything, and the end of sweeping. A scavenge does
 +//    without other threads if the heap is packed when it starts.
@@ -851,6 +933,9 @@ index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f1850
 +  bool HasPackedMemory() const {
 +    return memory_.is_packed() || cpp_memory_.is_packed();
 +  }
++  // The same without the CppHeap, which stays packed when another thread needs
++  // the heap of V8.
++  bool HasPackedV8Memory() const { return memory_.is_packed(); }
 +
 + private:
 +  class Task;
@@ -867,8 +952,11 @@ index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f1850
 +  std::vector<PackedMemory::Range> CollectCppHeapRanges() const;
 +  void Watch();
 +  // What was not used for a while is worth more time (--idle-heap-repacking).
-+  void ScheduleRepacking();
++  // With `keep_time`, that is due when it was before.
++  void ScheduleRepacking(bool keep_time = false);
 +  void Repack();
++  // One step of that. Returns true if there is nothing left to do.
++  bool Recompress();
 +  // Calls `function(PackedMemory*)` for the read-only heap, if that is packed.
 +  template <typename Function>
 +  void WithReadOnlyMemory(Function function);
@@ -891,6 +979,7 @@ index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f1850
 +  int checks_ = 0;
 +  uint32_t restore_count_ = 0;
 +  base::TimeDelta packing_time_;
++  base::TimeTicks repacking_time_;  // When Repack() is due.
 +};
 +
 +#endif  // V8_HEAP_PACKING_SUPPORTED
@@ -899,7 +988,7 @@ index 0000000000000000000000000000000000000000..620f9524ccf5228e68ad49c9e32f1850
 +
 +#endif  // V8_HEAP_IDLE_HEAP_PACKER_H_
 diff --git a/src/heap/idle-heap-reducer.cc b/src/heap/idle-heap-reducer.cc
-index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64a13099ab 100644
+index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..fb6d4ce4ddb808356b7987dbcf15caad71d2130f 100644
 --- a/src/heap/idle-heap-reducer.cc
 +++ b/src/heap/idle-heap-reducer.cc
 @@ -23,6 +23,7 @@
@@ -910,7 +999,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
  #include "src/heap/new-spaces-inl.h"
  #include "src/heap/sweeper.h"
  #include "src/init/isolate-group.h"
-@@ -50,6 +51,11 @@ namespace {
+@@ -50,6 +51,17 @@ namespace {
  constexpr int kMaxBackoff = 8;
  // Spare array slots worth a filler object.
  constexpr uint32_t kMinTrimmedSlots = 4;
@@ -918,11 +1007,17 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
 +// What has to be new since the last reduction to unpack the heap for another.
 +constexpr size_t kMinCompiledFunctions = 64;
 +constexpr size_t kMinGrowth = 1 * MB;
++// So often functions have to ask for better code within this time to unpack the
++// heap for it. A function asks after 30 to 400 calls, or as much work in a loop,
++// and again after 100 or more. So this is a few milliseconds of JavaScript: less
++// is not worth it, and an application that is used gets there right away.
++constexpr int kMinRequests = 16;
++constexpr base::TimeDelta kRequestPeriod = base::TimeDelta::FromSeconds(1);
 +#endif  // V8_HEAP_PACKING_SUPPORTED
  
  base::TimeDelta Delay() {
    return base::TimeDelta::FromMilliseconds(
-@@ -140,25 +146,75 @@ class IdleHeapReducer::PackingTask final : public CancelableTask {
+@@ -140,25 +152,97 @@ class IdleHeapReducer::PackingTask final : public CancelableTask {
    IdleHeapReducer* const reducer_;
  };
  
@@ -973,6 +1068,28 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
 +  if (packer_) packer_->PrepareForScavenge();
 +#endif  // V8_HEAP_PACKING_SUPPORTED
 +}
++
++bool IdleHeapReducer::HasPackedV8Memory() const {
++#if V8_HEAP_PACKING_SUPPORTED
++  return packer_ && packer_->HasPackedV8Memory();
++#else
++  return false;
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
++
++bool IdleHeapReducer::MayCompileOnOtherThread() {
++#if V8_HEAP_PACKING_SUPPORTED
++  if (!HasPackedV8Memory()) return true;
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (now - first_request_ > kRequestPeriod) {
++    first_request_ = now;
++    requests_ = 0;
++  }
++  return ++requests_ >= kMinRequests;
++#else
++  return true;
++#endif  // V8_HEAP_PACKING_SUPPORTED
++}
  
  void IdleHeapReducer::NotifyCompiled() {
    compiled_since_reduction_ = true;
@@ -1001,7 +1118,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
  }
  
  void IdleHeapReducer::Schedule(base::TimeDelta delay) {
-@@ -186,6 +242,12 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
+@@ -186,6 +270,12 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
    const base::TimeDelta remaining =
        last_activity_ + Delay() * backoff_ - now;
    if (remaining > base::TimeDelta()) {
@@ -1014,7 +1131,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
      Schedule(remaining);
      return;
    }
-@@ -200,6 +262,23 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
+@@ -200,6 +290,23 @@ void IdleHeapReducer::OnTimer(StackState stack_state) {
      Schedule(Delay());
      return;
    }
@@ -1038,7 +1155,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
    Reduce(stack_state);
  }
  
-@@ -218,6 +297,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+@@ -218,6 +325,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
    const size_t used_before = heap_->SizeOfObjects();
    const size_t committed_before = heap_->CommittedMemory();
  
@@ -1048,7 +1165,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
    HandleScope handle_scope(isolate);
    reducing_ = true;
    Statistics statistics;
-@@ -248,10 +330,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+@@ -248,10 +358,9 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
            Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
            CompleteSweepingReason::kMajorGC);
      }
@@ -1062,7 +1179,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
      }
      PackWasmMemories();
    }
-@@ -266,14 +347,27 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
+@@ -266,14 +375,27 @@ void IdleHeapReducer::Reduce(StackState stack_state) {
      }
    }
    last_reduction_ = end;
@@ -1091,7 +1208,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
  }
  
  bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
-@@ -408,6 +502,14 @@ bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
+@@ -408,6 +530,14 @@ bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
    return true;
  }
  
@@ -1107,7 +1224,7 @@ index 905d8087bf5dd8c84fdb10baa4c209924143c7ef..b0c5046eed67f61fdbbea79ab1d71b64
    NewSpace* new_space = heap_->new_space();
    if (new_space == nullptr) return;
 diff --git a/src/heap/idle-heap-reducer.h b/src/heap/idle-heap-reducer.h
-index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa58186dd029f 100644
+index 0e780b408369acf99ccbe9c410477ad8490f4897..99981c7b94b4f453d8fe61af4341c158dfe64f41 100644
 --- a/src/heap/idle-heap-reducer.h
 +++ b/src/heap/idle-heap-reducer.h
 @@ -12,6 +12,7 @@
@@ -1126,7 +1243,7 @@ index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa581
    IdleHeapReducer(const IdleHeapReducer&) = delete;
    IdleHeapReducer& operator=(const IdleHeapReducer&) = delete;
  
-@@ -38,11 +40,22 @@ class IdleHeapReducer final {
+@@ -38,11 +40,25 @@ class IdleHeapReducer final {
    void NotifyCompiled();
    void NotifyGarbageCollection(bool is_full_gc);
  
@@ -1135,6 +1252,9 @@ index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa581
 +  bool HasPackedMemory() const;
 +  // Main thread only. See IdleHeapPacker::PrepareForScavenge().
 +  void PrepareForScavenge();
++  // Main thread only. See Heap::MayCompileOnOtherThread().
++  bool MayCompileOnOtherThread();
++  bool HasPackedV8Memory() const;
 +
 +  // Whether the heap is going to be reduced, or was found to be not worth it,
 +  // once the isolate is quiet.
@@ -1149,7 +1269,7 @@ index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa581
  
    struct Statistics {
      size_t functions = 0;           // Compiled functions seen.
-@@ -62,6 +75,8 @@ class IdleHeapReducer final {
+@@ -62,6 +78,8 @@ class IdleHeapReducer final {
    // Unless there is less than `min_bytes` to discard. Returns whether to go on.
    // If so, a GC has to follow before JavaScript runs.
    bool DiscardCode(size_t min_bytes, Statistics* statistics);
@@ -1158,7 +1278,7 @@ index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa581
    void ReleaseFreeNewSpaceMemory();
    void ReleaseMarkingBitmaps();
    // --wasm-idle-packing. Memories that are used again are packed again after
-@@ -83,11 +98,21 @@ class IdleHeapReducer final {
+@@ -83,11 +101,24 @@ class IdleHeapReducer final {
    bool timer_pending_ = false;
    bool reducing_ = false;
    bool compiled_since_reduction_ = false;
@@ -1174,6 +1294,9 @@ index 0e780b408369acf99ccbe9c410477ad8490f4897..ac40b998a2ea69c24fe6545bceefa581
    bool has_restored_memory_ = false;
    uint32_t restore_count_ = 0;
 +#if V8_HEAP_PACKING_SUPPORTED
++  // Of compilation on another thread, while the heap is packed.
++  base::TimeTicks first_request_;
++  int requests_ = 0;
 +  // Null without --idle-heap-packing.
 +  std::unique_ptr<IdleHeapPacker> packer_;
 +#endif  // V8_HEAP_PACKING_SUPPORTED
@@ -1257,10 +1380,10 @@ index cad98d6f84cd9a0750bf672e0aa947e72b9a9185..0d105345729034eb5cd64f8a0283c362
    static State Step(const State& state, const Event& event);
 diff --git a/src/heap/packed-memory.cc b/src/heap/packed-memory.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed827a09c58
+index 0000000000000000000000000000000000000000..5da5dd70ba0348a5f59b02d29391b197b3e79fc0
 --- /dev/null
 +++ b/src/heap/packed-memory.cc
-@@ -0,0 +1,897 @@
+@@ -0,0 +1,913 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1310,7 +1433,8 @@ index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed8
 +// 0, or the id of the thread that holds the lock for all of the above and for
 +// the state of all packed memories.
 +std::atomic<uint32_t> g_own_lock{0};
-+std::atomic<uint32_t>* g_lock_holder = &g_own_lock;
++// Constant initialization: threads use it before static constructors run.
++constinit std::atomic<std::atomic<uint32_t>*> g_lock_holder{&g_own_lock};
 +std::atomic<int> g_lock_waiters{0};
 +
 +bool IsZero(const uint64_t* words, size_t count) {
@@ -1378,10 +1502,27 @@ index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed8
 +class PackedMemory::Lock final {
 + public:
 +  Lock() {
++    // Threads may start while SetLock() replaces the lock.
++    for (;;) {
++      holder_ = g_lock_holder.load(std::memory_order_acquire);
++      Acquire();
++      if (holder_ == g_lock_holder.load(std::memory_order_acquire)) return;
++      holder_->store(0, std::memory_order_release);
++    }
++  }
++  ~Lock() { holder_->store(0, std::memory_order_release); }
++
++  static bool IsHeldByCurrentThread() {
++    return g_lock_holder.load(std::memory_order_acquire)
++               ->load(std::memory_order_relaxed) == GetCurrentThreadId();
++  }
++
++ private:
++  void Acquire() {
 +    const uint32_t self = GetCurrentThreadId();
 +    uint32_t expected = 0;
-+    if (g_lock_holder->compare_exchange_strong(expected, self,
-+                                               std::memory_order_acquire)) {
++    if (holder_->compare_exchange_strong(expected, self,
++                                         std::memory_order_acquire)) {
 +      return;
 +    }
 +    g_lock_waiters.fetch_add(1, std::memory_order_relaxed);
@@ -1390,21 +1531,17 @@ index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed8
 +      // ExitProcess() ends all other threads, whatever they were doing. A chunk
 +      // counts as packed until it is restored, so this one can start over.
 +      if (g_shutdown_in_progress != nullptr && g_shutdown_in_progress() &&
-+          g_lock_holder->compare_exchange_strong(expected, self)) {
++          holder_->compare_exchange_strong(expected, self)) {
 +        break;
 +      }
 +      expected = 0;
 +      SwitchToThread();
-+    } while (!g_lock_holder->compare_exchange_weak(expected, self,
-+                                                   std::memory_order_acquire));
++    } while (!holder_->compare_exchange_weak(expected, self,
++                                             std::memory_order_acquire));
 +    g_lock_waiters.fetch_sub(1, std::memory_order_relaxed);
 +  }
-+  ~Lock() { g_lock_holder->store(0, std::memory_order_release); }
 +
-+  static bool IsHeldByCurrentThread() {
-+    return g_lock_holder->load(std::memory_order_relaxed) ==
-+           GetCurrentThreadId();
-+  }
++  std::atomic<uint32_t>* holder_;
 +};
 +
 +// All threads of the process, each with a handle that it has added when it
@@ -1557,8 +1694,10 @@ index 0000000000000000000000000000000000000000..dae1634d5bc687925d86dbdd1ea31ed8
 +
 +// static
 +void PackedMemory::SetLock(std::atomic<uint32_t>* lock) {
++  // Whoever waits for the old one notices that it is not in use any more.
++  Lock old;
 +  CHECK_NULL(g_first_memory);
-+  g_lock_holder = lock;
++  g_lock_holder.store(lock, std::memory_order_release);
 +}
 +
 +// static
@@ -2530,6 +2669,22 @@ index 219ca0a1b01707b31070143c1e51aee6b44aa227..cb4daa63bfcb5f2c7fee7516ea1eb593
      DCHECK(copied_list.IsEmpty());
      DCHECK(promoted_list.IsEmpty());
  
+diff --git a/src/maglev/maglev-concurrent-dispatcher.cc b/src/maglev/maglev-concurrent-dispatcher.cc
+index 6e36548064ee737925df58c862ec2abc9c47b829..fe3c90a7208aa2d9f8c807ae588155518fe1b70f 100644
+--- a/src/maglev/maglev-concurrent-dispatcher.cc
++++ b/src/maglev/maglev-concurrent-dispatcher.cc
+@@ -400,7 +400,10 @@ void MaglevConcurrentDispatcher::FinalizeFinishedJobs() {
+               RuntimeCallCounterId::kOptimizeConcurrentFinalizeMaglev);
+     Compiler::FinalizeMaglevCompilationJob(job.get(), isolate_);
+     job->DisposeOnMainThread(isolate_);
+-    if (v8_flags.maglev_destroy_on_background) {
++    // The other thread would restore all of a packed heap (--idle-heap-packing),
++    // if this isolate ran nothing between the compilation and now.
++    if (v8_flags.maglev_destroy_on_background &&
++        !isolate_->heap()->HasPackedV8Memory()) {
+       // Maglev jobs aren't cheap to destruct, so re-enqueue them for
+       // destruction on a background thread.
+       destruction_queue_.Enqueue(std::move(job));
 diff --git a/src/profiler/cpu-profiler.cc b/src/profiler/cpu-profiler.cc
 index 42f55de3ae2b650f086df5488fdc0e901ba1068a..9f543760566c9823b6b7024861443c0a73dd53aa 100644
 --- a/src/profiler/cpu-profiler.cc

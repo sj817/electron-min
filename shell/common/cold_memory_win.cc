@@ -53,7 +53,7 @@ constexpr int kMaxAttempts = 10;
 constexpr DWORD kRetryDelayMs = 50;
 // Bringing one unit back takes about as long as suspending all threads, twelve
 // times less than everything.
-constexpr int kMaxSingleRestores = 6;
+constexpr int kMaxSingleRestores = 40;
 constexpr uint64_t kBurstMs = 1000;
 // How much of the stack of a waiting thread is searched for pointers that it
 // may have given to the kernel.
@@ -417,6 +417,11 @@ enum Rule : uint8_t {
   // The arguments of these can be checked; see kCalls.
   kCheckPointers,
   kCheckMemory,
+  kCheckQuery,
+  kCheckResult,
+  kCheckRanges,
+  kCheckSystemClass,
+  kCheckProcessClass,
 };
 
 struct Call {
@@ -425,6 +430,9 @@ struct Call {
   uint8_t pointers;  // One bit for each of the first 8 arguments that points to
                      // memory, at most one page of it, without more pointers.
   bool waits;        // An idle thread may be in it.
+  // The same for arguments that have to be null, because they would point to
+  // structures with more pointers.
+  uint8_t empty = 0;
 };
 
 // What idle threads wait in, and what they do when they wake up only to find
@@ -444,6 +452,8 @@ constexpr Call kCalls[] = {
     {"NtAlertThreadByThreadId", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadIdEx", kCheckPointers, 0b10, false},
     {"NtReleaseKeyedEvent", kCheckPointers, 0b1010, false},
+    // Without a name. Timers of base/ make one each time they start.
+    {"NtCreateEvent", kCheckPointers, 0b1, false, 0b100},
     {"NtSetEvent", kCheckPointers, 0b10, false},
     {"NtSetEventEx", kCheckPointers, 0b10, false},
     {"NtResetEvent", kCheckPointers, 0b10, false},
@@ -459,9 +469,11 @@ constexpr Call kCalls[] = {
     {"NtSetTimerEx", kCheckPointers, 0b100, false},
     {"NtSetTimer", kCheckPointers, 0b1000010, false},
     {"NtCancelTimer", kCheckPointers, 0b10, false},
+    {"NtCreateTimer", kCheckPointers, 0b1, false, 0b100},
     {"NtCancelTimer2", kCheckPointers, 0b10, false},
     {"NtAssociateWaitCompletionPacket", kCheckPointers, 0b10000000, false},
     {"NtCancelWaitCompletionPacket", kCheckPointers, 0, false},
+    {"NtQueryWnfStateData", kCheckPointers, 0b111111, false},
     {"NtQueryPerformanceCounter", kCheckPointers, 0b11, false},
     {"NtClose", kCheckPointers, 0, false},
     {"NtTestAlert", kCheckPointers, 0, false},
@@ -469,11 +481,24 @@ constexpr Call kCalls[] = {
     {"NtFlushProcessWriteBuffers", kCheckPointers, 0, false},
     {"NtQueryInformationThread", kCheckPointers, 0b10100, false},
     {"NtSetInformationThread", kCheckPointers, 0b100, false},
+    // Idle threads of the system's thread pool.
+    {"NtOpenProcessToken", kCheckPointers, 0b100, false},
+    {"NtOpenProcessTokenEx", kCheckPointers, 0b1000, false},
+    {"NtOpenThreadToken", kCheckPointers, 0b1000, false},
+    {"NtOpenThreadTokenEx", kCheckPointers, 0b10000, false},
     // V8 and the allocators manage memory of their own with these.
     {"NtAllocateVirtualMemory", kCheckMemory, 3, false},
     {"NtAllocateVirtualMemoryEx", kCheckMemory, 2, false},
     {"NtFreeVirtualMemory", kCheckMemory, 2, false},
     {"NtProtectVirtualMemory", kCheckMemory, 2, false},
+    {"NtUnlockVirtualMemory", kCheckMemory, 2, false},
+    {"NtSetInformationVirtualMemory", kCheckRanges, 0b10000, false},
+    {"NtQueryVirtualMemory", kCheckQuery, 0b101000, false},
+    // Timers that look at the use of memory and processors.
+    {"NtQuerySystemInformation", kCheckSystemClass, 0b1010, false},
+    {"NtQueryInformationProcess", kCheckProcessClass, 0b10100, false},
+    // The end of a window procedure.
+    {"NtCallbackReturn", kCheckResult, 0, false},
     {"NtUserMsgWaitForMultipleObjectsEx", kCheckPointers, 0b10, true},
     {"NtUserGetMessage", kCheckPointers, 0b1, true},
     {"NtUserWaitMessage", kCheckPointers, 0, true},
@@ -481,6 +506,9 @@ constexpr Call kCalls[] = {
     {"NtUserTranslateMessage", kCheckPointers, 0b1, false},
     {"NtUserDispatchMessage", kCheckPointers, 0b1, false},
     {"NtUserGetQueueStatus", kCheckPointers, 0, false},
+    // Threads that Windows starts ask for these: a number in, a number out.
+    {"NtUserGetKeyboardLayout", kCheckPointers, 0, false},
+    {"NtUserGetThreadState", kCheckPointers, 0, false},
     {"NtUserSetTimer", kCheckPointers, 0, false},
     {"NtUserKillTimer", kCheckPointers, 0, false},
     {"NtUserPostThreadMessage", kCheckPointers, 0, false},
@@ -827,7 +855,7 @@ bool InstallGate() {
 struct Operation {
   std::atomic<IO_STATUS_BLOCK*> status;
   std::atomic<uint32_t> busy;  // The call has not returned yet.
-  bool unknown;                // Refers to memory in an unknown way.
+  uint32_t unknown;            // Not 0: refers to memory in an unknown way.
   // Not one array of pairs, to do without padding.
   const void* buffers[6];
   uint32_t sizes[6];
@@ -874,7 +902,7 @@ class ScopedOperation {
       return;
     }
     entry_->status.store(status, std::memory_order_relaxed);
-    entry_->unknown = false;
+    entry_->unknown = 0;
     memset(entry_->buffers, 0, sizeof(entry_->buffers));
   }
 
@@ -885,7 +913,7 @@ class ScopedOperation {
     if (!entry_)
       return;
     if (buffer_count_ == std::size(entry_->buffers)) {
-      entry_->unknown = true;
+      entry_->unknown = 1;
       return;
     }
     entry_->buffers[buffer_count_] = address;
@@ -893,11 +921,11 @@ class ScopedOperation {
   }
 
   // Memory that is referred to by a structure whose layout is not known here.
-  void AddUnknown(const void* address) {
+  void AddUnknown(const void* address, uint32_t code = 1) {
     if (g_packed_units.load(std::memory_order_relaxed) != 0)
       RestoreForIo(address);
     if (entry_)
-      entry_->unknown = true;
+      entry_->unknown = code;
   }
 
   // Kernel32 marks the block as pending before the call, others may not.
@@ -1119,6 +1147,7 @@ NTSTATUS NTAPI OnWriteFileGather(HANDLE file,
 
 // Sockets: sending and receiving have an array of buffers.
 void AddSocketBuffers(ScopedOperation& operation,
+                      const IO_STATUS_BLOCK* status,
                       ULONG code,
                       const void* input,
                       ULONG input_size) {
@@ -1154,14 +1183,17 @@ void AddSocketBuffers(ScopedOperation& operation,
     }
   }
   for (size_t i = 0; i < count; ++i) {
-    if (!IsInRanges(words[i]) || (is_known && i == 0))
+    // Notifications about the network refer to their own OVERLAPPED again.
+    if (!IsInRanges(words[i]) || (is_known && i == 0) ||
+        words[i] == reinterpret_cast<uintptr_t>(status)) {
       continue;
+    }
     const void* const address = reinterpret_cast<const void*>(words[i]);
     if (is_known) {
       // An address and its length.
       operation.AddBuffer(address, sizeof(SOCKADDR_STORAGE));
     } else {
-      operation.AddUnknown(address);
+      operation.AddUnknown(address, code);
     }
   }
 }
@@ -1178,7 +1210,7 @@ NTSTATUS NTAPI OnDeviceIoControlFile(HANDLE file,
                                      ULONG output_size) {
   ScopedOperation operation(status);
   CheckArgument(input, input_size);
-  AddSocketBuffers(operation, code, input, input_size);
+  AddSocketBuffers(operation, status, code, input, input_size);
   operation.AddBuffer(input, input_size);
   if (output != input || output_size > input_size)
     operation.AddBuffer(output, output_size);
@@ -1509,8 +1541,13 @@ bool ForEachRun(const Unit& unit, Callback callback) {
 
 // While all other threads are suspended. Can be repeated if it fails.
 bool RestoreUnit(Unit& unit) {
-  if (!ForEachRun(unit, Commit))
+  // All or nothing: the other threads go on if this fails, and to them a page
+  // without its contents would be one full of zeros.
+  if (!ForEachRun(unit, Commit)) {
+    if (!ForEachRun(unit, Decommit))
+      Crash();
     return false;
+  }
   if (unit.size > 0) {
     uint8_t* const buffer = g_restore_buffer + g_restore_context_size;
     const size_t size = (unit.count - __popcnt16(unit.zero)) * kPageSize;
@@ -1575,7 +1612,7 @@ void RestoreEverything(uint32_t kind,
     if (attempt == 0)
       AddEvent(kind, address, instruction, stack, true);
     ScopedSuspendThreads suspended;
-    if (RestoreUnits())
+    if (suspended.is_complete() && RestoreUnits())
       return;
   }
   OutOfMemory();
@@ -1589,8 +1626,11 @@ void RestoreForIo(const void* address) {
 
 // An access to `address` failed. Returns whether to try again.
 bool RestoreForAccess(uintptr_t address,
-                      bool is_write,
-                      const ::CONTEXT* context) {
+                      uint32_t kind,
+                      uint64_t event_address,
+                      const void* instruction,
+                      const void* const* stack) {
+  ScopedRestoring restoring;
   for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
     if (attempt > 0)
       Sleep(kRetryDelayMs);
@@ -1611,11 +1651,12 @@ bool RestoreForAccess(uintptr_t address,
     }
     const bool all = g_burst_count > kMaxSingleRestores;
     if (attempt == 0) {
-      AddEvent(is_write ? Event::kWrite : Event::kRead, address,
-               reinterpret_cast<const void*>(context->Rip),
-               reinterpret_cast<const void* const*>(context->Rsp), all);
+      AddEvent(kind, event_address, instruction, stack, all);
     }
     ScopedSuspendThreads suspended;
+    // Threads that go on would see the pages before their contents.
+    if (!suspended.is_complete())
+      continue;
     if (all) {
       if (RestoreUnits())
         return true;
@@ -1641,11 +1682,131 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* exception) {
     return EXCEPTION_CONTINUE_SEARCH;
   // The code that is interrupted may be about to call GetLastError().
   const DWORD last_error = GetLastError();
-  const bool restored = RestoreForAccess(record->ExceptionInformation[1],
-                                         record->ExceptionInformation[0] == 1,
-                                         exception->ContextRecord);
+  const ULONG_PTR address = record->ExceptionInformation[1];
+  const ::CONTEXT& context = *exception->ContextRecord;
+  const bool restored = RestoreForAccess(
+      address,
+      record->ExceptionInformation[0] == 1 ? Event::kWrite : Event::kRead,
+      address, reinterpret_cast<const void*>(context.Rip),
+      reinterpret_cast<const void* const*>(context.Rsp));
   SetLastError(last_error);
   return restored ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Whether system call `number` can go ahead while something is packed. Restores
+// what it needs, if that is clear. Nothing gets packed in the meantime, because
+// this thread is not waiting.
+bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
+  const uint8_t rule = number >= kWindowNumbers
+                           ? g_rules[1][number - kWindowNumbers]
+                           : g_rules[0][number];
+  if (rule == 0)
+    return false;
+  const Call& call = kCalls[rule - 1];
+  const auto argument = [&](size_t index) {
+    // The stack starts with the return address and space for four arguments.
+    return index < 4 ? registers[index] : stack[index + 1];
+  };
+  const auto address_in = [&](size_t index) {
+    return reinterpret_cast<uintptr_t>(argument(index));
+  };
+  const auto number_in = [&](size_t index) {
+    return static_cast<uint32_t>(address_in(index));
+  };
+  const auto restore = [&](const Unit& unit) {
+    return RestoreForAccess(PageOf(unit, 0), Event::kSystemCall, number,
+                            stack[0], stack);
+  };
+  const auto restore_range = [&](uintptr_t address, size_t size) {
+    while (const Unit* unit = Find(address, size, true)) {
+      if (!restore(*unit))
+        return false;
+    }
+    return true;
+  };
+
+  if (call.rule == kCheckMemory) {
+    void* const* const base = static_cast<void* const*>(argument(1));
+    const SIZE_T* const size =
+        static_cast<const SIZE_T*>(argument(call.pointers));
+    if (!base || !size || !*base)
+      return true;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(*base);
+    // Without a size, this releases a whole reservation.
+    return *size == 0 ? !IsInRanges(begin) : restore_range(begin, *size);
+  }
+  for (size_t i = 0; i < 8; ++i) {
+    if ((call.pointers & (1 << i)) && IsPacked(argument(i), kPageSize))
+      return false;
+    if ((call.empty & (1 << i)) && argument(i) != nullptr)
+      return false;
+  }
+  switch (call.rule) {
+    case kCheckPointers:
+      return true;
+    case kCheckQuery: {
+      constexpr uint32_t kBasicInformation = 0;
+      constexpr uint32_t kWorkingSet = 4;
+      if (number_in(2) == kWorkingSet) {
+        // Has the addresses in the buffer, and says which are in memory.
+        return !IsPacked(argument(3), address_in(4));
+      }
+      if (number_in(2) != kBasicInformation)
+        return false;
+      if (!IsInRanges(address_in(1)))
+        return true;
+      // Packed pages look like reserved ones. They must neither be in the
+      // region that Windows finds, nor end it.
+      while (true) {
+        MEMORY_BASIC_INFORMATION info;
+        if (!Query(address_in(1), &info))
+          return false;
+        const Unit* const unit =
+            Find(reinterpret_cast<uintptr_t>(info.BaseAddress),
+                 info.RegionSize + kPageSize, true);
+        if (!unit)
+          return true;
+        if (!restore(*unit))
+          return false;
+      }
+    }
+    case kCheckResult: {
+      // A small structure, which may point to further results.
+      const auto* const words = static_cast<const uintptr_t*>(argument(0));
+      const size_t size = number_in(1);
+      if (size > kPageSize)
+        return false;
+      for (size_t i = 0; words && i < size / sizeof(uintptr_t); ++i) {
+        if (IsInRanges(words[i]))
+          return false;
+      }
+      return true;
+    }
+    case kCheckRanges: {
+      // An array of addresses and sizes, usually with one element.
+      constexpr uint32_t kPagePriority = 1;
+      const auto* const range = static_cast<const uintptr_t*>(argument(3));
+      return number_in(1) == kPagePriority && number_in(2) == 1 && range &&
+             restore_range(range[0], range[1]);
+    }
+    case kCheckSystemClass: {
+      // Basic, performance, file cache, memory usage, physical memory: numbers
+      // only.
+      constexpr uint32_t kClasses[] = {0, 2, 0x15, 0xB6, 0xFD};
+      return number_in(2) <= kPageSize &&
+             std::find(std::begin(kClasses), std::end(kClasses),
+                       number_in(0)) != std::end(kClasses);
+    }
+    case kCheckProcessClass: {
+      // Basic, quota limits, memory counters, cycle time.
+      constexpr uint32_t kClasses[] = {0, 1, 3, 0x26};
+      return number_in(3) <= kPageSize &&
+             std::find(std::begin(kClasses), std::end(kClasses),
+                       number_in(1)) != std::end(kClasses);
+    }
+    default:
+      return false;
+  }
 }
 
 const uint8_t* Gate(uint32_t number,
@@ -1659,38 +1820,9 @@ const uint8_t* Gate(uint32_t number,
       g_packed_units.load(std::memory_order_relaxed) == 0) {
     return next;
   }
-  const uint8_t rule = number >= kWindowNumbers
-                           ? g_rules[1][number - kWindowNumbers]
-                           : g_rules[0][number];
-  const auto argument = [&](size_t index) {
-    // The stack starts with the return address and space for four arguments.
-    return index < 4 ? registers[index] : stack[index + 1];
-  };
-  if (rule != 0) {
-    const Call& call = kCalls[rule - 1];
-    bool is_safe = call.rule != kRestore;
-    if (call.rule == kCheckPointers) {
-      for (size_t i = 0; i < 8 && is_safe; ++i) {
-        if (call.pointers & (1 << i))
-          is_safe = !IsPacked(argument(i), kPageSize);
-      }
-    } else if (call.rule == kCheckMemory) {
-      void* const* const base = static_cast<void* const*>(argument(1));
-      const SIZE_T* const size =
-          static_cast<const SIZE_T*>(argument(call.pointers));
-      is_safe = !base || !size || !*base || *size == 0
-                    ? true
-                    : Find(reinterpret_cast<uintptr_t>(*base), *size, true) ==
-                          nullptr;
-      // Releases a whole reservation.
-      if (base && *base && size && *size == 0)
-        is_safe = !IsInRanges(reinterpret_cast<uintptr_t>(*base));
-    }
-    if (is_safe)
-      return next;
-  }
   const DWORD last_error = GetLastError();
-  RestoreEverything(Event::kSystemCall, number, stack[0], stack);
+  if (!PrepareCall(number, registers, stack))
+    RestoreEverything(Event::kSystemCall, number, stack[0], stack);
   SetLastError(last_error);
   return next;
 }
@@ -1714,8 +1846,13 @@ bool Pin(uintptr_t address, size_t size) {
 // it could be about to use a pointer in any way.
 bool FindPins(size_t thread_count) {
   g_pin_count = 0;
-  if (g_restoring_threads.load() != 0)
+  // The number tells the reasons apart in the trace.
+  const auto refuse = [](uint64_t reason, const void* where = nullptr) {
+    AddEvent(Event::kBusy, reason, where, nullptr, false);
     return false;
+  };
+  if (g_restoring_threads.load() != 0)
+    return refuse(1);
   for (size_t i = 0; i < thread_count; ++i) {
     g_context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     ThreadBasicInformation information;
@@ -1723,7 +1860,7 @@ bool FindPins(size_t thread_count) {
         g_nt.query_information_thread(g_threads[i], 0, &information,
                                       sizeof(information), nullptr) < 0 ||
         information.teb == nullptr) {
-      return false;
+      return refuse(2);
     }
     if (std::find(g_waiting, g_waiting + g_waiting_count, g_context.Rip) ==
         g_waiting + g_waiting_count) {
@@ -1735,7 +1872,7 @@ bool FindPins(size_t thread_count) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(tib->StackBase);
     if (g_context.Rsp < reinterpret_cast<uintptr_t>(tib->StackLimit) ||
         g_context.Rsp >= base) {
-      return false;
+      return refuse(3);
     }
     // Pointers for results are on the stack if they are the fifth argument or a
     // later one, or else likely to be near, where they came from.
@@ -1744,14 +1881,14 @@ bool FindPins(size_t thread_count) {
                                    g_context.R14, g_context.R15};
     for (uintptr_t value : registers) {
       if (!Pin(value, 1))
-        return false;
+        return refuse(4);
     }
     const auto* words = reinterpret_cast<const uintptr_t*>(g_context.Rsp);
     const size_t word_count = (base - g_context.Rsp) / sizeof(uintptr_t);
     for (size_t k = 0;
          k < std::min(word_count, kPinnedStack / sizeof(uintptr_t)); ++k) {
       if (!Pin(words[k], 64))
-        return false;
+        return refuse(4);
     }
     // A window procedure that was called by a system call, which has pointers
     // from further up the stack.
@@ -1777,18 +1914,18 @@ bool FindPins(size_t thread_count) {
     uintptr_t words[kSize / sizeof(void*)];
     if (!Read(entry, words, kSize) ||
         !Pin(reinterpret_cast<uintptr_t>(entry), kSize)) {
-      return false;
+      return refuse(4);
     }
     for (uintptr_t word : words) {
       if (!Pin(word, sizeof(void*)))
-        return false;
+        return refuse(4);
     }
     entry = reinterpret_cast<const LIST_ENTRY*>(words[0]);
     if (entry == g_handler_entry)
       break;
   }
   if (g_lost_operations.load(std::memory_order_relaxed) != 0)
-    return false;
+    return refuse(5);
   for (Operation& operation : g_operations) {
     IO_STATUS_BLOCK* const status =
         operation.status.load(std::memory_order_relaxed);
@@ -1798,15 +1935,15 @@ bool FindPins(size_t thread_count) {
       operation.status.store(nullptr, std::memory_order_relaxed);
       continue;
     }
-    if (operation.unknown)
-      return false;
+    if (operation.unknown != 0)
+      return refuse(uint64_t{operation.unknown} << 8, status);
     if (!Pin(reinterpret_cast<uintptr_t>(status), sizeof(OVERLAPPED)))
-      return false;
+      return refuse(4);
     for (size_t i = 0; i < std::size(operation.buffers); ++i) {
       if (operation.buffers[i] &&
           !Pin(reinterpret_cast<uintptr_t>(operation.buffers[i]),
                operation.sizes[i])) {
-        return false;
+        return refuse(4);
       }
     }
   }
@@ -1897,6 +2034,8 @@ Step PackUnits(WorkArea* area, size_t count) {
     }
     const uint8_t* expected = area->pages[i];
     size_t index = 0;
+    // A run has to be in one region, and so in one reservation: Windows does
+    // not commit across the border of two, even if they touch.
     const bool same = ForEachRun(unit, [&](uintptr_t address, size_t size) {
       MEMORY_BASIC_INFORMATION info;
       if (!Query(address, &info) || !IsUsable(info) ||
@@ -2385,8 +2524,12 @@ constexpr uint32_t kPackedTickMs = 60000;
 constexpr uint64_t kLongTimeMs = 5 * 60 * 1000;
 constexpr int kMaxBackoff = 16;
 constexpr int kMaxRetries = 10;
-// Pages that were used once since they were packed.
+// Pages that were used once since they were packed. If fewer come back within a
+// minute, the process counts as idle nevertheless.
 constexpr size_t kMinRestoredPages = 64;
+// A process that has just started or woken up still uses a lot while the age of
+// its pages is measured. From so many pages on, it is worth looking again soon.
+constexpr uint32_t kManyHotPages = 256;
 
 enum class Phase { kWaiting, kMeasuring, kPacked };
 Phase g_phase = Phase::kWaiting;
@@ -2394,7 +2537,11 @@ uint64_t g_last_cycles = 0;
 uint64_t g_last_tick = 0;
 uint64_t g_not_before = 0;
 uint64_t g_packed_since = 0;
-uint32_t g_last_restores = 0;
+uint64_t g_last_round = 0;
+size_t g_restored_before = 0;  // As of the last round.
+size_t g_last_restored = 0;    // As of the last call.
+bool g_was_empty = false;      // When the last round started.
+bool g_follow_up = false;
 int g_quiet_ticks = 0;
 int g_backoff = 1;
 int g_retries = 0;
@@ -2423,39 +2570,59 @@ uint32_t Tick() {
       cycles - g_last_cycles < (now - g_last_tick) * uint64_t{30000};
   g_last_cycles = cycles;
   g_last_tick = now;
+  const bool is_packed = g_packed_units.load(std::memory_order_relaxed) != 0;
+  const auto measure = [] {
+    if (Mark() != Result::kDone)
+      return kPackedTickMs;
+    g_retries = 0;
+    g_phase = Phase::kMeasuring;
+    return kAgeMs;
+  };
   switch (g_phase) {
     case Phase::kWaiting:
       g_quiet_ticks = is_quiet ? g_quiet_ticks + 1 : 0;
       if (g_quiet_ticks < 3 || now < g_not_before)
         return kTickMs;
-      if (Mark() != Result::kDone)
-        return kPackedTickMs;
-      g_retries = 0;
-      g_phase = Phase::kMeasuring;
-      return kAgeMs;
+      return measure();
     case Phase::kMeasuring:
       if (is_quiet || g_retries > 0) {
+        if (g_retries == 0)
+          g_was_empty = !is_packed;
         if (Pack() == Result::kBusy && ++g_retries < kMaxRetries)
           return kRetryMs;
         Finish();
         g_phase = Phase::kPacked;
-        g_packed_since = GetTickCount64();
-        g_last_restores =
-            g_statistics.single_restores + g_statistics.full_restores;
+        g_last_round = GetTickCount64();
+        if (g_was_empty)
+          g_packed_since = g_last_round;
+        // Only once after everything had come back, and not if that happened
+        // soon the last times.
+        g_follow_up = g_was_empty && g_backoff <= 2 &&
+                      g_statistics.hot_pages >= kManyHotPages;
+        g_restored_before = g_last_restored = CountRestoredPages();
         return kPackedTickMs;
       }
       Finish();
+      if (is_packed) {
+        g_phase = Phase::kPacked;
+        return kPackedTickMs;
+      }
       g_quiet_ticks = 0;
       g_phase = Phase::kWaiting;
       return kTickMs;
     case Phase::kPacked: {
-      const uint32_t restores =
-          g_statistics.single_restores + g_statistics.full_restores;
-      const bool was_used = restores != g_last_restores;
-      g_last_restores = restores;
-      if (g_packed_units.load(std::memory_order_relaxed) != 0 &&
-          (was_used || CountRestoredPages() < kMinRestoredPages)) {
-        return kPackedTickMs;
+      if (is_packed) {
+        // Another round adds to what is packed and restores nothing. It does
+        // not have to wait until nothing at all is used any more, but there
+        // should be few of them.
+        const size_t restored = CountRestoredPages();
+        const size_t used = restored - g_last_restored;
+        g_last_restored = restored;
+        const bool is_due =
+            g_follow_up || (restored - g_restored_before >= kMinRestoredPages &&
+                            now - g_last_round >= kLongTimeMs);
+        return is_quiet && used < kMinRestoredPages && is_due ? measure()
+                                                              : kPackedTickMs;
       }
       // Start over, but later and later if it is of no use.
       g_backoff = now - g_packed_since < kLongTimeMs

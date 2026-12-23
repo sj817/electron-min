@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 18:00:00 +0000
+Subject: feat: allow to turn off jobs for statistics
+
+Some jobs of the browser process only fill histograms that Electron does not
+send anywhere, but they wake up an idle app:
+
+- Two minutes after the start, the supported version of DirectX and the
+  performance of the device are collected, and Dawn is asked for its adapters.
+  Without a GPU process, the browser process does the second itself. That made it
+  restore all of its compressed memory.
+- Every 5 minutes, the mode of compositing is recorded.
+- Every 30 seconds, the network service records how often cookies were read.
+
+`--disable-features=CollectGpuMetrics,RestrictedCookieManagerMetrics` turns them
+off. Requests without a delay still work: app.getGPUInfo('complete') and
+chrome://gpu make their own.
+
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.cc b/content/browser/gpu/gpu_data_manager_impl_private.cc
+index 49da128c502decadea67798677d2b4cd5911cb40..b83ec27d58cae42db9b818b4d6db00ed1f205b45 100644
+--- a/content/browser/gpu/gpu_data_manager_impl_private.cc
++++ b/content/browser/gpu/gpu_data_manager_impl_private.cc
+@@ -103,6 +103,12 @@ namespace content {
+ 
+ namespace {
+ 
++// WebView3: jobs that only Chrome's statistics need. Two minutes after the
++// start, one asks for the version of DirectX, in another GPU process, and
++// measures the device, in this process if the GPU is disabled. The second asks
++// Dawn, and the third records every five minutes how pages are composited.
++BASE_FEATURE(kCollectGpuMetrics, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ bool PlatformSupportsVulkanCompositing() {
+ #if BUILDFLAG(IS_OZONE)
+   if (ui::OzonePlatform::IsInitialized()) {
+@@ -475,6 +481,9 @@ GpuDataManagerImplPrivate::GpuDataManagerImplPrivate(GpuDataManagerImpl* owner)
+ GpuDataManagerImplPrivate::~GpuDataManagerImplPrivate() = default;
+ 
+ void GpuDataManagerImplPrivate::StartUmaTimer() {
++  if (!base::FeatureList::IsEnabled(kCollectGpuMetrics)) {
++    return;
++  }
+   // Do not change kTimerInterval without also changing the UMA histogram name,
+   // as histogram data from before/after the change will not be comparable.
+   constexpr base::TimeDelta kTimerInterval = base::Minutes(5);
+@@ -655,6 +664,10 @@ void GpuDataManagerImplPrivate::RequestGpuInfoIfNeeded(
+ void GpuDataManagerImplPrivate::RequestGpuSupportedDirectXVersion(
+     bool delayed) {
+ #if BUILDFLAG(IS_WIN)
++  // Not delayed if somebody asks for the result.
++  if (delayed && !base::FeatureList::IsEnabled(kCollectGpuMetrics)) {
++    return;
++  }
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   base::TimeDelta delta;
+   if (delayed &&
+@@ -727,6 +740,9 @@ void GpuDataManagerImplPrivate::RequestGpuSupportedDirectXVersion(
+ 
+ void GpuDataManagerImplPrivate::RequestDawnInfo(bool delayed,
+                                                 bool collect_metrics) {
++  if (collect_metrics && !base::FeatureList::IsEnabled(kCollectGpuMetrics)) {
++    return;
++  }
+   base::TimeDelta delta;
+   if (delayed) {
+     delta = base::Seconds(120);
+diff --git a/services/network/network_service.cc b/services/network/network_service.cc
+index af21ea45771559179601a776c70a077c170f9ea0..c9962796ee05dc7d06f1a5b3429a86d15dc18573 100644
+--- a/services/network/network_service.cc
++++ b/services/network/network_service.cc
+@@ -296,6 +296,9 @@ void ResolveSystemDnsWithMojo(
+                                std::move(results_cb_with_default_invoke));
+ }
+ 
++// WebView3: wakes the thread of the network service every 30 seconds.
++BASE_FEATURE(kRestrictedCookieManagerMetrics, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Creating an instance of this class starts exporting UMA data related to
+ // RestrictedCookieManager. There should only be one instance of this class at a
+ // time and it should be kept around for the duration of the program. This is
+@@ -307,6 +310,9 @@ class RestrictedCookieManagerMetrics
+     histogram_ = base::Histogram::FactoryGet(
+         "Net.RestrictedCookieManager.GetCookiesString.Count30Seconds", 1, 10000,
+         50, base::HistogramBase::kUmaTargetedHistogramFlag);
++    if (!base::FeatureList::IsEnabled(kRestrictedCookieManagerMetrics)) {
++      return;
++    }
+     timer_.Start(
+         FROM_HERE, base::Seconds(30),
+         base::BindRepeating(&RestrictedCookieManagerMetrics::OnTimerTick,

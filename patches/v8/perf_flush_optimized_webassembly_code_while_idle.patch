@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 16:00:00 +0000
+Subject: perf: flush optimized WebAssembly code while idle
+
+An idle heap reduction already flushes the code of Liftoff, but in an application
+that was used for a while nearly all of the code is optimized: 0.37 MiB in a
+renderer with a regular expression engine, 0.09 MiB in a main process with an HTTP
+parser. Flush that, too, and collect dead code right away instead of only once there
+are 64 KB of it.
+
+Functions that are called again are compiled with Liftoff when they are first
+called and optimized again in the background after they were used enough.
+
+Flag: --flush-optimized-wasm-code (on, has no effect without --idle-heap-reduction).
+
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index d869f359d785d438939042c1ab623cabc6a2970b..7c43638f3b161d44262cec62388fe063e5ffdd3c 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2298,6 +2298,9 @@ DEFINE_BOOL(stress_wasm_memory_moving, false,
+             "always move non-shared bounds-checked Wasm memory on grow")
+ DEFINE_BOOL(flush_liftoff_code, true,
+             "enable flushing Liftoff code on memory pressure signal")
++DEFINE_BOOL(flush_optimized_wasm_code, true,
++            "flush optimized code together with Liftoff code "
++            "(needs --idle-heap-reduction)")
+ DEFINE_BOOL(stress_branch_hinting, false,
+             "stress branch hinting by generating a random hint for each branch "
+             "instruction")
+diff --git a/src/flags/flags.cc b/src/flags/flags.cc
+index 6def75f68ed130b0b2f59618b8e68e8ef1ccfda7..2c66fc4074f1c42a8edd63618970f07387350897 100644
+--- a/src/flags/flags.cc
++++ b/src/flags/flags.cc
+@@ -773,6 +773,7 @@ uint32_t ComputeFlagListHash() {
+ #if V8_ENABLE_WEBASSEMBLY
+     if (flag.PointsTo(&v8_flags.wasm_lazy_commit)) continue;
+     if (flag.PointsTo(&v8_flags.wasm_idle_packing)) continue;
++    if (flag.PointsTo(&v8_flags.flush_optimized_wasm_code)) continue;
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+     // The following flags are implied by --predictable (some negated).
+diff --git a/src/wasm/wasm-engine.cc b/src/wasm/wasm-engine.cc
+index 2f8bcba0e24abfad10944dbe047840851c6b9fff..b08c2461bd95c6ecfc5a1e4f3fe5546d6f5e29d4 100644
+--- a/src/wasm/wasm-engine.cc
++++ b/src/wasm/wasm-engine.cc
+@@ -1078,14 +1078,34 @@ void WasmEngine::FlushLiftoffCode() {
+   // `WasmCodeRefScope`, which still needs to access the code and the
+   // NativeModule.
+   std::vector<std::shared_ptr<NativeModule>> native_modules;
+-  WasmCodeRefScope ref_scope;
++  {
++    WasmCodeRefScope ref_scope;
++    base::MutexGuard guard(&mutex_);
++    for (auto& [native_module, info] : native_modules_) {
++      std::shared_ptr<NativeModule> shared = info->weak_ptr.lock();
++      if (!shared) continue;  // The NativeModule is dying anyway.
++      native_module->RemoveCompiledCode(
++          NativeModule::RemoveFilter::kRemoveLiftoffCode);
++      native_modules.emplace_back(std::move(shared));
++    }
++  }
++  if (!v8_flags.flush_optimized_wasm_code || !v8_flags.idle_heap_reduction) {
++    return;
++  }
++  // The application is idle, or memory is short. Functions that are used again
++  // start over with Liftoff.
++  {
++    // Without {mutex_}, because this takes the mutex of the type feedback.
++    WasmCodeRefScope ref_scope;
++    for (const std::shared_ptr<NativeModule>& native_module : native_modules) {
++      native_module->RemoveCompiledCode(
++          NativeModule::RemoveFilter::kRemoveTurbofanCode);
++    }
++  }
++  // It is known now what can be released. Do not wait until there is more.
+   base::MutexGuard guard(&mutex_);
+-  for (auto& [native_module, info] : native_modules_) {
+-    std::shared_ptr<NativeModule> shared = info->weak_ptr.lock();
+-    if (!shared) continue;  // The NativeModule is dying anyway.
+-    native_module->RemoveCompiledCode(
+-        NativeModule::RemoveFilter::kRemoveLiftoffCode);
+-    native_modules.emplace_back(std::move(shared));
++  if (v8_flags.wasm_code_gc && !potentially_dead_code_.empty()) {
++    TriggerCodeGC_Locked(0);
+   }
+ }
+ 

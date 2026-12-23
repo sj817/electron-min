@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 16:00:00 +0000
+Subject: perf: use less memory for code lookup tables
+
+Three tables per process were fully resident although almost empty:
+
+- The WasmCodePointerTable has segments of 4096 entries (64 KB) and wrote a
+  freelist through all of them. An entry that was never written now means that the
+  next one is free, too, so only the used part of a segment is ever touched. An app
+  uses about 110 entries.
+- The InnerPointerToCodeCache (64 KB) and the WasmCodeLookupCache (48 KB) have 1024
+  entries, indexed by the hash of a return address. 25 entries were in use, spread
+  over all pages. 128 entries fit into two pages each. A miss costs a lookup in the
+  code space.
+
+Saves about 150 KB per process with WebAssembly, measured as resident pages of
+v25: 176 KB before, about 24 KB after.
+
+diff --git a/src/execution/frames-inl.h b/src/execution/frames-inl.h
+index 9a477592da4418cbdd98d576b6ff3ddcc4122369..c3778fcb5edcf6b4731a545ab6d1fc82c0bf6e50 100644
+--- a/src/execution/frames-inl.h
++++ b/src/execution/frames-inl.h
+@@ -108,7 +108,9 @@ class InnerPointerToCodeCache final {
+ 
+   Isolate* const isolate_;
+ 
+-  static const int kInnerPointerToCodeCacheSize = 1024;
++  // Return addresses are spread over all of it, so every page of it is used even
++  // if there are only a few.
++  static const int kInnerPointerToCodeCacheSize = 128;
+   // A zero-filled Entry equals a default-constructed one.
+   ZeroPageTable<Entry, kInnerPointerToCodeCacheSize> cache_;
+ };
+diff --git a/src/wasm/wasm-code-manager.h b/src/wasm/wasm-code-manager.h
+index 40253e26ad5f85eef3ae89611a0ca6eb4e4536a5..a9bfe396bb918f1c827a5ae7364be532154735ad 100644
+--- a/src/wasm/wasm-code-manager.h
++++ b/src/wasm/wasm-code-manager.h
+@@ -1367,7 +1367,8 @@ class WasmCodeLookupCache final {
+   void Flush();
+   CacheEntry* GetCacheEntry(Address pc);
+ 
+-  static const int kWasmCodeLookupCacheSize = 1024;
++  // As small as the InnerPointerToCodeCache, for the same reason.
++  static const int kWasmCodeLookupCacheSize = 128;
+   // A zero-filled CacheEntry is an empty one.
+   ZeroPageTable<CacheEntry, kWasmCodeLookupCacheSize> cache_;
+ };
+diff --git a/src/wasm/wasm-code-pointer-table-inl.h b/src/wasm/wasm-code-pointer-table-inl.h
+index fcb3752c00f281b268cdfc808c4613403e32f590..6c70a8cd910efbe5f54926b7bc0414af511f6216 100644
+--- a/src/wasm/wasm-code-pointer-table-inl.h
++++ b/src/wasm/wasm-code-pointer-table-inl.h
+@@ -48,6 +48,20 @@ uint32_t WasmCodePointerTableEntry::GetNextFreelistEntryIndex() const {
+   return static_cast<uint32_t>(entrypoint_.load(std::memory_order_relaxed));
+ }
+ 
++#ifdef V8_ENABLE_SANDBOX
++bool WasmCodePointerTableEntry::IsUntouched() const {
++  return signature_hash_ == 0 &&
++         entrypoint_.load(std::memory_order_relaxed) == kNullAddress;
++}
++#endif
++
++uint32_t WasmCodePointerTable::GetNextFreelistEntry(uint32_t index) const {
++#ifdef V8_ENABLE_SANDBOX
++  if (at(index).IsUntouched()) return index + 1;
++#endif
++  return at(index).GetNextFreelistEntryIndex();
++}
++
+ Address WasmCodePointerTable::GetEntrypointWithoutSignatureCheck(
+     WasmCodePointer index) const {
+   return at(index.value()).GetEntrypointWithoutSignatureCheck();
+@@ -122,7 +136,20 @@ WasmCodePointer WasmCodePointerTable::AllocateUninitializedEntry() {
+     }
+ 
+     // Freelist is (still) empty so extend this space by another segment.
++#ifdef V8_ENABLE_SANDBOX
++    static_assert(kInvalidWasmSignatureHash != 0);
++    // Its memory is zero-filled, which makes a freelist. LinkFreelist() writes
++    // the last entry.
++    std::optional<SegmentBase> segment_base = TryAllocateSegment();
++    if (!segment_base) {
++      V8::FatalProcessOutOfMemory(
++          nullptr, "WasmCodePointerTable::AllocateUninitializedEntry");
++    }
++    Segment segment = Segment::From(*segment_base);
++    FreelistHead freelist(segment.first_entry(), kEntriesPerSegment);
++#else
+     auto [segment, freelist] = AllocateAndInitializeSegment();
++#endif  // V8_ENABLE_SANDBOX
+     // Do not allocate the last segment, as `kInvalidWasmCodePointer` (-1) masks
+     // to its last entry (`kIndexSpaceSize - 1`) and must remain unmapped so
+     // calls to invalid code pointers reliably crash.
+@@ -157,7 +184,7 @@ bool WasmCodePointerTable::TryAllocateFromFreelist(uint32_t* index) {
+     }
+ 
+     uint32_t next_freelist_entry =
+-        at(current_freelist_head.next()).GetNextFreelistEntryIndex();
++        GetNextFreelistEntry(current_freelist_head.next());
+     FreelistHead new_freelist_head(next_freelist_entry,
+                                    current_freelist_head.length() - 1);
+ 
+@@ -175,7 +202,7 @@ uint32_t WasmCodePointerTable::AllocateEntryFromFreelistNonAtomic(
+     FreelistHead* freelist_head) {
+   DCHECK(!freelist_head->is_empty());
+   uint32_t index = freelist_head->next();
+-  uint32_t next_next = at(freelist_head->next()).GetNextFreelistEntryIndex();
++  uint32_t next_next = GetNextFreelistEntry(index);
+   *freelist_head = FreelistHead(next_next, freelist_head->length() - 1);
+   return index;
+ }
+diff --git a/src/wasm/wasm-code-pointer-table.cc b/src/wasm/wasm-code-pointer-table.cc
+index c5498c5be7164733979404b3bc7ffd8a44f748a4..6f1afef8c374a6f4e7fc2e59afbfa64f010f80dc 100644
+--- a/src/wasm/wasm-code-pointer-table.cc
++++ b/src/wasm/wasm-code-pointer-table.cc
+@@ -32,7 +32,7 @@ std::vector<uint32_t> WasmCodePointerTable::FreelistToVector(
+   uint32_t entry = freelist.next();
+   for (uint32_t i = 0; i < freelist.length(); i++) {
+     entries[i] = entry;
+-    entry = at(entry).GetNextFreelistEntryIndex();
++    entry = GetNextFreelistEntry(entry);
+   }
+ 
+   return entries;
+diff --git a/src/wasm/wasm-code-pointer-table.h b/src/wasm/wasm-code-pointer-table.h
+index 6fb2fcdee7f5cfaae970a3d51881b7d63f9d5092..367b3118126a283aed029480a4c8687521124486 100644
+--- a/src/wasm/wasm-code-pointer-table.h
++++ b/src/wasm/wasm-code-pointer-table.h
+@@ -40,6 +40,12 @@ struct WasmCodePointerTableEntry {
+   // Get the index of the next entry on the freelist.
+   inline uint32_t GetNextFreelistEntryIndex() const;
+ 
++#ifdef V8_ENABLE_SANDBOX
++  // Whether nothing was ever written to this entry since the OS provided its
++  // memory. The hash of all other entries is not zero.
++  inline bool IsUntouched() const;
++#endif
++
+  private:
+   friend class WasmCodePointerTable;
+ 
+@@ -131,6 +137,11 @@ class V8_EXPORT_PRIVATE WasmCodePointerTable
+            freelist.next() == kRetryMarker.next();
+   }
+ 
++  // Returns the index of the entry after `index` on the freelist. An untouched
++  // entry is followed by its neighbor. Therefore new segments do not have to be
++  // initialized, and only the part of a segment that is in use takes memory.
++  inline uint32_t GetNextFreelistEntry(uint32_t index) const;
++
+   // Access the Freelist head, retrying if the retry marker is seen.
+   V8_INLINE FreelistHead ReadFreelistHead();
+ 

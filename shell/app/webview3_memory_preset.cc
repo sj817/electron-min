@@ -61,6 +61,10 @@ constexpr char kAdaptiveReclaimFeature[] =
 // Asks for the frequency of the processors once per second, for as long as the
 // app runs. Only powerMonitor's 'speed-limit-change' event needs it.
 constexpr char kPollSpeedLimitFeature[] = "PollSpeedLimit";
+// Periodic jobs that only feed Chrome's statistics. They wake an idle app, and
+// one makes the main process use everything it had compressed again.
+constexpr char kGpuMetricsFeature[] = "CollectGpuMetrics";
+constexpr char kCookieMetricsFeature[] = "RestrictedCookieManagerMetrics";
 // Caps every thread pool group and Node's V8 workers, and folds the audio and
 // presentation groups into the foreground group (patched base thread pool).
 constexpr char kLeanThreadsSwitch[] = "webview3-lean-threads";
@@ -233,6 +237,8 @@ void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
 
   if (preset >= Preset::kLean) {
     SetFeature(command_line, kPollSpeedLimitFeature, false);
+    SetFeature(command_line, kGpuMetricsFeature, false);
+    SetFeature(command_line, kCookieMetricsFeature, false);
     command_line->AppendSwitch(::switches::kDisableGpu);
     command_line->AppendSwitch(::switches::kInProcessGPU);
     if (!command_line->HasSwitch(kWebGLSwitch))
