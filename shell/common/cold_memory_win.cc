@@ -66,6 +66,7 @@ using NtGetNextThread =
     NTSTATUS(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE*);
 using NtSuspendThread = NTSTATUS(NTAPI*)(HANDLE, ULONG*);
 using NtContextThread = NTSTATUS(NTAPI*)(HANDLE, ::CONTEXT*);
+using NtOpenToken = NTSTATUS(NTAPI*)(HANDLE, ACCESS_MASK, BOOLEAN, HANDLE*);
 using NtQueryThread = NTSTATUS(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
 using NtAllocateMemory =
     NTSTATUS(NTAPI*)(HANDLE, void**, ULONG_PTR, SIZE_T*, ULONG, ULONG);
@@ -84,6 +85,7 @@ struct NativeApi {
   NtSuspendThread suspend_thread;
   NtSuspendThread resume_thread;
   NtContextThread get_context_thread;
+  NtOpenToken open_thread_token;
   NtQueryThread query_information_thread;
   NtAllocateMemory allocate_virtual_memory;
   NtFreeMemory free_virtual_memory;
@@ -211,11 +213,12 @@ uint64_t g_burst_start = 0;
 int g_burst_count = 0;
 
 HANDLE g_threads[kMaxThreads];
-uint32_t g_thread_ids[kMaxThreads];  // Only with g_thread_list.
-ThreadList g_thread_list = nullptr;  // Not null in the sandbox.
-// Whether to use it. Until the end of Initialize(), the sandbox is still open,
-// and there may be threads of Windows that load DLLs, which are not in the
-// list.
+uint32_t g_thread_ids[kMaxThreads];  // Only of those in g_thread_list.
+ThreadList g_thread_list = nullptr;
+bool g_is_for_sandbox = false;  // UseInSandbox() was called.
+// Whether to use the list always. Until the end of Initialize(), the sandbox is
+// still open, and there may be threads of Windows that load DLLs, which are not
+// in the list.
 bool g_is_sandboxed = false;
 ::CONTEXT g_context;
 
@@ -404,11 +407,25 @@ bool AreAllThreads(const uint32_t* ids, size_t count) {
   return found == count;
 }
 
+// Whether this thread acts for somebody else, such as the client of a remote
+// call. Leaves the last error alone.
+bool IsImpersonating() {
+  constexpr NTSTATUS kNoToken = static_cast<NTSTATUS>(0xC000007C);
+  HANDLE token = nullptr;
+  const NTSTATUS status =
+      g_nt.open_thread_token(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+  if (status >= 0)
+    CloseHandle(token);
+  return status != kNoToken;
+}
+
 // Suspends all other threads of the process. Requires the lock.
 class ScopedSuspendThreads {
  public:
   ScopedSuspendThreads() {
-    if (g_is_sandboxed)
+    // Windows only shows the threads that the client may open, if any. The list
+    // lacks those that load DLLs, which do not run anybody else's code.
+    if (g_is_sandboxed || (g_thread_list && IsImpersonating()))
       SuspendListed();
     else
       SuspendAll();
@@ -550,7 +567,10 @@ enum Rule : uint8_t {
   kCheckRanges,
   kCheckSystemClass,
   kCheckProcessClass,
+  kCheckBuffer,
   kCheckMessage,
+  kCheckConnection,
+  kCheckDescriptor,
 };
 
 struct Call {
@@ -577,7 +597,27 @@ constexpr Call kCalls[] = {
     {"NtDelayExecution", kCheckPointers, 0b10, true},
     {"NtSignalAndWaitForSingleObject", kCheckPointers, 0b1000, true},
     {"NtAlpcSendWaitReceivePort", kCheckMessage, 0, true},
+    // Then these handle a call to this process and find out who makes it. The
+    // others of this kind are not needed to answer, or not described here.
+    {"NtAlpcAcceptConnectPort", kCheckConnection, 0b10001, false, 0b1000},
+    {"NtAlpcDisconnectPort", kCheckPointers, 0, false},
     {"NtAlpcQueryInformation", kCheckPointers, 0b10100, false},
+    {"NtAlpcQueryInformationMessage", kCheckPointers, 0b101010, false},
+    {"NtAlpcCancelMessage", kCheckPointers, 0b100, false},
+    {"NtAlpcImpersonateClientOfPort", kCheckPointers, 0b10, false},
+    {"NtAlpcImpersonateClientContainerOfPort", kCheckPointers, 0b10, false},
+    {"NtAlpcDeleteSecurityContext", kCheckPointers, 0, false},
+    {"NtAlpcRevokeSecurityContext", kCheckPointers, 0, false},
+    // Large messages.
+    {"NtAlpcCreatePortSection", kCheckPointers, 0b110000, false},
+    {"NtAlpcDeletePortSection", kCheckPointers, 0, false},
+    {"NtAlpcCreateSectionView", kCheckPointers, 0b100, false},
+    {"NtAlpcDeleteSectionView", kCheckPointers, 0, false},
+    {"NtAlpcCreateResourceReserve", kCheckPointers, 0b1000, false},
+    {"NtAlpcDeleteResourceReserve", kCheckPointers, 0, false},
+    {"NtImpersonateAnonymousToken", kCheckPointers, 0, false},
+    {"NtQueryInformationToken", kCheckBuffer, 0b10000, false},
+    {"NtAccessCheck", kCheckDescriptor, 0b11111000, false},
     {"NtYieldExecution", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadId", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadIdEx", kCheckPointers, 0b10, false},
@@ -600,6 +640,7 @@ constexpr Call kCalls[] = {
     {"NtSetTimer", kCheckPointers, 0b1000010, false},
     {"NtCancelTimer", kCheckPointers, 0b10, false},
     {"NtCreateTimer", kCheckPointers, 0b1, false, 0b100},
+    {"NtCreateMutant", kCheckPointers, 0b1, false, 0b100},
     {"NtCancelTimer2", kCheckPointers, 0b10, false},
     {"NtAssociateWaitCompletionPacket", kCheckPointers, 0b10000000, false},
     {"NtCancelWaitCompletionPacket", kCheckPointers, 0, false},
@@ -2025,28 +2066,54 @@ bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
       return number_in(1) == kPagePriority && number_in(2) == 1 && range &&
              restore_range(range[0], range[1]);
     }
-    case kCheckMessage: {
-      // RPC of Windows, whose threads may wake up in an idle process. It has its
-      // own memory, so anything else is somebody who is not known here.
-      for (size_t i = 2; i < 8; ++i) {
+    case kCheckBuffer:
+      return !IsPacked(argument(2), number_in(3));
+    case kCheckMessage:
+    case kCheckConnection: {
+      // RPC of Windows, whose threads may wake up in an idle process. It has
+      // its own memory, so anything else is somebody who is not known here.
+      const size_t first = call.rule == kCheckMessage ? 2 : 6;
+      for (size_t i = first; i < 8; ++i) {
         if (IsInRanges(address_in(i)))
           return false;
       }
       // At 6, a message says where it lists memory for the receiver to read.
-      const auto* const message = static_cast<const uint16_t*>(argument(2));
-      return !message || message[3] == 0;
+      const auto* const message = static_cast<const uint16_t*>(argument(first));
+      if (message && message[3] != 0)
+        return false;
+      // The attributes of a message are of up to this size with all of them,
+      // and some have pointers.
+      uintptr_t attributes[20];
+      return !argument(first + 1) ||
+             (Read(argument(first + 1), attributes, sizeof(attributes)) &&
+              std::none_of(std::begin(attributes), std::end(attributes),
+                           IsInRanges));
+    }
+    case kCheckDescriptor: {
+      // Of a security descriptor, all parts are behind each other, or there are
+      // four pointers to them.
+      SECURITY_DESCRIPTOR descriptor;
+      if (IsInRanges(address_in(0)) ||
+          !Read(argument(0), &descriptor, sizeof(descriptor))) {
+        return false;
+      }
+      return (descriptor.Control & SE_SELF_RELATIVE) ||
+             (!IsInRanges(reinterpret_cast<uintptr_t>(descriptor.Owner)) &&
+              !IsInRanges(reinterpret_cast<uintptr_t>(descriptor.Group)) &&
+              !IsInRanges(reinterpret_cast<uintptr_t>(descriptor.Sacl)) &&
+              !IsInRanges(reinterpret_cast<uintptr_t>(descriptor.Dacl)));
     }
     case kCheckSystemClass: {
-      // Basic, performance, file cache, memory usage, physical memory: numbers
-      // only.
-      constexpr uint32_t kClasses[] = {0, 2, 0x15, 0xB6, 0xFD};
+      // Basic, processor, performance, file cache, memory usage, physical
+      // memory: numbers only.
+      constexpr uint32_t kClasses[] = {0, 1, 2, 0x15, 0xB6, 0xFD};
       return number_in(2) <= kPageSize &&
              std::find(std::begin(kClasses), std::end(kClasses),
                        number_in(0)) != std::end(kClasses);
     }
     case kCheckProcessClass: {
-      // Basic, quota limits, memory counters, cycle time.
-      constexpr uint32_t kClasses[] = {0, 1, 3, 0x26};
+      // Basic, quota limits, memory counters, image, cycle time.
+      constexpr uint32_t kClasses[] = {0, 1, 3, 0x25, 0x26};
       return number_in(3) <= kPageSize &&
              std::find(std::begin(kClasses), std::end(kClasses),
                        number_in(1)) != std::end(kClasses);
@@ -2527,8 +2594,12 @@ bool PrepareUnit(WorkArea* area,
 
 }  // namespace
 
-void UseInSandbox(ThreadList threads, void* const* copies, size_t count) {
+void SetThreadList(ThreadList threads) {
   g_thread_list = threads;
+}
+
+void UseInSandbox(void* const* copies, size_t count) {
+  g_is_for_sandbox = true;
   for (size_t i = 0; i < count; ++i) {
     if (!copies[i])
       continue;
@@ -2568,6 +2639,7 @@ bool Initialize() {
       !get("NtReadVirtualMemory", &g_nt.read_virtual_memory) ||
       !get("NtQueryVirtualMemory", &g_nt.query_virtual_memory) ||
       !get("NtUnlockVirtualMemory", &g_nt.unlock_virtual_memory) ||
+      !get("NtOpenThreadToken", &g_nt.open_thread_token) ||
       !get("RtlDllShutdownInProgress", &g_nt.dll_shutdown_in_progress)) {
     return false;
   }
@@ -2634,7 +2706,7 @@ bool Initialize() {
     if (!InstallHooks())
       Crash();
     g_initialized = true;
-    g_is_sandboxed = g_thread_list != nullptr;
+    g_is_sandboxed = g_is_for_sandbox;
   }
   VirtualProtect(g_code, kCodeSize, PAGE_EXECUTE_READ, &old);
   return g_initialized;
@@ -2865,6 +2937,9 @@ constexpr size_t kMinRestoredPages = 64;
 // its pages is measured. From so many pages on, it is worth looking again soon.
 constexpr uint32_t kManyHotPages = 256;
 constexpr int kMaxFollowUps = 2;
+// How often to wait another kTickMs for a process that is busy when the age of
+// its pages is known.
+constexpr int kMaxExtensions = 3;
 
 enum class Phase { kWaiting, kMeasuring, kPacked };
 Phase g_phase = Phase::kWaiting;
@@ -2891,6 +2966,7 @@ int g_follow_ups = 0;
 int g_quiet_ticks = 0;
 int g_backoff = 1;
 int g_retries = 0;
+int g_extensions = 0;
 
 size_t CountRestoredPages() {
   ScopedLock lock;
@@ -2944,6 +3020,7 @@ uint32_t Tick() {
     if (Mark(scope) != Result::kDone)
       return kPackedTickMs;
     g_retries = 0;
+    g_extensions = 0;
     g_phase = Phase::kMeasuring;
     return kAgeMs;
   };
@@ -2991,6 +3068,12 @@ uint32_t Tick() {
                       g_backoff <= 2 && g_statistics.hot_pages >= kManyHotPages;
         g_follow_ups += g_follow_up;
         g_restored_before = g_last_restored = CountRestoredPages();
+        return kTickMs;
+      }
+      // A single task of a few seconds is no reason to start over. What it used
+      // is not cold now, but the rest still is.
+      if (g_extensions < kMaxExtensions) {
+        ++g_extensions;
         return kTickMs;
       }
       Finish();

@@ -1,10 +1,10 @@
 # WebView3 .4 交接文档
 
-> **2026-12-22 当前状态：v30**（`dist/webview3/Release-x64-v30`）。编辑器打开、最佳应用包，加 `--js-flags=--idle-cppheap-packing --webview3-pack-cold-memory`：闲置 130 秒后平均 17.3 MiB（16.5–19.7）；原版应用 21.0（v29 测得）。带沙箱的网页要再加 `--webview3-pack-sandboxed-memory`。只加前一个开关时（v26 测得）：空白窗口约 11，编辑器打开 25.2，原版应用 35.1。这些开关都默认关闭，因为还没跑过长时间测试。v24–v29 有一个线程名单的隐患，v30 已修正。都不靠清空工作集。同场景的官方版：空白窗口 65.4，编辑器打开 198.7。改动、代价和已知问题见 [memory-report.md](memory-report.md) 第十八到二十四节。
+> **2026-12-22 当前状态：v31**（`dist/webview3/Release-x64-v31`）。编辑器打开、最佳应用包，加 `--js-flags=--idle-cppheap-packing --webview3-pack-cold-memory`：闲置 130 秒后平均 17.0 MiB（多数 16.3–16.6，300 秒时一次 23.9）；原版应用 21.6。带沙箱的网页要再加 `--webview3-pack-sandboxed-memory`。只加前一个开关时（v26 测得）：空白窗口约 11，编辑器打开 25.2，原版应用 35.1。这些开关都默认关闭，因为还没跑过长时间测试。v24–v29 有一个线程名单的隐患，v30 已修正。都不靠清空工作集。同场景的官方版：空白窗口 65.4，编辑器打开 198.7。改动、代价和已知问题见 [memory-report.md](memory-report.md) 第十八到二十五节。
 >
 > **不要使用这些版本：** v9–v16 的 `ELECTRON_RUN_AS_NODE` 和 `fork()` 一启动就崩；v16–v18 有偶发崩溃；v22、v23 不能用于带沙箱的页面；v24 在完整回收或退出时必崩。
 >
-> **v25 以后都没跑过全套检查和长时间测试。** 发布前要跑 `dist/webview3/v8cut/verify.sh v30 25`。 新补丁用 [export-patch.py](export-patch.py) 导出，编译和测量用 [lock.py](lock.py) 排队。
+> **v25 以后都没跑过全套检查和长时间测试。** 发布前要跑 `dist/webview3/v8cut/verify.sh v31 25`。 新补丁用 [export-patch.py](export-patch.py) 导出，编译和测量用 [lock.py](lock.py) 排队。
 
 2026-12-20 · Windows x64 · Electron 47 · Chromium 161.0.8214.0
 

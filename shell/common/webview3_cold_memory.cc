@@ -204,14 +204,14 @@ void MaybeInitializeColdMemoryPacking(const base::CommandLine& command_line) {
   }
   // So that asynchronous I/O, which refers to malloc memory, is recognized.
   AddReservations();
+  cold_memory::SetThreadList(&v8::GetHeapPackingThreads);
   // The browser process has filled them in before a process in the sandbox
   // starts.
   const auto& originals = sandbox::g_originals.functions;
   if (std::ranges::any_of(originals, [](void* copy) { return copy; })) {
     if (!command_line.HasSwitch(kWebView3PackSandboxedMemorySwitch))
       return;
-    cold_memory::UseInSandbox(&v8::GetHeapPackingThreads, originals,
-                              std::size(originals));
+    cold_memory::UseInSandbox(originals, std::size(originals));
   }
   g_is_initialized = cold_memory::Initialize();
   if (g_is_initialized) {
