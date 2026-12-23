@@ -185,6 +185,7 @@ size_t g_arena_used = 0;
 // A decompression context and one unit.
 uint8_t* g_restore_buffer = nullptr;
 size_t g_restore_context_size = 0;
+bool g_has_restore_buffer = false;  // Whether it is committed.
 bool g_initialized = false;
 bool g_has_process_heaps = false;
 // The entry of OnException() in the list of ntdll.dll, which is in the default
@@ -194,6 +195,8 @@ const LIST_ENTRY* g_handler_entry = nullptr;
 Statistics g_statistics;
 Event g_events[kMaxEvents];
 size_t g_event_count = 0;
+bool g_has_stacks = false;
+std::atomic<bool> g_restored_by_call{false};  // The last time everything was.
 
 std::atomic<uint32_t> g_suspension_lock{0};
 #if defined(COLD_MEMORY_PROTOTYPE)  // Uses the lock of a V8 that has no patch.
@@ -476,6 +479,8 @@ constexpr Call kCalls[] = {
     {"NtQueryWnfStateData", kCheckPointers, 0b111111, false},
     {"NtQueryPerformanceCounter", kCheckPointers, 0b11, false},
     {"NtClose", kCheckPointers, 0, false},
+    // V8 has a handle for each thread, which the thread makes when it starts.
+    {"NtDuplicateObject", kCheckPointers, 0b1000, false},
     {"NtTestAlert", kCheckPointers, 0, false},
     {"NtTerminateThread", kCheckPointers, 0, false},
     {"NtFlushProcessWriteBuffers", kCheckPointers, 0, false},
@@ -1484,8 +1489,7 @@ void AddEvent(uint32_t kind,
   event.instruction = reinterpret_cast<uintptr_t>(instruction);
   event.all = all;
   memset(event.stack, 0, sizeof(event.stack));
-#if defined(COLD_MEMORY_TRACE_STACKS)
-  if (stack) {
+  if (stack && g_has_stacks) {
     const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
     static uintptr_t begin, end;
     if (!begin) {
@@ -1515,7 +1519,6 @@ void AddEvent(uint32_t kind,
       }
     }
   }
-#endif
 }
 
 uint64_t Microseconds() {
@@ -1539,8 +1542,28 @@ bool ForEachRun(const Unit& unit, Callback callback) {
   return true;
 }
 
+// With the lock.
+bool CommitRestoreBuffer() {
+  if (!g_has_restore_buffer) {
+    g_has_restore_buffer = Commit(reinterpret_cast<uintptr_t>(g_restore_buffer),
+                                  g_restore_context_size + kUnitSize);
+  }
+  return g_has_restore_buffer;
+}
+
+void ReleaseRestoreBuffer() {
+  ScopedLock lock;
+  if (g_has_restore_buffer &&
+      Decommit(reinterpret_cast<uintptr_t>(g_restore_buffer),
+               g_restore_context_size + kUnitSize)) {
+    g_has_restore_buffer = false;
+  }
+}
+
 // While all other threads are suspended. Can be repeated if it fails.
 bool RestoreUnit(Unit& unit) {
+  if (unit.size > 0 && !CommitRestoreBuffer())
+    return false;
   // All or nothing: the other threads go on if this fails, and to them a page
   // without its contents would be one full of zeros.
   if (!ForEachRun(unit, Commit)) {
@@ -1611,6 +1634,7 @@ void RestoreEverything(uint32_t kind,
       return;
     if (attempt == 0)
       AddEvent(kind, address, instruction, stack, true);
+    g_restored_by_call = kind == Event::kSystemCall;
     ScopedSuspendThreads suspended;
     if (suspended.is_complete() && RestoreUnits())
       return;
@@ -1658,6 +1682,7 @@ bool RestoreForAccess(uintptr_t address,
     if (!suspended.is_complete())
       continue;
     if (all) {
+      g_restored_by_call = false;
       if (RestoreUnits())
         return true;
     } else if (RestoreUnit(*unit)) {
@@ -2181,6 +2206,21 @@ bool DropHotCandidates() {
   return true;
 }
 
+// Restoring takes as long as with a lower one, and compressing 100 units about
+// 60 ms instead of 9, on a background thread and without anything suspended.
+constexpr int kCompressionLevel = 9;
+
+// For at most one unit. ZSTD_estimateCCtxSize() is for any size.
+size_t GetCompressionContextSize() {
+  size_t size = 0;
+  for (size_t source_size = kPageSize; source_size <= kUnitSize;
+       source_size *= 2) {
+    size = std::max(size, ZSTD_estimateCCtxSize_usingCParams(ZSTD_getCParams(
+                              kCompressionLevel, source_size, 0)));
+  }
+  return (size + 63) & ~size_t{63};
+}
+
 // Copies and compresses the next pages, starting with *next. Returns false if
 // they are not worth it.
 bool PrepareUnit(WorkArea* area,
@@ -2218,7 +2258,8 @@ bool PrepareUnit(WorkArea* area,
     ZSTD_CCtx* const context =
         ZSTD_initStaticCCtx(context_memory, context_size);
     const size_t size = ZSTD_compressCCtx(
-        context, area->copies[index], kUnitSize, area->pages[index], filled, 1);
+        context, area->copies[index], kUnitSize, area->pages[index], filled,
+        kCompressionLevel);
     if (ZSTD_isError(size) || size > unit.count * kPageSize / 4 * 3) {
       g_statistics.dense_pages += unit.count;
       return false;
@@ -2339,6 +2380,14 @@ std::atomic<uint32_t>* GetSuspensionLock() {
   return &g_suspension_lock;
 }
 
+bool HasPackedPages(uintptr_t address, size_t size) {
+  return IsPacked(reinterpret_cast<const void*>(address), size);
+}
+
+void TraceStacks() {
+  g_has_stacks = true;
+}
+
 void RestoreAll() {
   if (g_packed_units.load(std::memory_order_relaxed) == 0)
     return;
@@ -2385,8 +2434,8 @@ Result Mark() {
         VirtualAlloc(nullptr, kArenaSize, MEM_RESERVE, PAGE_READWRITE));
     g_restore_context_size = (ZSTD_estimateDCtxSize() + 63) & ~size_t{63};
     g_restore_buffer = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, g_restore_context_size + kUnitSize,
-                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        VirtualAlloc(nullptr, g_restore_context_size + kUnitSize, MEM_RESERVE,
+                     PAGE_READWRITE));
     if (!g_arena || !g_restore_buffer) {
       g_initialized = false;
       return Result::kNothing;
@@ -2441,14 +2490,7 @@ void Finish() {
   if (g_candidates)
     VirtualFree(g_candidates, 0, MEM_RELEASE);
   g_candidates = nullptr;
-  if (g_restore_buffer) {
-    // It was used for what was packed before.
-    ScopedLock lock;
-    const auto buffer = reinterpret_cast<uintptr_t>(g_restore_buffer);
-    const size_t size = g_restore_context_size + kUnitSize;
-    if (!Decommit(buffer, size) || !Commit(buffer, size))
-      Crash();
-  }
+  ReleaseRestoreBuffer();
 }
 
 Result Pack() {
@@ -2486,7 +2528,7 @@ Result Pack() {
     }
   }
 
-  const size_t context_size = (ZSTD_estimateCCtxSize(1) + 63) & ~size_t{63};
+  const size_t context_size = GetCompressionContextSize();
   auto* const memory = static_cast<uint8_t*>(
       VirtualAlloc(nullptr, context_size + sizeof(WorkArea),
                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -2521,6 +2563,8 @@ constexpr uint32_t kTickMs = 10000;
 constexpr uint32_t kAgeMs = 30000;
 constexpr uint32_t kRetryMs = 3000;
 constexpr uint32_t kPackedTickMs = 60000;
+// For so long after each round, look more often if everything has come back.
+constexpr uint32_t kWatchMs = 2 * 60 * 1000;
 constexpr uint64_t kLongTimeMs = 5 * 60 * 1000;
 constexpr int kMaxBackoff = 16;
 constexpr int kMaxRetries = 10;
@@ -2558,11 +2602,26 @@ size_t CountRestoredPages() {
 
 }  // namespace
 
+// Others add handlers in front of this one later. V8 has one that looks at its
+// own malloc memory, so that each access to packed memory restored that first.
+void MoveHandlerToFront() {
+  void* const handler = AddVectoredExceptionHandler(1, OnException);
+  if (!handler)
+    return;
+  RemoveVectoredExceptionHandler(const_cast<LIST_ENTRY*>(g_handler_entry));
+  g_handler_entry = static_cast<const LIST_ENTRY*>(handler);
+}
+
 uint32_t Tick() {
   if (!g_initialized)
     return kPackedTickMs;
   ScopedTrust trust;
   const uint64_t now = GetTickCount64();
+  const bool is_packed = g_packed_units.load(std::memory_order_relaxed) != 0;
+  if (g_phase == Phase::kPacked && is_packed &&
+      now - g_last_tick < kPackedTickMs - kTickMs / 2) {
+    return kTickMs;
+  }
   ULONG64 cycles = 0;
   QueryProcessCycleTime(GetCurrentProcess(), &cycles);
   // Less than one percent of one processor with about 3 GHz.
@@ -2570,8 +2629,12 @@ uint32_t Tick() {
       cycles - g_last_cycles < (now - g_last_tick) * uint64_t{30000};
   g_last_cycles = cycles;
   g_last_tick = now;
-  const bool is_packed = g_packed_units.load(std::memory_order_relaxed) != 0;
-  const auto measure = [] {
+  const auto wait = [now] {
+    return now - g_last_round < kWatchMs ? kTickMs : kPackedTickMs;
+  };
+  const auto measure = [is_packed] {
+    if (!is_packed)
+      MoveHandlerToFront();
     if (Mark() != Result::kDone)
       return kPackedTickMs;
     g_retries = 0;
@@ -2600,7 +2663,7 @@ uint32_t Tick() {
         g_follow_up = g_was_empty && g_backoff <= 2 &&
                       g_statistics.hot_pages >= kManyHotPages;
         g_restored_before = g_last_restored = CountRestoredPages();
-        return kPackedTickMs;
+        return kTickMs;
       }
       Finish();
       if (is_packed) {
@@ -2611,6 +2674,8 @@ uint32_t Tick() {
       g_phase = Phase::kWaiting;
       return kTickMs;
     case Phase::kPacked: {
+      // It takes 160 KB, and is only needed for the moment of a restore.
+      ReleaseRestoreBuffer();
       if (is_packed) {
         // Another round adds to what is packed and restores nothing. It does
         // not have to wait until nothing at all is used any more, but there
@@ -2622,12 +2687,16 @@ uint32_t Tick() {
             g_follow_up || (restored - g_restored_before >= kMinRestoredPages &&
                             now - g_last_round >= kLongTimeMs);
         return is_quiet && used < kMinRestoredPages && is_due ? measure()
-                                                              : kPackedTickMs;
+                                                              : wait();
       }
-      // Start over, but later and later if it is of no use.
+      // Start over, but later and later if it is of no use. A single system
+      // call of a process that is idle otherwise does not need that yet.
+      const bool is_early = is_quiet && g_restored_by_call && g_backoff <= 2;
       g_backoff = now - g_packed_since < kLongTimeMs
                       ? std::min(g_backoff * 2, kMaxBackoff)
                       : std::max(g_backoff / 2, 1);
+      if (is_early)
+        return measure();
       g_not_before = now + g_backoff * uint64_t{kTickMs};
       g_quiet_ticks = 0;
       g_phase = Phase::kWaiting;

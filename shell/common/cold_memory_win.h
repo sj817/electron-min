@@ -51,6 +51,10 @@ uint32_t Tick();
 // Any thread.
 void RestoreAll();
 
+// Whether some of this memory is packed, so that looking at it would bring it
+// back. Any thread, except that it must not wait before it uses the result.
+bool HasPackedPages(uintptr_t address, size_t size);
+
 // What the handler of another exception may hold while it suspends the threads
 // of this process, so that two threads never try to suspend each other: 0, or
 // the id of a thread.
@@ -86,6 +90,8 @@ struct Event {
   uint64_t stack[8];  // Plausible return addresses, not a real stack trace.
 };
 size_t GetEvents(Event* events, size_t count);
+// Fills in Event::stack from now on, which takes longer.
+void TraceStacks();
 
 // The parts of Tick(), for tests.
 enum class Result { kDone, kBusy, kNothing };

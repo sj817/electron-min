@@ -81,7 +81,7 @@
 - **真正贵的不是解压，而是第一次压得太少**：第一次时主进程有 904 页、渲染进程有 736 页在用（3.5 和 2.9 MiB），后来只剩 204 和 94 页。
 - 第二轮不会先恢复任何东西，只补压在内存里的页。它来得晚，是因为 `Tick()` 要求整整一分钟里一组都没有恢复；渲染进程每分钟只用到 1–2 组，就被推迟到约 413 秒。
 
-下一步写成了补丁 `2c`，还没有编译进程序，也没有在 massCode 上测：
+下一步写成了补丁 `2c`，v27 里已经有了（v27 的结果见下一节）：
 
 - 一分钟里恢复的少于 64 页就算安静。
 - 第一轮留下 256 页以上在用时，最早一分钟后补一轮。只补一次；如果最近两次都是压缩后不久又全部恢复，就不补。
@@ -98,6 +98,22 @@
 | 只有每 1.5 分钟全部恢复（8 次平均） | 5.1 → 6.1 | 200 → 206 | 1343 → 1380 |
 
 所以空闲时多花的处理器时间是每 20 分钟几到十几毫秒；经常被全部叫醒的进程既不更好也不更差。
+
+### v27 跑 5 分钟的结果
+
+v27 含 `2c`、`3`、`4`。打开编辑器的 massCode，第 180 到 280 秒是 19.1–19.3 MiB，但第 60 到 140 秒和第 290 秒以后又回到约 25。原因来自 `v27-cold.txt` 和符号文件：
+
+| 什么时候 | 谁 | 处理 |
+|---|---|---|
+| 第一次压缩后约 10 秒，两个进程都全部恢复 | **测量本身。** 测量时加了 `--trace-idle-heap-reduction-file`，V8 每写一行日志就 `fopen` 一次。根据是：恢复前读的地址在 C 运行库的 `fopen` 里，时间和日志行对得上，没有日志行的 120 秒里也没有恢复 | 下次测量去掉 V8 的这两个日志开关 |
+| 第 290 秒左右，两个进程都全部恢复 | 一个刚启动的线程调用 `DuplicateHandle`。很可能是我们自己加的：从 v24 起，每个线程启动时 V8 都为它复制一个句柄；这个线程不是进程自己创建的（那样会先看到 `NtCreateThreadEx`）。不是测量脚本，它那时还没有开始转储 | `2d`：检查参数后放行 |
+| 每次压缩后几秒，单独恢复几组到二十几组 | PartitionAlloc 的回收器：在被压缩的页里找空闲块，找到后又丢掉 | `5-chromium`：跳过有压缩页的块 |
+| 每次压缩后的第一次访问，约 4 组 | V8 的异常处理函数排在我们前面，每次都先查它自己的表，而表也被压缩了 | `2d`：把我们的移到最前 |
+| 第 285 秒，主进程 25 组 | massCode 自己的 JavaScript 定时器 | 不处理 |
+
+`2d` 还会更早发现“全部恢复”：压缩后的头两分钟每 10 秒看一次，而不是 60 秒。如果是一个系统调用造成的，而且进程本来空闲，就马上重新开始，最多连续两次。在缩短时间的测试里，第二轮从第 3.2 分钟提前到第 2.0 分钟；完全空闲 20 分钟时 `Tick()` 共用 43 ms，之前 41 ms。
+
+`2d` 和 `5` 还没有编译进程序。`5` 只检查了语法，没有运行过。
 
 ### 主进程启动 30 秒以后还会跑的任务
 
@@ -222,9 +238,11 @@ V8 的 `PackedMemory::OtherThreads` 用的是同一个 `NtGetNextThread`。所�
 | `2-electron-feat_compress_cold_memory_…` | 已在仓库里，不要再打 |
 | `3-chromium-perf_allow_to_turn_off_polling_…` | 已在仓库里，精简预设会关掉 `PollSpeedLimit` |
 | `2b-against-repo-cold_memory_win.patch` | 已经在仓库里，只改 `shell/common/cold_memory_win.cc`，在副本上试打过，结果逐字节一致；用真实编译参数检查过语法 |
-| `2c-against-repo-cold_memory_policy.patch` | 接在 `2b` 后面，只改 `shell/common/cold_memory_win.cc` 里决定何时压缩的部分 |
+| `2c-against-repo-cold_memory_policy.patch` | 已经在仓库里（v27）。只改 `shell/common/cold_memory_win.cc` 里决定何时压缩的部分 |
 | `4-chromium-feat_allow_to_turn_off_jobs_for_statistics.patch` | 加两个开关：GPU 的三个统计任务一个，cookie 统计一个；默认行为不变 |
-| `4-electron-turn_off_jobs_for_statistics.patch` | 精简预设关掉它们；没有上一个补丁时不起作用 |
+| `4-electron-turn_off_jobs_for_statistics.patch` | 精简预设关掉它们；没有上一个补丁时不起作用。两个都已经在仓库里（v27） |
+| `2d-against-repo-cold_memory.patch` | 新的，见“v27 跑 5 分钟的结果”。需要同时打 `5-chromium` |
+| `5-chromium-perf_do_not_look_for_free_memory_in_compressed_pages.patch` | 新的，让 PartitionAlloc 跳过有压缩页的块 |
 
 ## 编译以后要测的
 

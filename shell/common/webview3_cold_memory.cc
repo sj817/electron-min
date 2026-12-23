@@ -24,6 +24,7 @@
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "content/public/common/content_switches.h"
+#include "partition_alloc/internal/compressed_pages.h"
 #include "partition_alloc/internal/partition_address_space_internal.h"
 #include "sandbox/policy/switches.h"
 #include "shell/common/cold_memory_win.h"
@@ -109,10 +110,18 @@ void Trace(base::File& file) {
   for (size_t i = count - new_events; i < count; ++i) {
     const cold_memory::Event& event = events[i];
     base::StringAppendF(
-        &text, "[%lu] %.1f s ago, thread %u: %s %llx at %llx%s\n",
+        &text, "[%lu] %.1f s ago, thread %u: %s %llx at %llx%s",
         ::GetCurrentProcessId(), (::GetTickCount64() - event.time_ms) / 1e3,
         event.thread, kKinds[event.kind], event.address,
         event.instruction - module, event.all ? ", restored everything" : "");
+    const char* separator = "; stack ";
+    for (uint64_t address : event.stack) {
+      if (event.kind == cold_memory::Event::kSystemCall && address != 0) {
+        base::StringAppendF(&text, "%s%llx", separator, address - module);
+        separator = " ";
+      }
+    }
+    text += '\n';
   }
   base::StringAppendF(
       &text,
@@ -158,6 +167,10 @@ void MaybeInitializeColdMemoryPacking(const base::CommandLine& command_line) {
   // So that asynchronous I/O, which refers to malloc memory, is recognized.
   AddReservations();
   g_is_initialized = cold_memory::Initialize();
+  if (g_is_initialized) {
+    partition_alloc::g_compressed_pages_query.store(
+        &cold_memory::HasPackedPages, std::memory_order_relaxed);
+  }
 }
 
 void MaybeStartColdMemoryPacking() {
@@ -175,6 +188,7 @@ void MaybeStartColdMemoryPacking() {
     // The renderer may not open files later.
     trace_file.Initialize(
         path, base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_APPEND);
+    cold_memory::TraceStacks();
   }
   base::SequencedTaskRunner* const runner = task_runner.get();
   runner->PostDelayedTask(

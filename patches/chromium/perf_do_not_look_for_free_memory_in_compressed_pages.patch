@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 20:00:00 +0000
+Subject: perf: do not look for free memory in compressed pages
+
+PartitionAlloc regularly looks for pages with nothing but free slots to give them
+back, and sorts the lists of free slots, which are in the slots themselves. In an
+idle process whose cold pages are compressed (shell/common/cold_memory_win.h),
+that restored many of them, only to discard some right away.
+
+Slot spans with compressed pages are left out now. They are looked at again once
+they are in use. Nothing changes unless an embedder sets the query.
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+index b73e46ee149e445da396b22b768e0bb52fe2acfd..04cd65db6a91c3cdc46eeb8499943385900e975e 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
++++ b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+@@ -429,6 +429,7 @@ if (is_clang_or_gcc) {
+     ]
+ 
+     sources = [
++      "internal/compressed_pages.h",
+       "internal/page_allocator_internal.h",
+       "internal/partition_address_space_internal.h",
+       "internal/partition_page_internal.h",
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h b/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d20dcc2a5fffa98fd0aef96a840488ff7d8df518
+--- /dev/null
++++ b/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef PARTITION_ALLOC_INTERNAL_COMPRESSED_PAGES_H_
++#define PARTITION_ALLOC_INTERNAL_COMPRESSED_PAGES_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#include "partition_alloc/partition_alloc_base/component_export.h"
++
++namespace partition_alloc {
++
++// WebView3: an embedder can take away pages that are not used and bring them
++// back once they are accessed. This tells which ones are away, so that looking
++// for free memory does not bring back what already takes up none. It is called
++// with the lock of a partition held, so it must not allocate.
++using CompressedPagesQuery = bool (*)(uintptr_t address, size_t size);
++PA_COMPONENT_EXPORT(PARTITION_ALLOC)
++extern std::atomic<CompressedPagesQuery> g_compressed_pages_query;
++
++inline bool HasCompressedPages(uintptr_t address, size_t size) {
++  const CompressedPagesQuery query =
++      g_compressed_pages_query.load(std::memory_order_relaxed);
++  return query && query(address, size);
++}
++
++}  // namespace partition_alloc
++
++#endif  // PARTITION_ALLOC_INTERNAL_COMPRESSED_PAGES_H_
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
+index 8f6379c7d46bd2a99312bd01a95a01fd520c4814..33fa95594aa5713fb6b2943396bfe350a127cf46 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_bucket.cc
+@@ -13,6 +13,7 @@
+ #include "partition_alloc/build_config.h"
+ #include "partition_alloc/buildflags.h"
+ #include "partition_alloc/debug_data_on_stack.h"
++#include "partition_alloc/internal/compressed_pages.h"
+ #include "partition_alloc/internal/partition_root_internal.h"
+ #include "partition_alloc/oom.h"
+ #include "partition_alloc/page_allocator.h"
+@@ -1215,6 +1216,13 @@ void PartitionBucket::SortSmallerSlotSpanFreeLists(PartitionRoot* root) {
+   PartitionRootLock(root).AssertAcquired();
+   for (auto* slot_span = active_slot_spans_head; slot_span;
+        slot_span = slot_span->next_slot_span) {
++    // WebView3: this would bring compressed slots back.
++    if (!slot_span->freelist_is_sorted() &&
++        HasCompressedPages(
++            SlotSpanMetadata::ToSlotSpanStart(slot_span, root).value(),
++            get_bytes_per_span())) {
++      continue;
++    }
+     // No need to sort the freelist if it's already sorted. Note that if the
+     // freelist is sorted, this means that it didn't change at all since the
+     // last call. This may be a good signal to shrink it if possible (if an
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+index e0acc61c1a145b19364b07df26d05f3d368cd738..a066610a5ba0c123455e11b56cceabcfb0c8fefa 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+@@ -16,6 +16,7 @@
+ #include "partition_alloc/buildflags.h"
+ #include "partition_alloc/debug_data_on_stack.h"
+ #include "partition_alloc/in_slot_metadata.h"
++#include "partition_alloc/internal/compressed_pages.h"
+ #include "partition_alloc/oom.h"
+ #include "partition_alloc/page_allocator.h"
+ #include "partition_alloc/partition_address_space.h"
+@@ -334,6 +335,8 @@ void PartitionAllocMallocHookOnAfterForkInChild() {
+ 
+ #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+ 
++constinit std::atomic<CompressedPagesQuery> g_compressed_pages_query{nullptr};
++
+ namespace internal {
+ 
+ namespace {
+@@ -374,6 +377,13 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
+     return 0;
+   }
+ 
++  // WebView3: the list of free slots is in the slots themselves.
++  if (HasCompressedPages(
++          internal::SlotSpanMetadata::ToSlotSpanStart(slot_span, root).value(),
++          bucket->get_bytes_per_span())) {
++    return 0;
++  }
++
+   size_t bucket_num_slots = bucket->get_slots_per_span();
+   size_t discardable_bytes = 0;
+ 

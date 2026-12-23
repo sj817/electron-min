@@ -1380,10 +1380,10 @@ index cad98d6f84cd9a0750bf672e0aa947e72b9a9185..0d105345729034eb5cd64f8a0283c362
    static State Step(const State& state, const Event& event);
 diff --git a/src/heap/packed-memory.cc b/src/heap/packed-memory.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..5da5dd70ba0348a5f59b02d29391b197b3e79fc0
+index 0000000000000000000000000000000000000000..a1c0b3f21da18c06e2ac0fa1d900315106d7ace0
 --- /dev/null
 +++ b/src/heap/packed-memory.cc
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,921 @@
 +// Copyright 2026 the V8 project authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1402,6 +1402,7 @@ index 0000000000000000000000000000000000000000..5da5dd70ba0348a5f59b02d29391b197
 +#include "src/base/macros.h"
 +#include "src/base/win32-headers.h"
 +#include "src/init/v8.h"
++#include "src/utils/allocation.h"
 +
 +#include <windows.h>
 +
@@ -2026,6 +2027,13 @@ index 0000000000000000000000000000000000000000..5da5dd70ba0348a5f59b02d29391b197
 +    CHECK(VirtualFree(arena_ + needed, arena_committed_ - needed,
 +                      MEM_DECOMMIT));
 +    arena_committed_ = needed;
++  }
++  // An idle isolate calls this now and then. No other thread uses the workspace
++  // now, as that needs the lock.
++  if (g_codec.decompress_workspace_size > 0) {
++    CHECK(GetPlatformPageAllocator()->DiscardSystemPages(
++        g_decompress_workspace,
++        RoundUp(g_codec.decompress_workspace_size, kPageSize)));
 +  }
 +}
 +
