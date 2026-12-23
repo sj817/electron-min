@@ -1,0 +1,3134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: leave QUIC and web services out of the network stack
+
+QUIC, HTTP/3 and WebTransport are not built; servers that offer HTTP/3 also speak
+HTTP/2 and HTTP/1.1, and what net/ asks of a QUIC session pool is answered with
+"there is no session".
+
+Private state tokens with their store, domain reliability, auditing of signed
+certificate timestamps and oblivious HTTP are gone from the network service. The
+interface of the network context is unchanged; its methods answer as if nothing
+is stored.
+
+Cost: no HTTP/3, WebTransport or quic:// proxies.
+
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index c44a674b4739baa1853be0b19e856a0024e5077a..ff1180f52075fe10297897494676bc4a62cf42ae 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -893,7 +893,6 @@ component("net") {
+     "http/http_stream_pool_job.h",
+     "http/http_stream_pool_job_controller.cc",
+     "http/http_stream_pool_job_controller.h",
+-    "http/http_stream_pool_quic_attempt.cc",
+     "http/http_stream_pool_quic_attempt.h",
+     "http/http_stream_pool_request_info.cc",
+     "http/http_stream_pool_request_info.h",
+@@ -1042,104 +1041,66 @@ component("net") {
+     "proxy_resolution/system_proxy_resolution_service.cc",
+     "proxy_resolution/system_proxy_resolution_service.h",
+     "quic/address_utils.h",
+-    "quic/bidirectional_stream_quic_impl.cc",
+     "quic/bidirectional_stream_quic_impl.h",
+-    "quic/crypto/proof_source_chromium.cc",
+     "quic/crypto/proof_source_chromium.h",
+-    "quic/crypto/proof_verifier_chromium.cc",
+     "quic/crypto/proof_verifier_chromium.h",
+-    "quic/dedicated_web_transport_http3_client.cc",
+     "quic/dedicated_web_transport_http3_client.h",
+-    "quic/network_connection.cc",
+     "quic/network_connection.h",
+     "quic/platform/impl/quic_chromium_clock.cc",
+     "quic/platform/impl/quic_chromium_clock.h",
+     "quic/properties_based_quic_server_info.cc",
+     "quic/properties_based_quic_server_info.h",
+-    "quic/quic_address_mismatch.cc",
+     "quic/quic_address_mismatch.h",
+-    "quic/quic_chromium_alarm_factory.cc",
+     "quic/quic_chromium_alarm_factory.h",
+-    "quic/quic_chromium_client_session.cc",
+     "quic/quic_chromium_client_session.h",
+-    "quic/quic_chromium_client_stream.cc",
+     "quic/quic_chromium_client_stream.h",
+-    "quic/quic_chromium_client_stream_base.cc",
+     "quic/quic_chromium_client_stream_base.h",
+     "quic/quic_chromium_connection_helper.cc",
+     "quic/quic_chromium_connection_helper.h",
+-    "quic/quic_chromium_packet_reader.cc",
+     "quic/quic_chromium_packet_reader.h",
+-    "quic/quic_chromium_packet_writer.cc",
+     "quic/quic_chromium_packet_writer.h",
+-    "quic/quic_clock_skew_detector.cc",
+     "quic/quic_clock_skew_detector.h",
+-    "quic/quic_connection_logger.cc",
+     "quic/quic_connection_logger.h",
+-    "quic/quic_connectivity_monitor.cc",
+     "quic/quic_connectivity_monitor.h",
+     "quic/quic_context.cc",
+     "quic/quic_context.h",
+-    "quic/quic_crypto_client_config_handle.cc",
+     "quic/quic_crypto_client_config_handle.h",
+-    "quic/quic_crypto_client_stream_factory.cc",
+     "quic/quic_crypto_client_stream_factory.h",
+     "quic/quic_endpoint.cc",
+     "quic/quic_endpoint.h",
+-    "quic/quic_event_logger.cc",
+     "quic/quic_event_logger.h",
+-    "quic/quic_http3_logger.cc",
+     "quic/quic_http3_logger.h",
+-    "quic/quic_http_stream.cc",
+     "quic/quic_http_stream.h",
+     "quic/quic_http_utils.cc",
+     "quic/quic_http_utils.h",
+-    "quic/quic_migration_attempt_context.cc",
+     "quic/quic_migration_attempt_context.h",
+-    "quic/quic_network_connectivity_tracker.cc",
+     "quic/quic_network_connectivity_tracker.h",
+-    "quic/quic_proxy_client_socket.cc",
+     "quic/quic_proxy_client_socket.h",
+-    "quic/quic_proxy_datagram_client_socket.cc",
+     "quic/quic_proxy_datagram_client_socket.h",
+     "quic/quic_server_info.cc",
+     "quic/quic_server_info.h",
+     "quic/quic_session_alias_key.cc",
+     "quic/quic_session_alias_key.h",
+-    "quic/quic_session_attempt.cc",
+     "quic/quic_session_attempt.h",
+-    "quic/quic_session_attempt_manager.cc",
+     "quic/quic_session_attempt_manager.h",
+-    "quic/quic_session_attempt_request.cc",
+     "quic/quic_session_attempt_request.h",
+     "quic/quic_session_key.cc",
+     "quic/quic_session_key.h",
+-    "quic/quic_session_pool.cc",
+     "quic/quic_session_pool.h",
+-    "quic/quic_session_pool_async_dns_job.cc",
+     "quic/quic_session_pool_async_dns_job.h",
+-    "quic/quic_session_pool_direct_job.cc",
+     "quic/quic_session_pool_direct_job.h",
+-    "quic/quic_session_pool_endpoint_connector.cc",
+     "quic/quic_session_pool_endpoint_connector.h",
+-    "quic/quic_session_pool_job.cc",
+     "quic/quic_session_pool_job.h",
+-    "quic/quic_session_pool_proxy_job.cc",
+     "quic/quic_session_pool_proxy_job.h",
+     "quic/quic_socket_config_step.cc",
+     "quic/quic_socket_config_step.h",
+-    "quic/quic_task_runner.cc",
+     "quic/quic_task_runner.h",
+-    "quic/quic_tracking_session_cache.cc",
+     "quic/quic_tracking_session_cache.h",
+     "quic/quic_zero_rtt_no_ticket_reason.h",
+     "quic/set_quic_flag.cc",
+     "quic/set_quic_flag.h",
+-    "quic/web_transport_client.cc",
+     "quic/web_transport_client.h",
+-    "quic/web_transport_error.cc",
+     "quic/web_transport_error.h",
+-    "quic/web_transport_send_stats_tracker.cc",
+     "quic/web_transport_send_stats_tracker.h",
+     "quic/web_transport_send_stream_stats.h",
+     "shared_dictionary/shared_dictionary.h",
+@@ -1496,6 +1457,11 @@ component("net") {
+     ]
+   }
+ 
++  if (!enable_device_bound_sessions) {
++    # session_event.cc above takes one.
++    sources += [ "device_bound_sessions/session_error.cc" ]
++  }
++
+   if (enable_device_bound_sessions) {
+     sources += [
+       "device_bound_sessions/cookie_access_check_params.h",
+@@ -2047,11 +2013,9 @@ component("net") {
+       "websockets/websocket_handshake_stream_create_helper.h",
+       "websockets/websocket_http2_handshake_stream.cc",
+       "websockets/websocket_http2_handshake_stream.h",
+-      "websockets/websocket_http3_handshake_stream.cc",
+       "websockets/websocket_http3_handshake_stream.h",
+       "websockets/websocket_inflater.cc",
+       "websockets/websocket_inflater.h",
+-      "websockets/websocket_quic_spdy_stream.cc",
+       "websockets/websocket_quic_spdy_stream.h",
+       "websockets/websocket_stream.cc",
+       "websockets/websocket_stream.h",
+diff --git a/net/http/http_network_session.cc b/net/http/http_network_session.cc
+index 705ca633ef1d7d3ccaee96d6335b6371371c1a15..18e7831802980c19c7daf2ffb148b0ea08808e3a 100644
+--- a/net/http/http_network_session.cc
++++ b/net/http/http_network_session.cc
+@@ -113,7 +113,7 @@ HttpNetworkSessionContext::HttpNetworkSessionContext()
+       network_error_logging_service(nullptr),
+ #endif
+       quic_crypto_client_stream_factory(
+-          QuicCryptoClientStreamFactory::GetDefaultFactory()) {
++          nullptr) {
+ }
+ 
+ HttpNetworkSessionContext::HttpNetworkSessionContext(
+@@ -143,19 +143,6 @@ HttpNetworkSession::HttpNetworkSession(const HttpNetworkSessionParams& params,
+                           context.transport_security_state,
+                           &ssl_client_session_cache_,
+                           context.sct_auditing_delegate),
+-      quic_session_pool_(context.net_log,
+-                         context.host_resolver,
+-                         context.ssl_config_service,
+-                         context.client_socket_factory,
+-                         context.http_server_properties,
+-                         context.cert_verifier,
+-                         context.transport_security_state,
+-                         context.proxy_delegate,
+-                         context.sct_auditing_delegate,
+-                         context.socket_performance_watcher_factory,
+-                         context.quic_crypto_client_stream_factory,
+-                         context.network_quality_estimator,
+-                         context.quic_context),
+       spdy_session_pool_(context.host_resolver,
+                          &ssl_client_context_,
+                          context.http_server_properties,
+@@ -163,7 +150,7 @@ HttpNetworkSession::HttpNetworkSession(const HttpNetworkSessionParams& params,
+                          context.quic_context->params()->supported_versions,
+                          params.enable_spdy_ping_based_connection_checking,
+                          params.enable_http2,
+-                         params.enable_quic,
++                         /*enable_quic=*/false,
+                          params.spdy_session_max_recv_window_size,
+                          params.spdy_session_max_queued_capped_frames,
+                          AddDefaultHttp2Settings(params.http2_settings),
+@@ -267,7 +254,7 @@ base::Value HttpNetworkSession::SpdySessionPoolInfoToValue() const {
+ 
+ base::Value HttpNetworkSession::QuicInfoToValue() const {
+   base::DictValue dict;
+-  dict.Set("sessions", quic_session_pool_.QuicSessionPoolInfoToValue());
++  dict.Set("sessions", base::ListValue());
+   dict.Set("quic_enabled", IsQuicEnabled());
+ 
+   const QuicParams* quic_params = context_.quic_context->params();
+@@ -352,7 +339,6 @@ void HttpNetworkSession::CloseAllConnections(int net_error,
+         net_log_reason_utf8);
+   }
+   spdy_session_pool_.CloseCurrentSessions(static_cast<Error>(net_error));
+-  quic_session_pool_.CloseAllSessions(net_error, quic::QUIC_PEER_GOING_AWAY);
+ }
+ 
+ void HttpNetworkSession::CloseIdleConnections(const char* net_log_reason_utf8) {
+@@ -369,7 +355,7 @@ void HttpNetworkSession::SetTLS13EarlyDataEnabled(bool enabled) {
+ }
+ 
+ bool HttpNetworkSession::IsQuicEnabled() const {
+-  return params_.enable_quic;
++  return false;
+ }
+ 
+ void HttpNetworkSession::DisableQuic() {
+diff --git a/net/http/http_proxy_connect_job.cc b/net/http/http_proxy_connect_job.cc
+index d38d2c1825462121fc23fd26c2f0401245b3b8e1..02b64a262d1126e7d39c1d78b2b0bbb6514b7ed1 100644
+--- a/net/http/http_proxy_connect_job.cc
++++ b/net/http/http_proxy_connect_job.cc
+@@ -746,96 +746,15 @@ int HttpProxyConnectJob::DoSpdyProxyCreateStreamComplete(int result) {
+ }
+ 
+ int HttpProxyConnectJob::DoQuicProxyCreateSession() {
+-  DCHECK(params_->tunnel());
+-  DCHECK(!common_connect_job_params()->quic_supported_versions->empty());
+-  const SSLConfig& ssl_config = params_->quic_ssl_config().value();
+-
+-  // Reset the timer to just the length of time allowed for HttpProxy handshake
+-  // so that a fast QUIC connection plus a slow tunnel setup doesn't take longer
+-  // to timeout than it should.
+-  ResetTimer(kHttpProxyConnectJobTunnelTimeout);
+-
+-  next_state_ = STATE_QUIC_PROXY_CREATE_STREAM;
+-  const HostPortPair& proxy_server = params_->proxy_server().host_port_pair();
+-  quic_session_request_ = std::make_unique<QuicSessionRequest>(
+-      common_connect_job_params()->quic_session_pool);
+-
+-  // Select the default QUIC version for the session to the proxy, since there
+-  // is no DNS or Alt-Svc information to use.
+-  quic::ParsedQuicVersion quic_version = SupportedQuicVersionForProxying();
+-
+-  // The QuicSessionRequest will handle connecting to any proxies earlier in the
+-  // chain to this one, but expects a ProxyChain containing only QUIC proxies.
+-  ProxyChain quic_proxies =
+-      params_->proxy_chain().Prefix(params_->proxy_chain_index());
+-
+-  // The ConnectJobParamsFactory ensures that this prefix is all QUIC proxies.
+-  for (const ProxyServer& ps : quic_proxies.proxy_servers()) {
+-    CHECK(ps.is_quic());
+-  }
+-
+-  return quic_session_request_->Request(
+-      // TODO(crbug.com/40181080) Pass the destination directly once it's
+-      // converted to contain scheme.
+-      url::SchemeHostPort(url::kHttpsScheme, proxy_server.host(),
+-                          proxy_server.port()),
+-      quic_version, quic_proxies, params_->traffic_annotation(),
+-      http_user_agent_settings(), SessionUsage::kProxy, ssl_config.privacy_mode,
+-      kH2QuicTunnelPriority, socket_tag(), params_->network_anonymization_key(),
+-      params_->secure_dns_policy(),
+-      /*require_dns_https_alpn=*/false, ssl_config.GetCertVerifyFlags(),
+-      GURL("https://" + proxy_server.ToString()), params_->target_network(),
+-      net_log(), &quic_net_error_details_,
+-      MultiplexedSessionCreationInitiator::kUnknown,
+-      /*management_config=*/std::nullopt,
+-      /*failed_on_default_network_callback=*/CompletionOnceCallback(),
+-      base::BindOnce(&HttpProxyConnectJob::OnIOComplete,
+-                     base::Unretained(this)));
++  return ERR_NO_SUPPORTED_PROXIES;
+ }
+ 
+ int HttpProxyConnectJob::DoQuicProxyCreateStream(int result) {
+-  if (result < 0) {
+-    quic_session_request_.reset();
+-    return result;
+-  }
+-
+-  next_state_ = STATE_QUIC_PROXY_CREATE_STREAM_COMPLETE;
+-  quic_session_ = quic_session_request_->ReleaseSessionHandle();
+-  quic_session_request_.reset();
+-
+-  return quic_session_->RequestStream(
+-      false,
+-      base::BindOnce(&HttpProxyConnectJob::OnIOComplete,
+-                     base::Unretained(this)),
+-      params_->traffic_annotation());
++  return ERR_NO_SUPPORTED_PROXIES;
+ }
+ 
+ int HttpProxyConnectJob::DoQuicProxyCreateStreamComplete(int result) {
+-  if (result < 0) {
+-    // Tunnel setup does not retry `ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED`, and
+-    // proxy fallback does not recognize it, so report it as a closed
+-    // connection.
+-    if (result == ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
+-      return ERR_CONNECTION_CLOSED;
+-    }
+-    return result;
+-  }
+-
+-  next_state_ = STATE_HTTP_PROXY_CONNECT_COMPLETE;
+-  std::unique_ptr<QuicChromiumClientStream::Handle> quic_stream =
+-      quic_session_->ReleaseStream();
+-
+-  uint8_t urgency = ConvertRequestPriorityToQuicPriority(kH2QuicTunnelPriority);
+-  quic_stream->SetPriority(quic::QuicStreamPriority(
+-      quic::HttpStreamPriority{urgency, kDefaultPriorityIncremental}));
+-
+-  transport_socket_ = std::make_unique<QuicProxyClientSocket>(
+-      std::move(quic_stream), std::move(quic_session_), params_->proxy_chain(),
+-      params_->proxy_chain_index(), GetUserAgent(), params_->endpoint(),
+-      net_log(), http_auth_controller_,
+-      common_connect_job_params()->proxy_delegate);
+-  return transport_socket_->Connect(base::BindOnce(
+-      &HttpProxyConnectJob::OnIOComplete, base::Unretained(this)));
++  return ERR_NO_SUPPORTED_PROXIES;
+ }
+ 
+ int HttpProxyConnectJob::DoRestartWithAuth() {
+diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_job.cc
+index c2b4c20ea3b37e3e4c900343fede088ea617b311..45011cb64199dcc4c829ee7d6a8129d91f2fdc7e 100644
+--- a/net/http/http_stream_factory_job.cc
++++ b/net/http/http_stream_factory_job.cc
+@@ -1102,54 +1102,7 @@ int HttpStreamFactory::Job::DoInitConnectionComplete(int result) {
+   }
+ 
+   if (using_quic_) {
+-    if (result < 0) {
+-      return result;
+-    }
+-
+-    // Create a WebSocket handshake stream over the existing QUIC session using
+-    // Extended CONNECT.
+-    if (is_websocket_) {
+-      CHECK_EQ(job_type_, WS_OVER_H3);
+-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
+-          quic_request_.ReleaseSessionHandle();
+-      if (!session) {
+-        // QUIC session closed before stream could be created.
+-        return ERR_CONNECTION_CLOSED;
+-      }
+-      auto dns_aliases =
+-          session->GetDnsAliasesForSessionKey(quic_request_.session_key());
+-      // Use the existing CreateHttp3Stream helper which creates a
+-      // WebSocketHttp3HandshakeStream wrapping the QUIC session.
+-      websocket_stream_ =
+-          delegate_->websocket_handshake_stream_create_helper()
+-              ->CreateHttp3Stream(std::move(session), std::move(dns_aliases));
+-      next_state_ = STATE_CREATE_STREAM_COMPLETE;
+-      return OK;
+-    }
+-
+-    if (stream_type_ == HttpStreamRequest::BIDIRECTIONAL_STREAM) {
+-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
+-          quic_request_.ReleaseSessionHandle();
+-      if (!session) {
+-        // Quic session is closed before stream can be created.
+-        return ERR_CONNECTION_CLOSED;
+-      }
+-      bidirectional_stream_impl_ =
+-          std::make_unique<BidirectionalStreamQuicImpl>(std::move(session));
+-    } else {
+-      std::unique_ptr<QuicChromiumClientSession::Handle> session =
+-          quic_request_.ReleaseSessionHandle();
+-      if (!session) {
+-        // Quic session is closed before stream can be created.
+-        return ERR_CONNECTION_CLOSED;
+-      }
+-      auto dns_aliases =
+-          session->GetDnsAliasesForSessionKey(quic_request_.session_key());
+-      stream_ = std::make_unique<QuicHttpStream>(std::move(session),
+-                                                 std::move(dns_aliases));
+-    }
+-    next_state_ = STATE_CREATE_STREAM_COMPLETE;
+-    return OK;
++    return result < 0 ? result : ERR_QUIC_PROTOCOL_ERROR;
+   }
+ 
+   if (result < 0) {
+diff --git a/net/http/http_stream_pool_attempt_manager.cc b/net/http/http_stream_pool_attempt_manager.cc
+index efb5a714f24b9ff30233cfa17819dadad5085797..34e1e43c29921db5740a18da1dd0d6d9ee164737 100644
+--- a/net/http/http_stream_pool_attempt_manager.cc
++++ b/net/http/http_stream_pool_attempt_manager.cc
+@@ -1924,29 +1924,7 @@ void HttpStreamPool::AttemptManager::MaybeCreateSpdyStreamAndNotify(
+ void HttpStreamPool::AttemptManager::MaybeCreateQuicStreamAndNotify(
+     QuicChromiumClientSession* quic_session,
+     SessionSource session_source) {
+-  if (request_jobs_.empty()) {
+-    return;
+-  }
+-
+-  CHECK(availability_state_ == AvailabilityState::kAvailable);
+-  CHECK(quic_session);
+-
+-  base::flat_set<std::string> dns_aliases =
+-      quic_session->GetDnsAliasesForSessionKey(
+-          quic_session_alias_key().session_key());
+-
+-  std::vector<std::unique_ptr<QuicHttpStream>> streams(request_jobs_.size());
+-  std::ranges::generate(streams, [&] {
+-    return std::make_unique<QuicHttpStream>(
+-        quic_session->CreateHandle(stream_key().destination()), dns_aliases);
+-  });
+-
+-  while (!streams.empty()) {
+-    std::unique_ptr<QuicHttpStream> stream = std::move(streams.back());
+-    streams.pop_back();
+-    NotifyStreamReady(std::move(stream), NextProto::kProtoQUIC, session_source);
+-  }
+-  CHECK(request_jobs_.empty());
++  NOTREACHED();
+ }
+ 
+ void HttpStreamPool::AttemptManager::NotifyStreamReady(
+diff --git a/net/http/http_stream_pool_job_controller.cc b/net/http/http_stream_pool_job_controller.cc
+index fd118eb8547ae49c33e440f1d7a7365bfc842241..4b275921c6691044b3178df0beb8a81e2aec787e 100644
+--- a/net/http/http_stream_pool_job_controller.cc
++++ b/net/http/http_stream_pool_job_controller.cc
+@@ -596,16 +596,7 @@ HttpStreamPool::JobController::MaybeCreateStreamFromExistingQuicSessionInternal(
+     return nullptr;
+   }
+ 
+-  QuicChromiumClientSession* quic_session =
+-      quic_session_pool()->FindExistingSession(key.session_key(),
+-                                               key.destination());
+-  if (!quic_session) {
+-    return nullptr;
+-  }
+-
+-  return std::make_unique<QuicHttpStream>(
+-      quic_session->CreateHandle(key.destination()),
+-      quic_session->GetDnsAliasesForSessionKey(key.session_key()));
++  return nullptr;
+ }
+ 
+ bool HttpStreamPool::JobController::MaybeStartAlternativeJob() {
+diff --git a/net/http/http_stream_pool_quic_attempt.h b/net/http/http_stream_pool_quic_attempt.h
+index dfab8fc8fa4b14bf395debe9f2397586d9132418..8b57efbf367a8f1f5f0329e94d96a9e36fc172bd 100644
+--- a/net/http/http_stream_pool_quic_attempt.h
++++ b/net/http/http_stream_pool_quic_attempt.h
+@@ -31,17 +31,19 @@ class QuicSessionAliasKey;
+ class HttpStreamPool::QuicAttempt {
+  public:
+   // `manager` must outlive `this`.
+-  QuicAttempt(AttemptManager* manager, QuicEndpoint quic_endpoint);
++  // Never created, as WebView3 has no QUIC.
++  QuicAttempt(AttemptManager*, QuicEndpoint quic_endpoint)
++      : quic_endpoint_(std::move(quic_endpoint)) {}
+ 
+   QuicAttempt(const QuicAttempt&) = delete;
+   QuicAttempt& operator=(const QuicAttempt&) = delete;
+ 
+-  ~QuicAttempt();
++  ~QuicAttempt() = default;
+ 
+-  void Start();
++  void Start() {}
+ 
+   // Retrieves information on the current state of `this` as a base::Value.
+-  base::DictValue GetInfoAsValue() const;
++  base::DictValue GetInfoAsValue() const { return {}; }
+ 
+   base::TimeTicks start_time() const { return start_time_; }
+ 
+@@ -50,26 +52,9 @@ class HttpStreamPool::QuicAttempt {
+   bool is_slow() const { return is_slow_; }
+ 
+  private:
+-  const HttpStreamKey& stream_key() const;
+-  const QuicSessionAliasKey& quic_session_alias_key() const;
+-  QuicSessionPool* quic_session_pool();
+-
+-  void OnSessionAttemptSlow();
+-  void OnSessionAttemptComplete(int rv);
+-
+-  const raw_ptr<AttemptManager> manager_;
+   const QuicEndpoint quic_endpoint_;
+   const base::TimeTicks start_time_;
+-  const NetLogWithSource net_log_;
+-  const perfetto::Track track_;
+-  const perfetto::Flow flow_;
+-
+-  std::unique_ptr<QuicSessionAttemptRequest> request_;
+-  base::OneShotTimer slow_timer_;
+   bool is_slow_ = false;
+-  std::optional<int> result_;
+-
+-  base::WeakPtrFactory<QuicAttempt> weak_ptr_factory_{this};
+ };
+ 
+ }  // namespace net
+diff --git a/net/quic/quic_session_pool.h b/net/quic/quic_session_pool.h
+index 46ad494f6b16d298ede6f3bfd79868c4e74eea26..b9908d752ec14ad2b55afbbea1c84aaf8e3e80b9 100644
+--- a/net/quic/quic_session_pool.h
++++ b/net/quic/quic_session_pool.h
+@@ -153,1093 +153,60 @@ enum CreateSessionFailure {
+   CREATION_ERROR_MAX
+ };
+ 
+-// Encapsulates a pending request for a QuicChromiumClientSession.
+-// If the request is still pending when it is destroyed, it will
+-// cancel the request with the pool.
+-class NET_EXPORT_PRIVATE QuicSessionRequest {
++// WebView3 has no QUIC: a request fails at once and the pool is empty.
++class QuicSessionRequest {
+  public:
+-  explicit QuicSessionRequest(QuicSessionPool* pool);
+-
++  explicit QuicSessionRequest(QuicSessionPool*) {}
+   QuicSessionRequest(const QuicSessionRequest&) = delete;
+   QuicSessionRequest& operator=(const QuicSessionRequest&) = delete;
+ 
+-  ~QuicSessionRequest();
+-
+-  // `cert_verify_flags` is bitwise OR'd of CertVerifier::VerifyFlags and it is
+-  // passed to CertVerifier::Verify.
+-  // `destination` will be resolved and resulting IPEndPoint used to open a
+-  // quic::QuicConnection.  This can be different than
+-  // HostPortPair::FromURL(url).
+-  // When `session_usage` is `kDestination`, any DNS aliases found in host
+-  // resolution are stored in the `dns_aliases_by_session_key_` map.
+-  int Request(url::SchemeHostPort destination,
+-              quic::ParsedQuicVersion quic_version,
+-              const ProxyChain& proxy_chain,
+-              std::optional<NetworkTrafficAnnotationTag> proxy_annotation_tag,
+-              const HttpUserAgentSettings* http_user_agent_settings,
+-              SessionUsage session_usage,
+-              PrivacyMode privacy_mode,
+-              RequestPriority priority,
+-              const SocketTag& socket_tag,
+-              const NetworkAnonymizationKey& network_anonymization_key,
+-              SecureDnsPolicy secure_dns_policy,
+-              bool require_dns_https_alpn,
+-              int cert_verify_flags,
+-              const GURL& url,
+-              handles::NetworkHandle target_network,
+-              const NetLogWithSource& net_log,
+-              NetErrorDetails* net_error_details,
+-              MultiplexedSessionCreationInitiator session_creation_initiator,
+-              std::optional<ConnectionManagementConfig> management_config,
+-              CompletionOnceCallback failed_on_default_network_callback,
+-              CompletionOnceCallback callback);
+-
+-  // This function must be called after Request() returns ERR_IO_PENDING.
+-  // Returns true if Request() requires host resolution and it hasn't completed
+-  // yet. If true is returned, |callback| will run when host resolution
+-  // completes. It will be called with the result after host resolution during
+-  // the connection process. For example, if host resolution returns OK and then
+-  // crypto handshake returns ERR_IO_PENDING, then |callback| will run with
+-  // ERR_IO_PENDING.
+-  bool WaitForHostResolution(CompletionOnceCallback callback);
+-
+-  // This function must be called after Request() returns ERR_IO_PENDING.
+-  // Returns true if no QUIC session has been created yet. If true is returned,
+-  // `callback` will be run when the QUIC session has been created and will be
+-  // called with the result of OnCreateSessionComplete. For example, if session
+-  // creation returned OK but CryptoConnect returns ERR_IO_PENDING then
+-  // `callback` will be run with ERR_IO_PENDING.
+-  bool WaitForQuicSessionCreation(CompletionOnceCallback callback);
+-
+-  // May be called after Request() returns ERR_IO_PENDING.
+-  // `callback` runs at most once, with the error of a connection attempt that
+-  // failed after the job delivered every host resolution and session creation
+-  // notification it promised to this request, while the job keeps trying other
+-  // endpoints. Only `QuicSessionPool::AsyncDnsJob` reports such failures.
+-  void WaitForAttemptFailure(CompletionOnceCallback callback);
+-
+-  // QuicSessionPool::Jobs may notify associated requests at two points in the
+-  // connection process before completion: host resolution and session creation.
+-  // The `Expect` methods below inform the request whether it should expect
+-  // these notifications. After both, a job may also report attempt failures
+-  // through `OnAttemptFailure()`.
+-
+-  // Tells QuicSessionRequest that `QuicSessionPool::Job` will call
+-  // `OnHostResolutionComplete()` in the future. Must be called before
+-  // `WaitForHostResolution()`
+-  void ExpectOnHostResolution();
+-
+-  // Will be called by the associated `QuicSessionPool::Job` when host
+-  // resolution completes asynchronously after Request(), if
+-  // `ExpectOnHostResolution()` was called. This is called after the Job can
+-  // make no further progress, and includes the result of that progress, perhaps
+-  // `ERR_IO_PENDING`.
+-  void OnHostResolutionComplete(int rv,
+-                                base::TimeTicks dns_resolution_start_time,
+-                                base::TimeTicks dns_resolution_end_time);
+-
+-  // Tells QuicSessionRequest that `QuicSessionPool::Job` will call
+-  // `OnQuicSessionCreationComplete()` in the future. Must be called before
+-  // `WaitForQuicSessionCreation()`.
+-  void ExpectQuicSessionCreation();
+-
+-  // Will be called by the associated `QuicSessionPool::Job` when session
+-  // creation completes asynchronously after Request(), if
+-  // `ExpectQuicSessionCreation` was called.
+-  void OnQuicSessionCreationComplete(int rv);
+-
+-  // Called by the associated `QuicSessionPool::Job` when a connection attempt
+-  // fails after all notifications above were delivered, and the job keeps
+-  // trying other endpoints. See `WaitForAttemptFailure()`.
+-  void OnAttemptFailure(int rv);
+-
+-  void OnRequestComplete(int rv);
+-
+-  // Called when the original connection created on the default network for
+-  // |this| fails and a new connection has been created on the alternate
+-  // network.
+-  void OnConnectionFailedOnDefaultNetwork();
+-
+-  // Helper method that calls |pool_|'s GetTimeDelayForWaitingJob(). It
+-  // returns the amount of time waiting job should be delayed.
+-  base::TimeDelta GetTimeDelayForWaitingJob() const;
+-
+-  base::WeakPtr<QuicSessionRequest> GetWeakPtr();
+-
+-  // If host resolution is underway, changes the priority of the host resolver
+-  // request.
+-  void SetPriority(RequestPriority priority);
+-
+-  // Releases the handle to the QUIC session retrieved as a result of Request().
+-  std::unique_ptr<QuicChromiumClientSession::Handle> ReleaseSessionHandle();
+-
+-  // Sets |session_|.
+-  void SetSession(std::unique_ptr<QuicChromiumClientSession::Handle> session);
+-
+-  NetErrorDetails* net_error_details() { return net_error_details_; }
+-
+-  const QuicSessionKey& session_key() const { return session_key_; }
+-
+-  const NetLogWithSource& net_log() const { return net_log_; }
+-
+-  base::TimeTicks dns_resolution_start_time() const {
+-    return dns_resolution_start_time_;
+-  }
+-  base::TimeTicks dns_resolution_end_time() const {
+-    return dns_resolution_end_time_;
+-  }
+-
+-  // Set by `AsyncDnsJob` when a prior candidate attempt has already failed at
+-  // the time request expectations are configured, allowing
+-  // `HttpStreamFactory::Job::DoInitConnection()` to surface that failure to
+-  // `OnConnectionInitialized()` even when `Request()` returns `ERR_IO_PENDING`
+-  // for a subsequent candidate.
+-  void set_last_attempt_failure(int rv) { last_attempt_failure_ = rv; }
+-  std::optional<int> last_attempt_failure() const {
+-    return last_attempt_failure_;
++  template <typename... Args>
++  int Request(Args&&...) {
++    return ERR_QUIC_PROTOCOL_ERROR;
+   }
+-
+-  // Checks that the request is only added to, and removed from, a job once.
+-  // See https://crbug.com/404586727.
+-  void AddedToJob() {
+-    CHECK(!added_to_job_) << "Request was already added to a job once";
+-    added_to_job_ = true;
+-  }
+-
+-  // Checks that the request is only added to, and removed from, a job once.
+-  // See https://crbug.com/404586727.
+-  void RemovedFromJob() {
+-    CHECK(added_to_job_) << "Request was never added to a job";
+-    CHECK(!removed_from_job_) << "Request was already removed from a job";
+-    removed_from_job_ = true;
+-  }
+-
+- private:
+-  raw_ptr<QuicSessionPool> pool_;
+-  QuicSessionKey session_key_;
+-  NetLogWithSource net_log_;
+-  CompletionOnceCallback callback_;
+-  CompletionOnceCallback failed_on_default_network_callback_;
+-  raw_ptr<NetErrorDetails> net_error_details_;  // Unowned.
+-  std::unique_ptr<QuicChromiumClientSession::Handle> session_;
+-  bool added_to_job_ = false;
+-  bool removed_from_job_ = false;
+-
+-  base::TimeTicks dns_resolution_start_time_;
+-  base::TimeTicks dns_resolution_end_time_;
+-  std::optional<int> last_attempt_failure_;
+-
+-  // Set in Request(). If true, then OnHostResolutionComplete() is expected to
+-  // be called in the future.
+-  bool expect_on_host_resolution_ = false;
+-
+-  bool expect_on_quic_session_creation_ = false;
+-  // Callback passed to WaitForHostResolution().
+-  CompletionOnceCallback host_resolution_callback_;
+-
+-  CompletionOnceCallback create_session_callback_;
+-
+-  // Callback passed to WaitForAttemptFailure().
+-  CompletionOnceCallback attempt_failure_callback_;
+-
+-  base::WeakPtrFactory<QuicSessionRequest> weak_factory_{this};
++  bool WaitForHostResolution(CompletionOnceCallback) { return false; }
++  bool WaitForQuicSessionCreation(CompletionOnceCallback) { return false; }
++  void WaitForAttemptFailure(CompletionOnceCallback) {}
++  base::TimeDelta GetTimeDelayForWaitingJob() const { return {}; }
++  base::TimeTicks dns_resolution_start_time() const { return {}; }
++  base::TimeTicks dns_resolution_end_time() const { return {}; }
++  std::optional<int> last_attempt_failure() const { return std::nullopt; }
+ };
+ 
+-// Manages a pool of QuicChromiumClientSessions.
+-class NET_EXPORT_PRIVATE QuicSessionPool
+-    : public NetworkChangeNotifier::IPAddressObserver,
+-      public NetworkChangeNotifier::NetworkObserver,
+-      public CertDatabase::Observer,
+-      public CertVerifier::Observer,
+-      public SSLConfigService::Observer {
++class QuicSessionPool {
+  public:
+-  // These values are persisted to logs. Entries should not be renumbered and
+-  // numeric values should never be reused.
+-  // LINT.IfChange(QuicStartupLocalAddressCheck)
+-  enum class StartupLocalAddressCheck {
+-    kNoPersistedAddress = 0,
+-    kMatch = 1,
+-    kMismatch = 2,
+-    kMaxValue = kMismatch,
+-  };
+-  // LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:QuicStartupLocalAddressCheck)
+-
+-  QuicSessionPool(
+-      NetLog* net_log,
+-      HostResolver* host_resolver,
+-      SSLConfigService* ssl_config_service,
+-      ClientSocketFactory* client_socket_factory,
+-      HttpServerProperties* http_server_properties,
+-      CertVerifier* cert_verifier,
+-      TransportSecurityState* transport_security_state,
+-      ProxyDelegate* proxy_delegate,
+-      SCTAuditingDelegate* sct_auditing_delegate,
+-      SocketPerformanceWatcherFactory* socket_performance_watcher_factory,
+-      QuicCryptoClientStreamFactory* quic_crypto_client_stream_factory,
+-      NetworkQualityEstimator* network_quality_estimator,
+-      QuicContext* context);
+-
++  QuicSessionPool() = default;
+   QuicSessionPool(const QuicSessionPool&) = delete;
+   QuicSessionPool& operator=(const QuicSessionPool&) = delete;
+ 
+-  ~QuicSessionPool() override;
+-
+-  // Returns true if there is an existing session for |session_key| or if the
+-  // request can be pooled to an existing session to the IP address of
+-  // |destination|.
+-  bool CanUseExistingSession(const QuicSessionKey& session_key,
+-                             const url::SchemeHostPort& destination) const;
+-
+-  // Returns true if there is an existing session that also advertises
+-  // Extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL). If true and
+-  // `quic_version` is non-null, writes the negotiated version to it.
++  bool CanUseExistingSession(const QuicSessionKey&,
++                             const url::SchemeHostPort&) const {
++    return false;
++  }
+   bool CanUseExistingSessionForWebSocket(
+-      const QuicSessionKey& session_key,
+-      const url::SchemeHostPort& destination,
+-      quic::ParsedQuicVersion* quic_version = nullptr) const;
+-
+-  // Returns a session for `session_key` or if the request can be pooled to an
+-  // existing session to the IP address of `destination`.
++      const QuicSessionKey&,
++      const url::SchemeHostPort&,
++      quic::ParsedQuicVersion* = nullptr) const {
++    return false;
++  }
+   QuicChromiumClientSession* FindExistingSession(
+-      const QuicSessionKey& session_key,
+-      const url::SchemeHostPort& destination) const;
+-
+-  // Returns a session when an existing session can be used for `destination`
+-  // that is resolved with `service_endpoint`. When `log_negative_result` is
+-  // false, a miss is not recorded in metrics.
+-  QuicChromiumClientSession* HasMatchingIpSessionForServiceEndpoint(
+-      const QuicSessionAliasKey& session_alias_key,
+-      const ServiceEndpoint& service_endpoint,
+-      const base::flat_set<std::string>& dns_aliases,
+-      bool use_dns_aliases,
+-      bool log_negative_result);
+-
+-  // Requests a QuicChromiumClientSession to |host_port_pair|, a handle for
+-  // which will be owned by |request|.
+-  // If a matching session already exists, this method will return OK.  If no
+-  // matching session exists, this will return ERR_IO_PENDING and will invoke
+-  // OnRequestComplete asynchronously.
+-  // When |use_dns_aliases| is true, any DNS aliases found in host resolution
+-  // are stored in the |dns_aliases_by_session_key_| map. |use_dns_aliases|
+-  // should be false in the case of a proxy.
+-  // When the `proxy_chain` in the session key is not direct,
+-  // `proxy_annotation_tag` must be set.
+-  // This method is virtual to facilitate mocking for tests.
+-  virtual int RequestSession(
+-      const QuicSessionKey& session_key,
+-      url::SchemeHostPort destination,
+-      quic::ParsedQuicVersion quic_version,
+-      std::optional<NetworkTrafficAnnotationTag> proxy_annotation_tag,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      std::optional<ConnectionManagementConfig> management_config,
+-      const HttpUserAgentSettings* http_user_agent_settings,
+-      RequestPriority priority,
+-      bool use_dns_aliases,
+-      int cert_verify_flags,
+-      const GURL& url,
+-      const NetLogWithSource& net_log,
+-      QuicSessionRequest* request);
+-
+-  // Creates a session attempt for `session_key` with `quic_endpoint`. There
+-  // should be no matching session for `session_key`. This doesn't support
+-  // proxies.
+-  // *NOTE*: This method must not be used simultaneously with
+-  //         QuicSessionRequest for the same `session_key`.
+-  std::unique_ptr<QuicSessionAttempt> CreateSessionAttempt(
+-      QuicSessionAttempt::Delegate* delegate,
+-      const QuicSessionKey& session_key,
+-      QuicEndpoint quic_endpoint,
+-      int cert_verify_flags,
+-      base::TimeTicks dns_resolution_start_time,
+-      base::TimeTicks dns_resolution_end_time,
+-      std::optional<ResolutionDetails> dns_resolution_details,
+-      bool use_dns_aliases,
+-      base::flat_set<std::string> dns_aliases,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      std::optional<ConnectionManagementConfig> connection_management_config,
+-      bool is_stale = false);
+-
+-  // Called by a session when it is going away and no more streams should be
+-  // created on it.
+-  void OnSessionGoingAway(QuicChromiumClientSession* session);
+-
+-  // Called by a session after it shuts down.
+-  void OnSessionClosed(QuicChromiumClientSession* session);
+-
+-  // Called by a session when it blackholes after the handshake is confirmed.
+-  void OnBlackholeAfterHandshakeConfirmed(QuicChromiumClientSession* session);
+-
+-  // Cancels a pending request. Does nothing if the request is not active.
+-  // This method is virtual to facilitate mocking for tests.
+-  virtual void CancelRequest(QuicSessionRequest* request);
+-
+-  // Sets priority of a request.
+-  void SetRequestPriority(QuicSessionRequest* request,
+-                          RequestPriority priority);
+-
+-  // Closes all current sessions with specified network, QUIC error codes.
+-  // It sends connection close packet when closing connections.
+-  void CloseAllSessions(int error, quic::QuicErrorCode quic_error);
+-
+-  base::Value QuicSessionPoolInfoToValue() const;
+-
+-  // Delete cached state objects in |crypto_config_|. If |origin_filter| is not
+-  // null, only objects on matching origins will be deleted.
+-  void ClearCachedStatesInCryptoConfig(
+-      const base::RepeatingCallback<bool(const GURL&)>& origin_filter);
+-
+-  using ConnectAndConfigureCallback =
+-      base::OnceCallback<void(int rv,
+-                              std::optional<QuicSocketConfigStep> error_step)>;
+-
+-  // Helper method that connects a DatagramClientSocket. Socket is
+-  // bound to the default network if the |network| param is
+-  // handles::kInvalidNetworkHandle. This method calls
+-  // DatagramClientSocket::ConnectAsync and always completes asynchronously,
+-  // implicitly returning ERR_IO_PENDING.
+-  void ConnectAndConfigureSocket(ConnectAndConfigureCallback callback,
+-                                 DatagramClientSocket* socket,
+-                                 IPEndPoint addr,
+-                                 handles::NetworkHandle network,
+-                                 const SocketTag& socket_tag,
+-                                 bool is_startup_check_socket = false);
+-
+-  // Helper method that configures a DatagramClientSocket once
+-  // DatagramClientSocket::ConnectAsync completes. Posts a task to run
+-  // `callback` with a net_error code and optional error step.
+-  // This method is virtual to facilitate mocking for tests.
+-  virtual void FinishConnectAndConfigureSocket(
+-      ConnectAndConfigureCallback callback,
+-      DatagramClientSocket* socket,
+-      const SocketTag& socket_tag,
+-      bool is_startup_check_socket,
+-      int rv);
+-
+-  void OnFinishConnectAndConfigureSocketError(
+-      ConnectAndConfigureCallback callback,
+-      QuicSocketConfigStep step,
+-      int rv);
+-
+-  void DoConnectAndConfigureCallback(
+-      ConnectAndConfigureCallback callback,
+-      int rv,
+-      std::optional<QuicSocketConfigStep> error_step);
+-
+-  // Helper method that configures a DatagramClientSocket. Socket is
+-  // bound to the default network if the |network| param is
+-  // handles::kInvalidNetworkHandle. This method calls
+-  // DatagramClientSocket::Connect and completes synchronously. Returns
+-  // net_error code.
+-  // TODO(liza): Remove this once QuicSessionPool::Job calls
+-  // ConnectAndConfigureSocket.
+-  int ConfigureSocket(DatagramClientSocket* socket,
+-                      IPEndPoint addr,
+-                      handles::NetworkHandle network,
+-                      const SocketTag& socket_tag,
+-                      bool is_startup_check_socket = false);
+-
+-  // Finds an alternative to |old_network| from the platform's list of connected
+-  // networks. Returns handles::kInvalidNetworkHandle if no
+-  // alternative is found.
+-  handles::NetworkHandle FindAlternateNetwork(
+-      handles::NetworkHandle old_network);
+-
+-  // Creates a datagram socket. |source| is the NetLogSource for the entity
+-  // trying to create the socket, if it has one.
+-  std::unique_ptr<DatagramClientSocket> CreateSocket(
+-      handles::NetworkHandle target_network,
+-      NetLog* net_log,
+-      const NetLogSource& source);
+-
+-  // NetworkChangeNotifier::IPAddressObserver methods:
+-
+-  // Until the servers support roaming, close all connections when the local
+-  // IP address changes.
+-  void OnIPAddressChanged(
+-      NetworkChangeNotifier::IPAddressChangeType change_type) override;
+-
+-  // NetworkChangeNotifier::NetworkObserver methods:
+-  void OnNetworkConnected(handles::NetworkHandle network) override;
+-  void OnNetworkDisconnected(handles::NetworkHandle network) override;
+-  void OnNetworkSoonToDisconnect(handles::NetworkHandle network) override;
+-  void OnNetworkMadeDefault(handles::NetworkHandle network) override;
+-
+-  // CertDatabase::Observer methods:
+-
+-  // We close all sessions when certificate database is changed.
+-  void OnTrustStoreChanged() override;
+-
+-  // CertVerifier::Observer:
+-  // We close all sessions when certificate verifier settings have changed.
+-  void OnCertVerifierChanged() override;
+-
+-  // SSLConfigService::Observer:
+-  // We close all sessions when the SSL configuration changes, and drop cached
+-  // QuicCryptoClientConfigs from the MRU cache.
+-  void OnSSLContextConfigChanged() override;
+-
+-  bool has_quic_ever_worked_on_current_network() const {
+-    return has_quic_ever_worked_on_current_network_;
++      const QuicSessionKey&,
++      const url::SchemeHostPort&) const {
++    return nullptr;
+   }
+-
+-  bool allow_server_migration() const { return params_.allow_server_migration; }
+-
+-  // Returns true is gQUIC 0-RTT is disabled from quic_context.
+-  bool gquic_zero_rtt_disabled() const {
+-    return params_.disable_gquic_zero_rtt;
++  template <typename... Args>
++  QuicChromiumClientSession* HasMatchingIpSessionForServiceEndpoint(Args&&...) {
++    return nullptr;
+   }
+-
+-  void set_has_quic_ever_worked_on_current_network(
+-      bool has_quic_ever_worked_on_current_network);
+-
+-  bool emulated_connect_for_quic() const { return emulated_connect_for_quic_; }
+-
+-  uint64_t ip_address_change_count() const { return ip_address_change_count_; }
+-
+-  bool has_local_address() const { return !(local_address_ == IPEndPoint()); }
+-
+-  void OnDatagramReceived(const quic::QuicSocketAddress& local_address);
+-
+-  // It returns the amount of time waiting job should be delayed.
+-  base::TimeDelta GetTimeDelayForWaitingJob(const QuicSessionKey& session_key);
+-
+-  QuicChromiumConnectionHelper* helper() { return helper_.get(); }
+-
+-  quic::QuicAlarmFactory* alarm_factory() { return alarm_factory_.get(); }
+-
+-  handles::NetworkHandle default_network() const { return default_network_; }
+-
+-  // Returns the stored DNS aliases for the session key.
+-  const base::flat_set<std::string>& GetDnsAliasesForSessionKey(
+-      const QuicSessionKey& key) const;
+-
+-  size_t CountActiveSessions() { return active_sessions_.size(); }
+-
+-  // Inject a QUIC session for testing various edge cases.
+-  void ActivateSessionForTesting(
+-      std::unique_ptr<QuicChromiumClientSession> new_session);
+-
+-  void DeactivateSessionForTesting(QuicChromiumClientSession* session);
+-
+-  // Set a time delay for waiting job for testing.
+-  void SetTimeDelayForWaitingJobForTesting(base::TimeDelta delay);
+-
+-  // Returns the QUIC version that would be used with an endpoint associated
+-  // with `metadata`, or `quic::ParsedQuicVersion::Unsupported()` if the
+-  // endpoint cannot be used with QUIC.
+-  quic::ParsedQuicVersion SelectQuicVersion(
+-      const quic::ParsedQuicVersion& known_quic_version,
+-      const ConnectionEndpointMetadata& metadata,
+-      bool svcb_optional) const;
+-
+-  bool IsHappyEyeballsV3Enabled() const {
+-    return host_resolver_->IsHappyEyeballsV3Enabled();
++  template <typename... Args>
++  quic::ParsedQuicVersion SelectQuicVersion(Args&&...) const {
++    return quic::ParsedQuicVersion::Unsupported();
+   }
+-
+-  QuicSessionAttemptManager* session_attempt_manager() {
+-    return session_attempt_manager_.get();
++  base::TimeDelta GetTimeDelayForWaitingJob(const QuicSessionKey&) {
++    return {};
+   }
+-
+-  struct QuicCryptoClientConfigKey;
+-
+- private:
+-  class Job;
+-  class AsyncDnsJob;
+-  class DirectJob;
+-  class EndpointConnector;
+-  class ProxyJob;
+-  class QuicCryptoClientConfigOwner;
+-  class CryptoClientConfigHandle;
+-  friend class QuicSessionAttempt;
+-  friend class QuicSessionAttemptManager;
+-  friend class MockQuicSessionPool;
+-  friend class test::QuicSessionPoolPeer;
+-
+-  using SessionMap =
+-      std::map<QuicSessionKey,
+-               raw_ptr<QuicChromiumClientSession, DanglingUntriaged>>;
+-  using SessionIdSet = std::set<std::unique_ptr<QuicChromiumClientSession>,
+-                                base::UniquePtrComparator>;
+-  using WeakSessionList = std::vector<base::WeakPtr<QuicChromiumClientSession>>;
+-  using AliasSet = std::set<QuicSessionAliasKey>;
+-  using SessionAliasMap = std::map<QuicChromiumClientSession*, AliasSet>;
+-  using SessionSet =
+-      std::set<raw_ptr<QuicChromiumClientSession, DanglingUntriaged>>;
+-  using IPAliasMap = std::map<IPEndPoint, SessionSet>;
+-  using SessionPeerIPMap = std::map<QuicChromiumClientSession*, IPEndPoint>;
+-  using JobMap = std::map<QuicSessionKey, std::unique_ptr<Job>>;
+-  using DnsAliasesBySessionKeyMap =
+-      std::map<QuicSessionKey, base::flat_set<std::string>>;
+-  using QuicCryptoClientConfigMap =
+-      std::map<QuicCryptoClientConfigKey,
+-               std::unique_ptr<QuicCryptoClientConfigOwner>>;
+-  using SSLContextConfigGeneration =
+-      base::IdTypeU64<class SSLContextConfigGenerationTag>;
+-
+-  // Records whether an active session already exists for a given IP address
+-  // during connection.
+-  static void LogConnectionIpPooling(bool pooled);
+-
+-  QuicChromiumClientSession* HasMatchingIpSession(
+-      const QuicSessionAliasKey& key,
+-      const std::vector<IPEndPoint>& ip_endpoints,
+-      const base::flat_set<std::string>& aliases,
+-      bool use_dns_aliases,
+-      bool log_negative_result = true);
+-  // Returns true if IP matching can be waived when trying to send requests to
+-  // |destination| on |session|.
+-  bool CanWaiveIpMatching(const url::SchemeHostPort& destination,
+-                          QuicChromiumClientSession* session) const;
+-  void OnJobComplete(Job* job,
+-                     std::optional<base::TimeTicks> proxy_connect_start_time,
+-                     int rv);
+-  // Returns whether the exact session is currently active under any key.
+-  bool IsSessionActive(const QuicChromiumClientSession* session) const;
+-  bool HasActiveSession(const QuicSessionKey& session_key) const;
+-  bool HasActiveJob(const QuicSessionKey& session_key) const;
+-
+-  QuicConnectionReuseDetails DetermineQuicConnectionReuseDetails(
+-      const QuicSessionKey& session_key) const;
+-
+-  // Methods to notify the ConnectionChangeObserver about connection changing
+-  // events. `NotifyOnNetworkEvent` will notify all of the notifiers on network
+-  // change events, since it affects all the connections. Otherwise, the events
+-  // are specific to each connection.
+-  void NotifyOnNetworkEvent(net::NetworkChangeEvent event);
+-  void NotifyOnSessionClosed(const QuicSessionKey& session_key,
+-                             bool used) const;
+-  void NotifyOnConnectionFailure(const QuicSessionKey& session_key) const;
+-
+-  // Returns whether we have an existing session to the same server id as
+-  // `session_key`. This is used to determine whether we have an existing
+-  // session to the host but with different `QuicSessionKey`.
+-  std::optional<QuicSessionKey> GetActiveSessionToServerId(
+-      const QuicSessionKey& session_key) const;
+-
+-  // Returns whether we have an active job to the same server id as
+-  // `session_key`. This is used to determine whether we have an in-flight
+-  // attempt to the host but with different `QuicSessionKey`
+-  std::optional<QuicSessionKey> GetActiveJobToServerId(
+-      const QuicSessionKey& session_key) const;
+-
+-  int CreateSessionSync(
+-      QuicSessionAliasKey key,
+-      quic::ParsedQuicVersion quic_version,
+-      int cert_verify_flags,
+-      bool require_confirmation,
+-      IPEndPoint peer_address,
+-      ConnectionEndpointMetadata metadata,
+-      base::TimeTicks dns_resolution_start_time,
+-      base::TimeTicks dns_resolution_end_time,
+-      std::optional<ResolutionDetails> resolution_details,
+-      const NetLogWithSource& net_log,
+-      raw_ptr<QuicChromiumClientSession>* session,
+-      handles::NetworkHandle* network,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      QuicConnectionReuseDetails quic_connection_reuse_details,
+-      std::optional<ConnectionManagementConfig> connection_management_config =
+-          std::nullopt);
+-  // Note: QUIC session create methods that complete asynchronously, we can't
+-  // pass raw pointers as parameters because we can't guarantee that these raw
+-  // pointers outlive `this` since we use nested callbacks in these methods. See
+-  // the commit description of crrev.com/c/5858326.
+-  using CreateSessionCallback = base::OnceCallback<void(
+-      base::expected<QuicSessionAttempt::CreateSessionResult, int>)>;
+-  int CreateSessionAsync(
+-      CreateSessionCallback callback,
+-      QuicSessionAliasKey key,
+-      quic::ParsedQuicVersion quic_version,
+-      int cert_verify_flags,
+-      bool require_confirmation,
+-      IPEndPoint peer_address,
+-      ConnectionEndpointMetadata metadata,
+-      base::TimeTicks dns_resolution_start_time,
+-      base::TimeTicks dns_resolution_end_time,
+-      std::optional<ResolutionDetails> resolution_details,
+-      const NetLogWithSource& net_log,
+-      handles::NetworkHandle network,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      QuicConnectionReuseDetails quic_connection_reuse_details,
+-      std::optional<ConnectionManagementConfig> connection_management_config =
+-          std::nullopt);
+-  // TODO(crbug.com/518753285): Proxied connections do not currently support
+-  // connection migration. This means that this is never called with
+-  // `network` != handles::kInvalidNetworkHandle. Drop the `network` parameter
+-  // and revisit this choice once connection migration is supported for proxied
+-  // connections.
+-  int CreateSessionOnProxyStream(
+-      CreateSessionCallback callback,
+-      QuicSessionAliasKey key,
+-      quic::ParsedQuicVersion quic_version,
+-      int cert_verify_flags,
+-      bool require_confirmation,
+-      IPEndPoint local_address,
+-      IPEndPoint proxy_peer_address,
+-      std::unique_ptr<QuicChromiumClientStream::Handle> proxy_stream,
+-      std::string user_agent,
+-      const NetLogWithSource& net_log,
+-      handles::NetworkHandle network,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      QuicConnectionReuseDetails quic_connection_reuse_details);
+-  void FinishCreateSession(
+-      CreateSessionCallback callback,
+-      QuicSessionAliasKey key,
+-      quic::ParsedQuicVersion quic_version,
+-      int cert_verify_flags,
+-      bool require_confirmation,
+-      IPEndPoint peer_address,
+-      ConnectionEndpointMetadata metadata,
+-      base::TimeTicks dns_resolution_start_time,
+-      base::TimeTicks dns_resolution_end_time,
+-      std::optional<ResolutionDetails> resolution_details,
+-      quic::QuicPacketLength session_max_packet_length,
+-      const NetLogWithSource& net_log,
+-      handles::NetworkHandle network,
+-      std::unique_ptr<DatagramClientSocket> socket,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      QuicConnectionReuseDetails quic_connection_reuse_details,
+-      std::optional<ConnectionManagementConfig> connection_management_config,
+-      uint64_t ip_address_change_count,
+-      int rv);
+-  // TODO(crbug.com/518753285): Stop accepting a `network` parameter. Instead,
+-  // rely on socket being already bound to the correct network.
+-  base::expected<QuicSessionAttempt::CreateSessionResult, int>
+-  CreateSessionHelper(
+-      QuicSessionAliasKey key,
+-      quic::ParsedQuicVersion quic_version,
+-      int cert_verify_flags,
+-      bool require_confirmation,
+-      IPEndPoint peer_address,
+-      ConnectionEndpointMetadata metadata,
+-      base::TimeTicks dns_resolution_start_time,
+-      base::TimeTicks dns_resolution_end_time,
+-      std::optional<ResolutionDetails> resolution_details,
+-      quic::QuicPacketLength session_max_packet_length,
+-      const NetLogWithSource& net_log,
+-      handles::NetworkHandle network,
+-      std::unique_ptr<DatagramClientSocket> socket,
+-      MultiplexedSessionCreationInitiator session_creation_initiator,
+-      QuicConnectionReuseDetails quic_connection_reuse_details,
+-      std::optional<ConnectionManagementConfig> connection_management_config);
+-
+-  // Called when the Job for the given key has created and confirmed a session.
+-  void ActivateSession(const QuicSessionAliasKey& key,
+-                       QuicChromiumClientSession* session,
+-                       base::flat_set<std::string> dns_aliases);
+-
+-  // Notifies active jobs that a session was activated for `peer_address` so
+-  // matching in-flight jobs can pool to it and cancel redundant attempts.
+-  void NotifyActiveJobsOfSessionActivation(const IPEndPoint& peer_address);
+-
+-  // Go away all active sessions. May disable session's connectivity monitoring
+-  // based on the |reason|.
+-  void MarkAllActiveSessionsGoingAway(AllActiveSessionsGoingAwayReason reason);
+-
+-  void ConfigureInitialRttEstimate(
+-      const quic::QuicServerId& server_id,
+-      const NetworkAnonymizationKey& network_anonymization_key,
+-      const ProxyChain& proxy_chain,
+-      quic::QuicConfig* config);
+-
+-  // Returns |srtt| in micro seconds from ServerNetworkStats. Returns 0 if there
+-  // is no |http_server_properties_| or if |http_server_properties_| doesn't
+-  // have ServerNetworkStats for the given |server_id|.
+-  int64_t GetServerNetworkStatsSmoothedRttInMicroseconds(
+-      const quic::QuicServerId& server_id,
+-      const NetworkAnonymizationKey& network_anonymization_key,
+-      const ProxyChain& proxy_chain) const;
+-
+-  // Returns |srtt| from ServerNetworkStats. Returns null if there
+-  // is no |http_server_properties_| or if |http_server_properties_| doesn't
+-  // have ServerNetworkStats for the given |server_id|.
+-  const base::TimeDelta* GetServerNetworkStatsSmoothedRtt(
+-      const quic::QuicServerId& server_id,
+-      const NetworkAnonymizationKey& network_anonymization_key,
+-      const ProxyChain& proxy_chain) const;
+-
+-  // Returns the smoothed RTT for the given |server_id|,
+-  // |network_anonymization_key|, and |proxy_chain| from ServerNetworkStats, or
+-  // from NetworkQualityEstimator if not available. Returns nullopt if neither
+-  // are available.
+-  std::optional<base::TimeDelta> GetSmoothedRtt(
+-      const quic::QuicServerId& server_id,
+-      const NetworkAnonymizationKey& network_anonymization_key,
+-      const ProxyChain& proxy_chain) const;
+-
+-  // Helper methods.
+-  bool WasQuicRecentlyBroken(const QuicSessionKey& session_key) const;
+-
+-  // Helper method to initialize the following migration options and check
+-  // pre-requisites:
+-  // - |params_.migrate_sessions_on_network_change_v2|
+-  // - |params_.migrate_sessions_early_v2|
+-  // - |params_.migrate_idle_sessions|
+-  // - |params_.retry_on_alternate_network_before_handshake|
+-  // If pre-requisites are not met, turn off the corresponding options.
+-  void InitializeMigrationOptions();
+-
+-  // Initializes the cached state associated with |server_id| in
+-  // |crypto_config_| with the information in |server_info|.
+-  void InitializeCachedStateInCryptoConfig(
+-      const CryptoClientConfigHandle& crypto_config_handle,
+-      const quic::QuicServerId& server_id,
+-      const std::unique_ptr<QuicServerInfo>& server_info);
+-
+-  void ProcessGoingAwaySession(QuicChromiumClientSession* session,
+-                               const quic::QuicServerId& server_id,
+-                               bool was_session_active);
+-
+-  // Insert the session to `active_sessions_`, and insert the given alias `key`
+-  // in the AliasSet for the given `session` in the map `session_aliases_`, and
+-  // add the given `dns_aliases` for `key.session_key()` in
+-  // `dns_aliases_by_session_key_`.
+-  void ActivateAndMapSessionToAliasKey(QuicChromiumClientSession* session,
+-                                       QuicSessionAliasKey key,
+-                                       base::flat_set<std::string> dns_aliases);
+-
+-  // For all alias keys for `session` in `session_aliases_`, erase the
+-  // corresponding DNS aliases in `dns_aliases_by_session_key_`. Then erase
+-  // `session` from `session_aliases_`.
+-  void UnmapSessionFromSessionAliases(QuicChromiumClientSession* session);
+-
+-  // Creates a CreateCryptoConfigHandle for the specified
+-  // NetworkAnonymizationKey. If there's already a corresponding entry in
+-  // |active_crypto_config_map_|, reuses it. If there's a corresponding entry in
+-  // |recent_crypto_config_map_|, promotes it to |active_crypto_config_map_| and
+-  // then reuses it. Otherwise, creates a new entry in
+-  // |active_crypto_config_map_|.
+-  std::unique_ptr<CryptoClientConfigHandle> CreateCryptoConfigHandle(
+-      QuicCryptoClientConfigKey key);
+-
+-  // Salled when the indicated member of |active_crypto_config_map_| has no
+-  // outstanding references. The QuicCryptoClientConfigOwner is then moved to
+-  // |recent_crypto_config_map_|, an MRU cache.
+-  void OnAllCryptoClientRefReleased(
+-      QuicCryptoClientConfigMap::iterator& map_iterator);
+-
+-  // Called when a network change happens.
+-  // Collect platform notification metrics, and if the change affects the
+-  // original default network interface, collect connectivity degradation
+-  // metrics from |connectivity_monitor_| and add to histograms.
+-  void CollectDataOnPlatformNotification(
+-      enum QuicPlatformNotification notification,
+-      handles::NetworkHandle affected_network) const;
+-
+-  // Returns a copy of the current sessions as a list of WeakPtrs.
+-  WeakSessionList GetCurrentSessions() const;
+-
+-  // Completes the QuicCryptoClientConfigKey by removing the
+-  // NetworkAnonymizationKey if not applicable, and filling in the current
+-  // SSLContextConfigGeneration.
+-  void NormalizeCryptoConfigKey(QuicCryptoClientConfigKey& key) const;
+-
+-  std::unique_ptr<QuicCryptoClientConfigHandle> GetCryptoConfigForTesting(
+-      QuicCryptoClientConfigKey key);
+-
+-  bool CryptoConfigCacheIsEmptyForTesting(const quic::QuicServerId& server_id,
+-                                          QuicCryptoClientConfigKey key);
+-
+-  bool CryptoConfigSessionCacheIsEmptyForTesting(QuicCryptoClientConfigKey key);
+-
+-  const quic::ParsedQuicVersionVector& supported_versions() const {
+-    return params_.supported_versions;
+-  }
+-
+-  void CheckQuicSessionKeyMismatch(const QuicSessionKey& session_key,
+-                                   url::SchemeHostPort destination) const;
+-
+-  bool IsForDefaultNetwork(handles::NetworkHandle target_network,
+-                           handles::NetworkHandle network) const;
+-
+-  void CheckPersistedSupportsQuic(DatagramClientSocket* socket,
+-                                  bool is_startup_check_socket);
+-
+-  bool ConfigureEmulatedConnectIfEnabled(DatagramClientSocket* socket,
+-                                         handles::NetworkHandle target_network,
+-                                         handles::NetworkHandle network);
+-
+-  // Whether QUIC is known to have ever worked on current network. This is true
+-  // when QUIC is expected to work in general, rather than whether QUIC was
+-  // broken / recently broken when used with a particular server. That
+-  // information is stored in the broken alternative service map in
+-  // HttpServerProperties.
+-  bool has_quic_ever_worked_on_current_network_ = false;
+-
+-  NetLogWithSource net_log_;
+-  const raw_ptr<HostResolver> host_resolver_;
+-  const raw_ptr<ClientSocketFactory> client_socket_factory_;
+-  const raw_ptr<HttpServerProperties> http_server_properties_;
+-  const raw_ptr<NetworkQualityEstimator> network_quality_estimator_;
+-  const raw_ptr<CertVerifier> cert_verifier_;
+-  const raw_ptr<TransportSecurityState> transport_security_state_;
+-  const raw_ptr<ProxyDelegate> proxy_delegate_;
+-  const raw_ptr<SCTAuditingDelegate> sct_auditing_delegate_;
+-  const raw_ptr<QuicCryptoClientStreamFactory>
+-      quic_crypto_client_stream_factory_;
+-  const raw_ptr<quic::QuicRandom> random_generator_;  // Unowned.
+-  const raw_ptr<const quic::QuicClock> clock_;        // Unowned.
+-  QuicParams params_;
+-  QuicClockSkewDetector clock_skew_detector_;
+-
+-  // Factory which is used to create socket performance watcher. A new watcher
+-  // is created for every QUIC connection.
+-  // |socket_performance_watcher_factory_| may be null.
+-  const raw_ptr<SocketPerformanceWatcherFactory>
+-      socket_performance_watcher_factory_;
+-
+-  // The helper used for all connections.
+-  std::unique_ptr<QuicChromiumConnectionHelper> helper_;
+-
+-  // The alarm factory used for all connections.
+-  std::unique_ptr<quic::QuicAlarmFactory> alarm_factory_;
+-
+-  // Contains owning pointers to all sessions that currently exist.
+-  SessionIdSet all_sessions_;
+-  // Contains non-owning pointers to currently active session
+-  // (not going away session, once they're implemented).
+-  SessionMap active_sessions_;
+-  // Map from session to set of aliases that this session is known by.
+-  SessionAliasMap session_aliases_;
+-  // Map from IP address to sessions which are connected to this address.
+-  IPAliasMap ip_aliases_;
+-  // Map from session to its original peer IP address.
+-  SessionPeerIPMap session_peer_ip_;
+-
+-  // Origins which have gone away recently.
+-  AliasSet gone_away_aliases_;
+-
+-  // A map of DNS alias vectors by session keys.
+-  DnsAliasesBySessionKeyMap dns_aliases_by_session_key_;
+-
+-  // Shared by the session caches of all QuicCryptoClientConfigs, which it must
+-  // outlive. Only used to report why a handshake had no session ticket to
+-  // offer.
+-  QuicTrackingSessionCache::LookupHistory session_ticket_lookup_history_;
+-
+-  // When a QuicCryptoClientConfig is in use, it has one or more live
+-  // CryptoClientConfigHandles, and is stored in |active_crypto_config_map_|.
+-  // Once all the handles are deleted, it's moved to
+-  // |recent_crypto_config_map_|. If reused before it is evicted from LRUCache,
+-  // it will be removed from the cache and return to the active config map.
+-  // These two maps should never both have entries with the same
+-  // NetworkAnonymizationKey.
+-  // `recent_crypto_config_map_` will only ever contain entries with the current
+-  // value of `ssl_config_generation_`. While old sessions are draining,
+-  // `active_crypto_config_map_` may still hold entries with stale values of
+-  // `ssl_config_generation_`.
+-  QuicCryptoClientConfigMap active_crypto_config_map_;
+-  base::LRUCache<QuicCryptoClientConfigKey,
+-                 std::unique_ptr<QuicCryptoClientConfigOwner>>
+-      recent_crypto_config_map_;
+-
+-  // Increments a counter whenever we are notified that the SSLContextConfig has
+-  // changed.
+-  SSLContextConfigGeneration::Generator ssl_config_generation_generator_;
+-  SSLContextConfigGeneration ssl_config_generation_ =
+-      ssl_config_generation_generator_.GenerateNextId();
+-
+-  const quic::QuicConfig config_;
+-
+-  JobMap active_jobs_;
+-
+-  // PING timeout for connections.
+-  quic::QuicTime::Delta ping_timeout_;
+-  quic::QuicTime::Delta reduced_ping_timeout_;
+-
+-  // Timeout for how long the wire can have no retransmittable packets.
+-  quic::QuicTime::Delta retransmittable_on_wire_timeout_;
+-
+-  // If more than |yield_after_packets_| packets have been read or more than
+-  // |yield_after_duration_| time has passed, then
+-  // QuicChromiumPacketReader::StartReading() yields by doing a PostTask().
+-  int yield_after_packets_;
+-  quic::QuicTime::Delta yield_after_duration_;
+-
+-  // If |migrate_sessions_early_v2_| is true, tracks the current default
+-  // network, and is updated OnNetworkMadeDefault.
+-  // Otherwise, always set to NetworkChangeNotifier::kInvalidNetwork.
+-  handles::NetworkHandle default_network_;
+-
+-  // Local address of socket that was created in CreateSession, or learned from
+-  // the first received datagram when `emulated_connect_for_quic_` is true.
+-  IPEndPoint local_address_;
+-
+-  // Caches `features::kAssumeQuicBrokenUntilVerifiedOnCurrentNetwork`.
+-  const bool assume_quic_broken_until_verified_;
+-
+-  // True if we need to check HttpServerProperties if QUIC was supported last
+-  // time.
+-  bool need_to_check_persisted_supports_quic_;
+-  // Incremented on each IP address change, so that sessions whose socket was
+-  // created before the change can be identified. Only used when emulated
+-  // connect is enabled for QUIC.
+-  uint64_t ip_address_change_count_ = 0;
+-  bool prefer_aes_gcm_recorded_ = false;
+-  // Cached at construction time from `features::kPosixUdpEmulatedConnect` and
+-  // `features::kPosixUdpEmulatedConnectForQuic`.
+-  const bool emulated_connect_for_quic_;
+-
+-  NetworkConnection network_connection_;
+-
+-  QuicConnectivityMonitor connectivity_monitor_;
+-
+-  scoped_refptr<base::SequencedTaskRunner> task_runner_ = nullptr;
+-
+-  std::map<QuicSessionKey, std::unique_ptr<ConnectionChangeNotifier>>
+-      connection_change_notifier_;
+-
+-  // Used to override the clock used by QuicCryptoClientConfigOwner to test
+-  // cache evictions.
+-  raw_ptr<base::Clock> clock_for_testing_ = nullptr;
+-
+-  // This needs to be below `task_runner_`, since in some tests, it often points
+-  // to a TickClock owned by the TestMockTimeTaskRunner that `task_runner_`
+-  // owners a reference to.
+-  raw_ptr<const base::TickClock> tick_clock_ = nullptr;
+-
+-  const raw_ptr<SSLConfigService> ssl_config_service_;
+-
+-  // Whether NetworkAnonymizationKeys should be used for
+-  // `active_crypto_config_map_`. If false, there will just be one config with
+-  // an empty NetworkAnonymizationKey. Whether QuicSessionAliasKeys all have an
+-  // empty NAK is based on whether socket pools are respecting NAKs, but whether
+-  // those NAKs are also used when accessing `active_crypto_config_map_` is also
+-  // gated this, which is set based on whether HttpServerProperties is
+-  // respecting NAKs, as that data is fed into the crypto config map using the
+-  // corresponding NAK.
+-  const bool use_network_anonymization_key_for_crypto_configs_;
+-
+-  // If true, skip DNS resolution for a hostname if the ORIGIN frame received on
+-  // an active session encompasses that hostname.
+-  const bool skip_dns_with_origin_frame_;
+-
+-  // If true, a request will be sent on the existing session iff the hostname
+-  // matches the certificate presented during the handshake.
+-  const bool ignore_ip_matching_when_finding_existing_sessions_;
+-
+-  quic::DeterministicConnectionIdGenerator connection_id_generator_{
+-      quic::kQuicDefaultConnectionIdLength};
+-
+-  std::unique_ptr<QuicSessionAttemptManager> session_attempt_manager_;
+-
+-  std::optional<base::TimeDelta> time_delay_for_waiting_job_for_testing_;
+-
+-#if BUILDFLAG(IS_ANDROID)
+-  // Registers a task to run `OnPreFreeze` when the Android process is about to
+-  // be frozen.
+-  void RegisterPreFreezeTask();
+-
+-  // Closes all active sessions on pre-freeze.
+-  void OnPreFreeze();
+-#endif
+-
+-  SEQUENCE_CHECKER(sequence_checker_);
+-  base::WeakPtrFactory<QuicSessionPool> weak_factory_{this};
+-};
+-
+-// Refcounted class that owns quic::QuicCryptoClientConfig and tracks how many
+-// consumers are using it currently. When the last reference is freed, the
+-// QuicCryptoClientConfigHandle informs the owning QuicSessionPool, moves it
+-// into an MRU cache.
+-class QuicSessionPool::QuicCryptoClientConfigOwner
+-    : public base::MemoryConsumer {
+- public:
+-  QuicCryptoClientConfigOwner(
+-      NetworkAnonymizationKey network_anonymization_key,
+-      std::unique_ptr<quic::ProofVerifier> proof_verifier,
+-      std::unique_ptr<QuicTrackingSessionCache> session_cache,
+-      QuicSessionPool* quic_session_pool);
+-
+-  QuicCryptoClientConfigOwner(const QuicCryptoClientConfigOwner&) = delete;
+-  QuicCryptoClientConfigOwner& operator=(const QuicCryptoClientConfigOwner&) =
+-      delete;
+-
+-  ~QuicCryptoClientConfigOwner() override;
+-
+-  quic::QuicCryptoClientConfig* config() { return &config_; }
+-
+-  // The session cache used by `config()`.
+-  QuicTrackingSessionCache& session_cache() { return *session_cache_; }
+-
+-  int num_refs() const { return num_refs_; }
+-
+-  QuicSessionPool* quic_session_pool() { return quic_session_pool_; }
+-
+-  void OnUpdateMemoryLimit() override;
+-  void OnReleaseMemory() override;
+-
+- private:
+-  friend class CryptoClientConfigHandle;
+-
+-  // Simple ref counting. Not using scoped_refptr allows for both keeping around
+-  // an MRU cache of 0-reference objects, and DCHECKing that there are no
+-  // outstanding referenced QuicCryptoClientConfigOwner on destruction. Private
+-  // so that only CryptoClientConfigHandle can add and remove refs.
+-
+-  void AddRef() { num_refs_++; }
+-
+-  void ReleaseRef() {
+-    DCHECK_GT(num_refs_, 0);
+-    num_refs_--;
+-  }
+-
+-  const NetworkAnonymizationKey network_anonymization_key_;
+-  int num_refs_ = 0;
+-  quic::QuicCryptoClientConfig config_;
+-  // Owned by `config_`.
+-  const raw_ref<QuicTrackingSessionCache> session_cache_;
+-  raw_ptr<base::Clock> clock_;
+-  const raw_ptr<QuicSessionPool> quic_session_pool_;
+-  base::AsyncMemoryConsumerRegistration memory_consumer_registration_;
+-};
+-
+-// Key for QuicCryptoClientConfigOwners within a session pool.
+-struct NET_EXPORT_PRIVATE QuicSessionPool::QuicCryptoClientConfigKey {
+-  QuicCryptoClientConfigKey() = default;
+-  explicit QuicCryptoClientConfigKey(const QuicSessionKey& session_key)
+-      : network_anonymization_key(session_key.network_anonymization_key()),
+-        proxy_chain(session_key.proxy_chain()),
+-        session_usage(session_key.session_usage()) {}
+-
+-  bool operator==(const QuicCryptoClientConfigKey& other) const;
+-  bool operator<(const QuicCryptoClientConfigKey& other) const;
+-
+-  NetworkAnonymizationKey network_anonymization_key;
+-  ProxyChain proxy_chain = ProxyChain::Direct();
+-  SessionUsage session_usage = SessionUsage::kDestination;
+-  // Must be filled in by `NormalizeCryptoConfigKey()`.
+-  SSLContextConfigGeneration ssl_config_generation;
+-
+- private:
+-  std::tuple<const NetworkAnonymizationKey&,
+-             const ProxyChain&,
+-             const SessionUsage&,
+-             SSLContextConfigGeneration>
+-  Tie() const;
+-};
+-
+-// Class that owns a reference to a QuicCryptoClientConfigOwner. Handles
+-// incrementing the refcount on construction, and decrementing it on
+-// destruction.
+-class QuicSessionPool::CryptoClientConfigHandle
+-    : public QuicCryptoClientConfigHandle {
+- public:
+-  explicit CryptoClientConfigHandle(
+-      const QuicCryptoClientConfigMap::iterator& map_iterator);
+-
+-  CryptoClientConfigHandle(const CryptoClientConfigHandle& other)
+-      : CryptoClientConfigHandle(other.map_iterator_) {}
+-
+-  CryptoClientConfigHandle& operator=(const CryptoClientConfigHandle&) = delete;
+-
+-  ~CryptoClientConfigHandle() override;
+-
+-  quic::QuicCryptoClientConfig* GetConfig() const override;
+-  std::optional<QuicZeroRttNoTicketReason> TakeNoTicketReasonForLastLookup(
+-      const quic::QuicServerId& server_id) override;
+-
+- private:
+-  QuicCryptoClientConfigMap::iterator map_iterator_;
++  void ClearCachedStatesInCryptoConfig(
++      const base::RepeatingCallback<bool(const GURL&)>&) {}
+ };
+ 
+ }  // namespace net
+diff --git a/net/websockets/websocket_basic_stream_adapters.cc b/net/websockets/websocket_basic_stream_adapters.cc
+index bfb3c250b03154ab90e24d7e02a4ed83918fd855..94039d846a5d360fa4dac5240ad4eff74ed33b09 100644
+--- a/net/websockets/websocket_basic_stream_adapters.cc
++++ b/net/websockets/websocket_basic_stream_adapters.cc
+@@ -352,257 +352,4 @@ void WebSocketSpdyStreamAdapter::CallDelegateOnClose() {
+     delegate_->OnClose(stream_error_);
+ }
+ 
+-WebSocketQuicStreamAdapter::WebSocketQuicStreamAdapter(
+-    WebSocketQuicSpdyStream* websocket_quic_spdy_stream,
+-    Delegate* delegate)
+-    : websocket_quic_spdy_stream_(websocket_quic_spdy_stream),
+-      delegate_(delegate) {
+-  websocket_quic_spdy_stream_->set_delegate(this);
+-}
+-
+-WebSocketQuicStreamAdapter::~WebSocketQuicStreamAdapter() {
+-  if (websocket_quic_spdy_stream_) {
+-    websocket_quic_spdy_stream_->DetachDelegate();
+-  }
+-}
+-
+-size_t WebSocketQuicStreamAdapter::WriteHeaders(
+-    quiche::HttpHeaderBlock header_block,
+-    bool fin) {
+-  base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
+-  if (!websocket_quic_spdy_stream_) {
+-    return 0;
+-  }
+-  return websocket_quic_spdy_stream_->WriteHeaders(std::move(header_block), fin,
+-                                                   nullptr);
+-}
+-
+-void WebSocketQuicStreamAdapter::SetPriority(
+-    const quic::QuicStreamPriority& priority) {
+-  base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
+-  if (websocket_quic_spdy_stream_) {
+-    websocket_quic_spdy_stream_->SetPriority(priority);
+-  }
+-}
+-
+-// WebSocketBasicStream::Adapter methods.
+-int WebSocketQuicStreamAdapter::Read(IOBuffer* buf,
+-                                     int buf_len,
+-                                     CompletionOnceCallback callback) {
+-  base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
+-
+-  if (!websocket_quic_spdy_stream_) {
+-    return stream_error_;
+-  }
+-
+-  int rv = websocket_quic_spdy_stream_->Read(buf, buf_len);
+-
+-  // Consume the peer's FIN once it has been read, which closes the read side
+-  // and lets the session retire the stream. Other byte stream readers over
+-  // QUIC do the same, see WebTransportStreamAdapter::Read(). Our own FIN is
+-  // not sent here: the peer's FIN only half-closes the stream, and the layer
+-  // above still owes the peer a WebSocket Close frame in response to the one
+-  // this read may have just delivered (RFC 6455 section 5.5.1). DetachDelegate
+-  // sends the FIN once that layer is done with the stream.
+-  if (websocket_quic_spdy_stream_ &&
+-      websocket_quic_spdy_stream_->IsDoneReading() &&
+-      !websocket_quic_spdy_stream_->read_side_closed()) {
+-    websocket_quic_spdy_stream_->OnFinRead();
+-  }
+-
+-  if (rv != ERR_IO_PENDING) {
+-    return rv;
+-  }
+-
+-  read_callback_ = std::move(callback);
+-  read_buffer_ = buf;
+-  read_length_ = buf_len;
+-  return ERR_IO_PENDING;
+-}
+-
+-int WebSocketQuicStreamAdapter::Write(
+-    IOBuffer* buf,
+-    int buf_len,
+-    bool is_final_write,
+-    CompletionOnceCallback callback,
+-    const NetworkTrafficAnnotationTag& traffic_annotation) {
+-  base::AutoReset disallow_callback(&in_callback_disallowed_scope_, true);
+-
+-  DCHECK(!write_callback_);
+-  // Only the final write, which closes the send side, may be empty.
+-  CHECK(buf_len > 0 || (buf_len == 0 && is_final_write));
+-  DCHECK(callback);
+-
+-  if (!websocket_quic_spdy_stream_) {
+-    return stream_error_;
+-  }
+-
+-  // The send side must still be open. It is finished once a FIN has been
+-  // queued, on which WriteOrBufferBody() would QUIC_BUG, and a peer
+-  // STOP_SENDING closes the write side while the stream stays alive and
+-  // readable, on which WriteOrBufferBody() would drop the data with only a log
+-  // line and leave this to report a successful write of bytes that never left.
+-  if (websocket_quic_spdy_stream_->fin_buffered() ||
+-      websocket_quic_spdy_stream_->write_side_closed()) {
+-    return ERR_CONNECTION_CLOSED;
+-  }
+-
+-  // Queue data to the QUIC stream. WriteOrBufferBody() either sends the data
+-  // immediately if flow control allows, or buffers it internally.
+-  // It can also synchronously close the connection on socket write errors.
+-  websocket_quic_spdy_stream_->WriteOrBufferBody(
+-      {buf->data(), static_cast<size_t>(buf_len)}, is_final_write);
+-
+-  if (!websocket_quic_spdy_stream_) {
+-    // The write may have synchronously called OnClose(), so provide the
+-    // correct write bytes in this case.
+-    if (is_final_write && stream_error_ == ERR_CONNECTION_CLOSED) {
+-      return buf_len;
+-    }
+-    return stream_error_;
+-  }
+-
+-  // Check CanWriteNewData() after queuing rather than before. This is necessary
+-  // because WriteOrBufferBody() may have caused the send buffer to cross its
+-  // threshold or exhausted the flow control window, blocking further writes.
+-  // If the stream can still accept new data, complete the write synchronously.
+-  // Otherwise, save |callback| to invoke later when OnCanWriteNewData() is
+-  // called (triggered when buffered data is sent and buffer size drops below
+-  // the threshold, allowing more data to be accepted).
+-  if (websocket_quic_spdy_stream_->CanWriteNewData()) {
+-    return buf_len;
+-  }
+-
+-  write_length_ = buf_len;
+-  write_callback_ = std::move(callback);
+-  return ERR_IO_PENDING;
+-}
+-
+-void WebSocketQuicStreamAdapter::Disconnect() {
+-  if (websocket_quic_spdy_stream_) {
+-    websocket_quic_spdy_stream_->DetachDelegate();
+-    ClearStream();
+-  }
+-}
+-
+-bool WebSocketQuicStreamAdapter::is_initialized() const {
+-  return true;
+-}
+-
+-uint64_t WebSocketQuicStreamAdapter::stream_bytes_read() const {
+-  return websocket_quic_spdy_stream_
+-             ? websocket_quic_spdy_stream_->stream_bytes_read()
+-             : 0;
+-}
+-
+-uint64_t WebSocketQuicStreamAdapter::stream_bytes_written() const {
+-  return websocket_quic_spdy_stream_
+-             ? websocket_quic_spdy_stream_->stream_bytes_written()
+-             : 0;
+-}
+-
+-// WebSocketQuicSpdyStream::Delegate methods.
+-
+-void WebSocketQuicStreamAdapter::OnInitialHeadersComplete(
+-    bool fin,
+-    size_t frame_len,
+-    const quic::QuicHeaderList& quic_header_list) {
+-  int64_t content_length = -1;
+-  quiche::HttpHeaderBlock response_headers;
+-  if (!quic::SpdyUtils::CopyAndValidateHeaders(
+-          quic_header_list, &content_length, &response_headers)) {
+-    DLOG(ERROR) << "Failed to parse header list: "
+-                << quic_header_list.DebugString();
+-    websocket_quic_spdy_stream_->ConsumeHeaderList();
+-    websocket_quic_spdy_stream_->Reset(quic::QUIC_BAD_APPLICATION_PAYLOAD);
+-    return;
+-  }
+-  websocket_quic_spdy_stream_->ConsumeHeaderList();
+-  delegate_->OnHeadersReceived(response_headers);
+-}
+-
+-void WebSocketQuicStreamAdapter::OnBodyAvailable() {
+-  if (!websocket_quic_spdy_stream_->FinishedReadingHeaders()) {
+-    // Buffer the data in the sequencer until the headers have been read.
+-    return;
+-  }
+-
+-  // Handle in the case there's bytes to read *or* an empty FIN body arrived.
+-  if (!websocket_quic_spdy_stream_->HasBytesToRead() &&
+-      !websocket_quic_spdy_stream_->IsDoneReading()) {
+-    return;
+-  }
+-
+-  if (!read_callback_) {
+-    // Wait for Read() to be called.
+-    return;
+-  }
+-
+-  DCHECK(read_buffer_);
+-  CHECK_GT(read_length_, 0);
+-
+-  IOBuffer* read_buffer = std::exchange(read_buffer_, nullptr);
+-  int read_length = std::exchange(read_length_, 0);
+-  int result = Read(read_buffer, read_length, CompletionOnceCallback());
+-
+-  // There are either bytes to read or a FIN to report as EOF, so `Read()`
+-  // cannot come back pending and never stores the null callback given above.
+-  CHECK_NE(ERR_IO_PENDING, result);
+-  CHECK(!in_callback_disallowed_scope_);
+-  auto callback = std::move(read_callback_);
+-  std::move(callback).Run(result);
+-}
+-
+-void WebSocketQuicStreamAdapter::OnClose(int status) {
+-  CHECK_LE(status, 0);
+-
+-  if (status == OK) {
+-    status = ERR_CONNECTION_CLOSED;
+-  }
+-  stream_error_ = status;
+-
+-  ClearStream();
+-
+-  base::WeakPtr<WebSocketQuicStreamAdapter> weak_this =
+-      weak_factory_.GetWeakPtr();
+-
+-  if (in_callback_disallowed_scope_) {
+-    // We don't want to call the delegate while we're in a stream operation,
+-    // simply re-queue to handle delegate tear-down later.
+-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE, base::BindOnce(&WebSocketQuicStreamAdapter::OnClose,
+-                                  std::move(weak_this), status));
+-    return;
+-  }
+-
+-  auto read_callback = std::move(read_callback_);
+-  auto write_callback = std::move(write_callback_);
+-  if (read_callback) {
+-    // Might destroy |this|.
+-    std::move(read_callback).Run(status);
+-  }
+-  if (weak_this && write_callback) {
+-    // Might destroy |this|.
+-    std::move(write_callback).Run(status);
+-  }
+-
+-  if (weak_this && delegate_) {
+-    delegate_->OnClose(status);
+-  }
+-}
+-
+-void WebSocketQuicStreamAdapter::ClearStream() {
+-  websocket_quic_spdy_stream_ = nullptr;
+-}
+-
+-void WebSocketQuicStreamAdapter::OnCanWriteNewData() {
+-  if (write_callback_) {
+-    // The final write may be empty, carrying only the FIN.
+-    CHECK_GE(write_length_, 0);
+-    CHECK(!in_callback_disallowed_scope_);
+-    auto callback = std::move(write_callback_);
+-    std::move(callback).Run(write_length_);
+-  }
+-}
+-
+ }  // namespace net
+diff --git a/net/websockets/websocket_handshake_stream_create_helper.cc b/net/websockets/websocket_handshake_stream_create_helper.cc
+index c4aec6fd3e826e68234296b81ac2aa844a8ea432..a9a5a8f40009bbb58bd4049942f92ba87a66b0e3 100644
+--- a/net/websockets/websocket_handshake_stream_create_helper.cc
++++ b/net/websockets/websocket_handshake_stream_create_helper.cc
+@@ -65,13 +65,7 @@ std::unique_ptr<WebSocketHandshakeStreamBase>
+ WebSocketHandshakeStreamCreateHelper::CreateHttp3Stream(
+     std::unique_ptr<QuicChromiumClientSession::Handle> session,
+     base::flat_set<std::string> dns_aliases) {
+-  std::vector<std::string> extensions(
+-      1, "permessage-deflate; client_max_window_bits");
+-  auto stream = std::make_unique<WebSocketHttp3HandshakeStream>(
+-      std::move(session), connect_delegate_, requested_subprotocols_,
+-      std::move(extensions), request_, std::move(dns_aliases));
+-  request_->OnHttp3HandshakeStreamCreated(stream.get());
+-  return stream;
++  return nullptr;
+ }
+ 
+ }  // namespace net
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index 62dfd7076b16fd36a4f971dab981860afdf0eeda..892e119281d68c9358832c5d10a5ce3d4d7a4af6 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -120,8 +120,6 @@ component("network_service") {
+     "network_service_network_delegate.h",
+     "network_service_proxy_delegate.cc",
+     "network_service_proxy_delegate.h",
+-    "oblivious_http_request_handler.cc",
+-    "oblivious_http_request_handler.h",
+     "observer_wrapper.h",
+     "partial_decoder.cc",
+     "partial_decoder.h",
+@@ -255,8 +253,6 @@ component("network_service") {
+     "web_bundle/web_bundle_memory_quota_consumer.h",
+     "web_bundle/web_bundle_url_loader_factory.cc",
+     "web_bundle/web_bundle_url_loader_factory.h",
+-    "web_transport.cc",
+-    "web_transport.h",
+   ]
+ 
+   if (is_p2p_enabled) {
+@@ -403,12 +399,6 @@ component("network_service") {
+ 
+   if (is_ct_supported) {
+     sources += [
+-      "sct_auditing/sct_auditing_cache.cc",
+-      "sct_auditing/sct_auditing_cache.h",
+-      "sct_auditing/sct_auditing_handler.cc",
+-      "sct_auditing/sct_auditing_handler.h",
+-      "sct_auditing/sct_auditing_reporter.cc",
+-      "sct_auditing/sct_auditing_reporter.h",
+     ]
+     deps += [
+       "//components/certificate_transparency",
+diff --git a/services/network/cors/cors_url_loader.cc b/services/network/cors/cors_url_loader.cc
+index 3b38d14d3d6115dcca8e47fd022a1fb8b338a420..e745c2c8f03e3a8955cbc0000d07b2abf1e97ffc 100644
+--- a/services/network/cors/cors_url_loader.cc
++++ b/services/network/cors/cors_url_loader.cc
+@@ -1515,12 +1515,6 @@ void CorsURLLoader::HandleComplete(URLLoaderCompletionStatus status) {
+               net::NetLogWithSourceToFlow(net_log_), "error_code",
+               status.error_code);
+ 
+-  if (request_.trust_token_params) {
+-    HistogramTrustTokenOperationNetError(request_.trust_token_params->operation,
+-                                         status.trust_token_operation_status,
+-                                         status.error_code);
+-  }
+-
+   if (status.error_code == net::OK) {
+     DCHECK_GE(status.completion_time, network_loader_start_time_);
+     base::TimeDelta elapsed =
+diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network/cors/cors_url_loader_factory.cc
+index 7eb4e0ac66127bc601b2f4b8373b6d84a51f354d..b0f3a054073f92665eb7ef1b812308bf629e8795 100644
+--- a/services/network/cors/cors_url_loader_factory.cc
++++ b/services/network/cors/cors_url_loader_factory.cc
+@@ -81,49 +81,7 @@ bool VerifyTrustTokenParamsIntegrityIfPresent(
+     const NetworkContext* context,
+     mojom::TrustTokenOperationPolicyVerdict trust_token_issuance_policy,
+     mojom::TrustTokenOperationPolicyVerdict trust_token_redemption_policy) {
+-  if (!resource_request.trust_token_params) {
+-    return true;
+-  }
+-
+-  if (!context->trust_token_store()) {
+-    // Got a request with Trust Tokens parameters with Trust tokens
+-    // disabled.
+-    //
+-    // Here and below, we use concise error messages to make them easier to
+-    // search search.
+-    mojo::ReportBadMessage(
+-        "TrustTokenParamsIntegrity: TrustTokensRequestWithTrustTokensDisabled");
+-    return false;
+-  }
+-
+-  // TODO(crbug.com/40729410): There's no current way to get a trusted
+-  // browser-side view of whether a request "came from" a secure context, so we
+-  // don't implement a check for the second criterion in the function comment.
+-
+-  switch (resource_request.trust_token_params->operation) {
+-    case network::mojom::TrustTokenOperationType::kRedemption:
+-    case network::mojom::TrustTokenOperationType::kSigning:
+-      if (trust_token_redemption_policy ==
+-          mojom::TrustTokenOperationPolicyVerdict::kForbid) {
+-        // Got a request configured for Trust Tokens redemption or signing from
+-        // a context in which this operation is prohibited.
+-        mojo::ReportBadMessage(
+-            "TrustTokenParamsIntegrity: RequestFromContextLackingPermission");
+-        return false;
+-      }
+-      break;
+-    case network::mojom::TrustTokenOperationType::kIssuance:
+-      if (trust_token_issuance_policy ==
+-          mojom::TrustTokenOperationPolicyVerdict::kForbid) {
+-        // Got a request configured for Trust Tokens issuance from
+-        // a context in which this operation is prohibited.
+-        mojo::ReportBadMessage(
+-            "TrustTokenParamsIntegrity: RequestFromContextLackingPermission");
+-        return false;
+-      }
+-      break;
+-  }
+-
++  // The parameters have no effect.
+   return true;
+ }
+ 
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 3f73edc27b226a86358b99482a759276a4614de0..145f7550a25ecaa70300edc8580d3a5ede165c24 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -54,7 +54,6 @@
+ #include "build/build_config.h"
+ #include "build/chromecast_buildflags.h"
+ #include "components/cookie_config/cookie_store_util.h"
+-#include "components/domain_reliability/monitor.h"
+ #include "components/enterprise/buildflags/buildflags.h"
+ #include "components/network_session_configurator/browser/network_session_configurator.h"
+ #include "components/network_session_configurator/common/network_switches.h"
+@@ -147,7 +146,7 @@
+ #include "services/network/network_service.h"
+ #include "services/network/network_service_network_delegate.h"
+ #include "services/network/network_service_proxy_delegate.h"
+-#include "services/network/oblivious_http_request_handler.h"
++#include "services/network/public/mojom/oblivious_http_request.mojom.h"
+ #include "services/network/pervasive_resources/shared_resource_checker.h"
+ #include "services/network/prefetch_matching_url_loader_factory.h"
+ #include "services/network/proxy_checking_host_resolver_request.h"
+@@ -181,17 +180,8 @@
+ #include "services/network/throttling/network_conditions.h"
+ #include "services/network/throttling/throttling_controller.h"
+ #include "services/network/throttling/throttling_network_interceptor.h"
+-#include "services/network/trust_tokens/expiry_inspecting_record_expiry_delegate.h"
+-#include "services/network/trust_tokens/in_memory_trust_token_persister.h"
+-#include "services/network/trust_tokens/pending_trust_token_store.h"
+-#include "services/network/trust_tokens/sqlite_trust_token_persister.h"
+-#include "services/network/trust_tokens/suitable_trust_token_origin.h"
+-#include "services/network/trust_tokens/trust_token_parameterization.h"
+-#include "services/network/trust_tokens/trust_token_query_answerer.h"
+-#include "services/network/trust_tokens/trust_token_store.h"
+ #include "services/network/url_loader.h"
+ #include "services/network/url_request_context_builder_mojo.h"
+-#include "services/network/web_transport.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ #include "url/url_canon.h"
+@@ -213,8 +203,6 @@
+ // complain about a missing dependency on the target exposing this header. Add a
+ // nogncheck to stop it from yelling.
+ #include "components/certificate_transparency/chrome_require_ct_delegate.h"  // nogncheck
+-#include "services/network/sct_auditing/sct_auditing_cache.h"
+-#include "services/network/sct_auditing/sct_auditing_handler.h"
+ #endif  // BUILDFLAG(IS_CT_SUPPORTED)
+ 
+ #if BUILDFLAG(ENABLE_WEBSOCKETS)
+@@ -486,41 +474,6 @@ base::RepeatingCallback<bool(const std::string& host_name)> MakeDomainFilter(
+                              std::move(filter_domains));
+ }
+ 
+-// Predicate function to determine if the given |origin| matches the
+-// |filter_type|, |filter_domains| and |filter_origins| from a
+-// |mojom::ClearDataFilter|.
+-bool MatchesOriginFilter(mojom::ClearDataFilter_Type filter_type,
+-                         const base::flat_set<std::string>& filter_domains,
+-                         const base::flat_set<url::Origin>& filter_origins,
+-                         const url::Origin& origin) {
+-  std::string url_registrable_domain =
+-      net::registry_controlled_domains::GetDomainAndRegistry(
+-          origin, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+-  bool found_domain = filter_domains.contains(
+-      !url_registrable_domain.empty() ? url_registrable_domain : origin.host());
+-
+-  bool found_origin = filter_origins.contains(origin);
+-
+-  return (filter_type == mojom::ClearDataFilter_Type::DELETE_MATCHES) ==
+-         (found_domain || found_origin);
+-}
+-
+-// Builds a generic Origin-matching predicate function based on |filter|. If
+-// |filter| is null, creates an always-true predicate.
+-base::RepeatingCallback<bool(const url::Origin&)> BuildOriginFilter(
+-    mojom::ClearDataFilterPtr filter) {
+-  if (!filter) {
+-    return base::BindRepeating([](const url::Origin&) { return true; });
+-  }
+-
+-  base::flat_set<std::string> filter_domains(std::move(filter->domains));
+-  base::flat_set<url::Origin> filter_origins(std::move(filter->origins));
+-
+-  return base::BindRepeating(&MatchesOriginFilter, filter->type,
+-                             std::move(filter_domains),
+-                             std::move(filter_origins));
+-}
+-
+ // Builds a generic URL-matching predicate function based on |filter|.
+ // If |filter| is null, creates an always-true predicate.
+ base::RepeatingCallback<bool(const GURL&)> BuildUrlFilter(
+@@ -586,46 +539,6 @@ void TestVerifyCertCallback(
+   std::move(callback).Run(result);
+ }
+ 
+-#if BUILDFLAG(IS_CT_SUPPORTED)
+-// SCTAuditingDelegate is an implementation of the delegate interface that is
+-// aware of per-NetworkContext details (to allow the cache to notify the
+-// associated NetworkContextClient of new reports, and to apply
+-// per-NetworkContext enabled/disabled status for the auditing feature).
+-class SCTAuditingDelegate : public net::SCTAuditingDelegate {
+- public:
+-  explicit SCTAuditingDelegate(const base::WeakPtr<NetworkContext>& context);
+-  ~SCTAuditingDelegate() override;
+-
+-  // net::SCTAuditingDelegate:
+-  void MaybeEnqueueReport(
+-      const net::HostPortPair& host_port_pair,
+-      const net::X509Certificate* validated_certificate_chain,
+-      const net::SignedCertificateTimestampAndStatusList&
+-          signed_certificate_timestamps) override;
+-
+- private:
+-  base::WeakPtr<NetworkContext> context_;
+-};
+-
+-SCTAuditingDelegate::SCTAuditingDelegate(
+-    const base::WeakPtr<NetworkContext>& context)
+-    : context_(context) {}
+-
+-SCTAuditingDelegate::~SCTAuditingDelegate() = default;
+-
+-void SCTAuditingDelegate::MaybeEnqueueReport(
+-    const net::HostPortPair& host_port_pair,
+-    const net::X509Certificate* validated_certificate_chain,
+-    const net::SignedCertificateTimestampAndStatusList&
+-        signed_certificate_timestamps) {
+-  if (!context_) {
+-    return;
+-  }
+-  context_->MaybeEnqueueSCTReport(host_port_pair, validated_certificate_chain,
+-                                  signed_certificate_timestamps);
+-}
+-#endif  // BUILDFLAG(IS_CT_SUPPORTED)
+-
+ // Obtains a full data file path from a NetworkContextFilePaths, a class member
+ // pointer to the data file. If valid, then returns true and places the full
+ // path into `full_path` otherwise returns false.
+@@ -884,7 +797,6 @@ NetworkContext::NetworkContext(
+       on_connection_close_callback_(std::move(on_connection_close_callback)),
+       receiver_(std::in_place_type<Receiver>, this),
+       cors_preflight_controller_(network_service),
+-      ohttp_handler_(this),
+       cors_non_wildcard_request_headers_support_(base::FeatureList::IsEnabled(
+           features::kCorsNonWildcardRequestHeadersSupport)),
+       variations_headers_(std::move(params_->initial_variations_headers)) {
+@@ -1015,15 +927,6 @@ NetworkContext::NetworkContext(
+   if (params_->ct_policy) {
+     SetCTPolicy(std::move(params_->ct_policy));
+   }
+-
+-  base::FilePath sct_auditing_path;
+-  GetFullDataFilePath(params_->file_paths,
+-                      &network::mojom::NetworkContextFilePaths::
+-                          sct_auditing_pending_reports_file_name,
+-                      sct_auditing_path);
+-  sct_auditing_handler_ =
+-      std::make_unique<SCTAuditingHandler>(this, sct_auditing_path);
+-  sct_auditing_handler()->SetMode(params_->sct_auditing_mode);
+ #endif  // BUILDFLAG(IS_CT_SUPPORTED)
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -1035,8 +938,6 @@ NetworkContext::NetworkContext(
+   CreateURLLoaderFactoryForCertNetFetcher(
+       std::move(url_loader_factory_for_cert_net_fetcher_receiver));
+ 
+-  SetBlockTrustTokens(params_->block_trust_tokens);
+-
+   if (params_ && params_->http_cache_file_operations_factory) {
+     http_cache_file_operations_factory_ =
+         base::MakeRefCounted<MojoBackendFileOperationsFactory>(
+@@ -1090,8 +991,7 @@ NetworkContext::NetworkContext(
+                                           url_request_context)),
+       cors_exempt_header_list_(cors_exempt_header_list.begin(),
+                                cors_exempt_header_list.end()),
+-      cors_preflight_controller_(network_service),
+-      ohttp_handler_(this) {
++      cors_preflight_controller_(network_service) {
+   TRACE_EVENT0("loading", "NetworkContext::NetworkContext");
+ 
+   if (features::ShouldBindNetworkContextDirectReceiver()) {
+@@ -1175,18 +1075,6 @@ NetworkContext::~NetworkContext() {
+     network_service_->DeregisterNetworkContext(this);
+   }
+ 
+-  if (domain_reliability_monitor_) {
+-    domain_reliability_monitor_->Shutdown();
+-  }
+-  // Because of the order of declaration in the class,
+-  // domain_reliability_monitor_ will be destroyed before
+-  // |url_loader_factories_| which could own URLLoader's whose destructor call
+-  // back into this class and might use domain_reliability_monitor_. So we reset
+-  // |domain_reliability_monitor_| here explicitly, instead of changing the
+-  // order, because any work calling into |domain_reliability_monitor_| at
+-  // shutdown would be unnecessary as the reports would be thrown out.
+-  domain_reliability_monitor_.reset();
+-
+   if (url_request_context_ &&
+       url_request_context_->transport_security_state()) {
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+@@ -1358,9 +1246,7 @@ void NetworkContext::CancelKeepaliveRequests(
+ 
+ void NetworkContext::GetViaObliviousHttp(
+     mojom::ObliviousHttpRequestPtr request,
+-    mojo::PendingRemote<mojom::ObliviousHttpClient> client) {
+-  ohttp_handler_.StartRequest(std::move(request), std::move(client));
+-}
++    mojo::PendingRemote<mojom::ObliviousHttpClient> client) {}
+ 
+ void NetworkContext::GetCookieManager(
+     mojo::PendingReceiver<mojom::CookieManager> receiver) {
+@@ -1430,103 +1316,26 @@ void NetworkContext::GetRestrictedDeviceBoundSessionManager(
+ 
+ void NetworkContext::GetTrustTokenQueryAnswerer(
+     mojo::PendingReceiver<mojom::TrustTokenQueryAnswerer> receiver,
+-    const url::Origin& top_frame_origin) {
+-  // Only called when Trust Tokens is enabled, i.e. trust_token_store_ is
+-  // non-null.
+-  DCHECK(trust_token_store_);
+-  DCHECK(network_service_);
+-
+-  std::optional<SuitableTrustTokenOrigin> suitable_top_frame_origin =
+-      SuitableTrustTokenOrigin::Create(top_frame_origin);
+-
+-  const SynchronousTrustTokenKeyCommitmentGetter* const key_commitment_getter =
+-      network_service_->trust_token_key_commitments();
+-
+-  // It's safe to dereference |suitable_top_frame_origin| here as, during the
+-  // process of vending the TrustTokenQueryAnswerer, the browser ensures that
+-  // the requesting context's top frame origin is suitable for Trust Tokens.
+-  auto answerer = std::make_unique<TrustTokenQueryAnswerer>(
+-      std::move(*suitable_top_frame_origin), trust_token_store_.get(),
+-      key_commitment_getter);
+-
+-  trust_token_query_answerers_.Add(std::move(answerer), std::move(receiver));
+-}
++    const url::Origin& top_frame_origin) {}
+ 
+ void NetworkContext::GetStoredTrustTokenCounts(
+     GetStoredTrustTokenCountsCallback callback) {
+-  if (trust_token_store_) {
+-    auto get_trust_token_counts_from_store =
+-        [](NetworkContext::GetStoredTrustTokenCountsCallback callback,
+-           TrustTokenStore* trust_token_store) {
+-          std::vector<mojom::StoredTrustTokensForIssuerPtr> result;
+-          for (auto& issuer_count_pair :
+-               trust_token_store->GetStoredTrustTokenCounts()) {
+-            result.push_back(mojom::StoredTrustTokensForIssuer::New(
+-                std::move(issuer_count_pair.first), issuer_count_pair.second));
+-          }
+-          std::move(callback).Run(std::move(result));
+-        };
+-    trust_token_store_->ExecuteOrEnqueue(
+-        base::BindOnce(get_trust_token_counts_from_store, std::move(callback)));
+-  } else {
+-    // The Trust Tokens feature is disabled, return immediately with an empty
+-    // vector.
+-    std::move(callback).Run({});
+-  }
++  std::move(callback).Run({});
+ }
+ 
+ void NetworkContext::GetPrivateStateTokenRedemptionRecords(
+     GetPrivateStateTokenRedemptionRecordsCallback callback) {
+-  // The Trust Tokens feature is disabled, return immediately with an empty
+-  // map.
+-  if (!trust_token_store_) {
+-    base::flat_map<url::Origin, std::vector<mojom::ToplevelRedemptionRecordPtr>>
+-        empty_result;
+-    std::move(callback).Run(std::move(empty_result));
+-    return;
+-  }
+-  auto get_redemption_records_from_store =
+-      [](NetworkContext::GetPrivateStateTokenRedemptionRecordsCallback callback,
+-         TrustTokenStore* trust_token_store) {
+-        std::move(callback).Run(trust_token_store->GetRedemptionRecords());
+-      };
+-  trust_token_store_->ExecuteOrEnqueue(
+-      base::BindOnce(get_redemption_records_from_store, std::move(callback)));
++  std::move(callback).Run({});
+ }
+ 
+ void NetworkContext::DeleteStoredTrustTokens(
+     const url::Origin& issuer,
+     DeleteStoredTrustTokensCallback callback) {
+-  if (!trust_token_store_) {
+-    std::move(callback).Run(
+-        mojom::DeleteStoredTrustTokensStatus::kFailureFeatureDisabled);
+-    return;
+-  }
+-
+-  std::optional<SuitableTrustTokenOrigin> suitable_issuer_origin =
+-      SuitableTrustTokenOrigin::Create(issuer);
+-  if (!suitable_issuer_origin) {
+-    std::move(callback).Run(
+-        mojom::DeleteStoredTrustTokensStatus::kFailureInvalidOrigin);
+-    return;
+-  }
+-
+-  trust_token_store_->ExecuteOrEnqueue(base::BindOnce(
+-      [](SuitableTrustTokenOrigin issuer,
+-         DeleteStoredTrustTokensCallback callback, TrustTokenStore* store) {
+-        const bool did_delete_tokens = store->DeleteStoredTrustTokens(issuer);
+-        const auto status =
+-            did_delete_tokens
+-                ? mojom::DeleteStoredTrustTokensStatus::kSuccessTokensDeleted
+-                : mojom::DeleteStoredTrustTokensStatus::kSuccessNoTokensDeleted;
+-        std::move(callback).Run(status);
+-      },
+-      std::move(*suitable_issuer_origin), std::move(callback)));
++  std::move(callback).Run(
++      mojom::DeleteStoredTrustTokensStatus::kFailureFeatureDisabled);
+ }
+ 
+-void NetworkContext::SetBlockTrustTokens(bool block) {
+-  block_trust_tokens_ = block;
+-}
++void NetworkContext::SetBlockTrustTokens(bool block) {}
+ 
+ void NetworkContext::OnProxyLookupComplete(
+     ProxyLookupRequest* proxy_lookup_request) {
+@@ -1597,13 +1406,6 @@ void NetworkContext::OnURLLoaderFactoryDestroyedWithNetworkRestrictionsId(
+   }
+ }
+ 
+-void NetworkContext::Remove(WebTransport* transport) {
+-  auto it = web_transports_.find(transport);
+-  if (it != web_transports_.end()) {
+-    web_transports_.erase(it);
+-  }
+-}
+-
+ void NetworkContext::LoaderCreated(const OriginatingProcessId& process_id) {
+   loader_count_per_process_[process_id] += 1;
+ }
+@@ -1653,45 +1455,12 @@ bool NetworkContext::SkipReportingPermissionCheck() const {
+ 
+ void NetworkContext::ClearTrustTokenData(mojom::ClearDataFilterPtr filter,
+                                          base::OnceClosure done) {
+-  if (!trust_token_store_) {
+-    std::move(done).Run();
+-    return;
+-  }
+-  trust_token_store_->ExecuteOrEnqueue(base::BindOnce(
+-      [](mojom::ClearDataFilterPtr filter, base::OnceClosure done,
+-         TrustTokenStore* store) {
+-        std::ignore = store->ClearDataForFilter(std::move(filter));
+-        std::move(done).Run();
+-      },
+-      std::move(filter), std::move(done)));
++  std::move(done).Run();
+ }
+ 
+ void NetworkContext::ClearTrustTokenSessionOnlyData(
+     ClearTrustTokenSessionOnlyDataCallback callback) {
+-  // Only called when Private State Tokens is enabled, i.e.,
+-  // `trust_token_store_` is non-null.
+-  DCHECK(trust_token_store_);
+-  DCHECK(cookie_manager_);
+-
+-  DeleteCookiePredicate cookie_predicate =
+-      cookie_manager_->cookie_settings().CreateDeleteCookieOnExitPredicate();
+-  if (!cookie_predicate) {
+-    std::move(callback).Run(false);
+-    return;
+-  }
+-
+-  auto store_predicate = base::BindRepeating(
+-      [](DeleteCookiePredicate predicate, const std::string& origin) {
+-        return predicate.Run(origin, net::CookieSourceScheme::kSecure);
+-      },
+-      std::move(cookie_predicate));
+-  trust_token_store_->ExecuteOrEnqueue(base::BindOnce(
+-      [](base::RepeatingCallback<bool(const std::string&)> pred,
+-         ClearTrustTokenSessionOnlyDataCallback cb, TrustTokenStore* store) {
+-        bool any_data_deleted = store->ClearDataForPredicate(std::move(pred));
+-        std::move(cb).Run(any_data_deleted);
+-      },
+-      std::move(store_predicate), std::move(callback)));
++  std::move(callback).Run(false);
+ }
+ 
+ void NetworkContext::ClearNetworkingHistoryBetween(
+@@ -1700,7 +1469,7 @@ void NetworkContext::ClearNetworkingHistoryBetween(
+     base::OnceClosure completion_callback) {
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   auto barrier = base::BarrierClosure(3, std::move(completion_callback));
+-  sct_auditing_handler()->ClearPendingReports(barrier);
++  barrier.Run();
+ #else
+   auto barrier = base::BarrierClosure(2, std::move(completion_callback));
+ #endif  // BUIDLFLAG(IS_CT_SUPPORTED)
+@@ -2212,18 +1981,6 @@ void NetworkContext::ClearDomainReliability(
+     mojom::ClearDataFilterPtr filter,
+     DomainReliabilityClearMode mode,
+     ClearDomainReliabilityCallback callback) {
+-  if (domain_reliability_monitor_) {
+-    domain_reliability::DomainReliabilityClearMode dr_mode;
+-    if (mode ==
+-        mojom::NetworkContext::DomainReliabilityClearMode::CLEAR_CONTEXTS) {
+-      dr_mode = domain_reliability::CLEAR_CONTEXTS;
+-    } else {
+-      dr_mode = domain_reliability::CLEAR_BEACONS;
+-    }
+-
+-    domain_reliability_monitor_->ClearBrowsingData(
+-        dr_mode, BuildOriginFilter(std::move(filter)));
+-  }
+   std::move(callback).Run();
+ }
+ 
+@@ -2281,12 +2038,6 @@ void NetworkContext::SetNetworkConditions(
+   ThrottlingController::SetConditions(throttling_profile_id,
+                                       throttling_client_id,
+                                       std::move(network_conditions), block_p2p);
+-
+-  // A WebTransport tears down synchronously but posts its removal from this
+-  // collection, so the iteration remains valid.
+-  for (const auto& web_transport : web_transports_) {
+-    web_transport->NetworkConditionsUpdated(throttling_profile_id);
+-  }
+ }
+ 
+ NetworkContext::IsolatedSession::IsolatedSession() = default;
+@@ -2618,15 +2369,9 @@ void NetworkContext::MaybeEnqueueSCTReport(
+     const net::HostPortPair& host_port_pair,
+     const net::X509Certificate* validated_certificate_chain,
+     const net::SignedCertificateTimestampAndStatusList&
+-        signed_certificate_timestamps) {
+-  sct_auditing_handler()->MaybeEnqueueReport(host_port_pair,
+-                                             validated_certificate_chain,
+-                                             signed_certificate_timestamps);
+-}
++        signed_certificate_timestamps) {}
+ 
+-void NetworkContext::SetSCTAuditingMode(mojom::SCTAuditingMode mode) {
+-  sct_auditing_handler()->SetMode(mode);
+-}
++void NetworkContext::SetSCTAuditingMode(mojom::SCTAuditingMode mode) {}
+ 
+ void NetworkContext::CanSendSCTAuditingReport(
+     base::OnceCallback<void(bool)> callback) {
+@@ -2828,35 +2573,7 @@ void NetworkContext::CreateWebTransport(
+     mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver>
+         url_loader_network_observer,
+     mojom::ClientSecurityStatePtr client_security_state,
+-    const base::UnguessableToken& network_restrictions_id) {
+-  if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(network_restrictions_id,
+-                                                      url, key)) {
+-    mojo::Remote<mojom::WebTransportHandshakeClient> remote_handshake_client(
+-        std::move(pending_handshake_client));
+-    remote_handshake_client->OnHandshakeFailed(
+-        net::WebTransportError(net::ERR_NETWORK_ACCESS_REVOKED));
+-    return;
+-  }
+-  if (throttling_profile_id) {
+-    auto* interceptor = ThrottlingController::GetInterceptorForProfile(
+-        *throttling_profile_id, url);
+-    if (interceptor && interceptor->IsOffline()) {
+-      mojo::Remote<mojom::WebTransportHandshakeClient> remote_handshake_client(
+-          std::move(pending_handshake_client));
+-      remote_handshake_client->OnHandshakeFailed(
+-          net::WebTransportError(net::ERR_INTERNET_DISCONNECTED));
+-      return;
+-    }
+-  }
+-  web_transports_.insert(std::make_unique<WebTransport>(
+-      url, origin, key, fingerprints, application_protocols, congestion_control,
+-      anticipated_concurrent_incoming_unidirectional_streams,
+-      anticipated_concurrent_incoming_bidirectional_streams,
+-      std::move(additional_headers), throttling_profile_id, this,
+-      std::move(pending_handshake_client),
+-      std::move(url_loader_network_observer),
+-      std::move(client_security_state)));
+-}
++    const base::UnguessableToken& network_restrictions_id) {}
+ 
+ void NetworkContext::CreateNetLogExporter(
+     mojo::PendingReceiver<mojom::NetLogExporter> receiver) {
+@@ -3331,19 +3048,11 @@ void NetworkContext::AddDomainReliabilityContextForTesting(
+     const url::Origin& origin,
+     const GURL& upload_url,
+     AddDomainReliabilityContextForTestingCallback callback) {
+-  auto config = std::make_unique<domain_reliability::DomainReliabilityConfig>();
+-  config->origin = origin;
+-  config->include_subdomains = false;
+-  config->collectors.push_back(std::make_unique<GURL>(upload_url));
+-  config->success_sample_rate = 1.0;
+-  config->failure_sample_rate = 1.0;
+-  domain_reliability_monitor_->AddContextForTesting(std::move(config));
+   std::move(callback).Run();
+ }
+ 
+ void NetworkContext::ForceDomainReliabilityUploadsForTesting(
+     ForceDomainReliabilityUploadsForTestingCallback callback) {
+-  domain_reliability_monitor_->ForceUploadsForTesting();
+   std::move(callback).Run();
+ }
+ 
+@@ -3481,15 +3190,6 @@ const net::HttpAuthPreferences* NetworkContext::GetHttpAuthPreferences() const {
+   return &http_auth_merged_preferences_;
+ }
+ 
+-size_t NetworkContext::NumOpenWebTransports() const {
+-  return std::ranges::count(web_transports_, false, &WebTransport::torn_down);
+-}
+-
+-WebTransport* NetworkContext::GetWebTransportForTesting() {
+-  CHECK_EQ(web_transports_.size(), 1u);
+-  return web_transports_.begin()->get();
+-}
+-
+ void NetworkContext::OnHttpAuthDynamicParamsChanged(
+     const mojom::HttpAuthDynamicParams*
+         http_auth_dynamic_network_service_params) {
+@@ -3584,11 +3284,6 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+   builder.SetCertVerifier(IgnoreErrorsCertVerifier::MaybeWrapCertVerifier(
+       *command_line, nullptr, std::move(cert_verifier)));
+ 
+-#if BUILDFLAG(IS_CT_SUPPORTED)
+-  builder.set_sct_auditing_delegate(
+-      std::make_unique<SCTAuditingDelegate>(weak_factory_.GetWeakPtr()));
+-#endif  // BUILDFLAG(IS_CT_SUPPORTED)
+-
+   std::unique_ptr<NetworkServiceNetworkDelegate> network_delegate =
+       std::make_unique<NetworkServiceNetworkDelegate>(
+           params_->enable_referrers,
+@@ -3618,27 +3313,6 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+     builder.set_network_quality_estimator(
+         network_service_->network_quality_estimator());
+   }
+-  trust_token_store_ = std::make_unique<PendingTrustTokenStore>();
+-
+-  base::FilePath trust_token_path;
+-  if (GetFullDataFilePath(
+-          params_->file_paths,
+-          &network::mojom::NetworkContextFilePaths::trust_token_database_name,
+-          trust_token_path)) {
+-    SQLiteTrustTokenPersister::CreateForFilePath(
+-        base::ThreadPool::CreateSequencedTaskRunner(
+-            {base::MayBlock(), kTrustTokenDatabaseTaskPriority,
+-             base::TaskShutdownBehavior::BLOCK_SHUTDOWN}),
+-        trust_token_path, kTrustTokenWriteBufferingWindow,
+-        base::BindOnce(&NetworkContext::FinishConstructingTrustTokenStore,
+-                       weak_factory_.GetWeakPtr()));
+-  } else {
+-    trust_token_store_->OnStoreReady(std::make_unique<TrustTokenStore>(
+-        std::make_unique<InMemoryTrustTokenPersister>(),
+-        std::make_unique<ExpiryInspectingRecordExpiryDelegate>(
+-            network_service()->trust_token_key_commitments())));
+-  }
+-
+   std::unique_ptr<net::StaticHttpUserAgentSettings> user_agent_settings =
+       std::make_unique<net::StaticHttpUserAgentSettings>(
+           params_->accept_language, params_->user_agent);
+@@ -4041,18 +3715,6 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+   }
+ #endif  // BUILDFLAG(IS_CT_SUPPORTED)
+ 
+-  if (params_->enable_domain_reliability) {
+-    domain_reliability_monitor_ =
+-        std::make_unique<domain_reliability::DomainReliabilityMonitor>(
+-            result.url_request_context.get(),
+-            params_->domain_reliability_upload_reporter,
+-            base::BindRepeating(&NetworkContext::CanUploadDomainReliability,
+-                                base::Unretained(this)));
+-    domain_reliability_monitor_->AddBakedInConfigs();
+-    domain_reliability_monitor_->SetDiscardUploads(
+-        params_->discard_domain_reliablity_uploads);
+-  }
+-
+   return result;
+ }
+ 
+@@ -4194,24 +3856,6 @@ void NetworkContext::DestroySocketManager(P2PSocketManager* socket_manager) {
+ }
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+ 
+-void NetworkContext::CanUploadDomainReliability(
+-    const url::Origin& origin,
+-    base::OnceCallback<void(bool)> callback) {
+-  // If the NetworkContextClient hasn't been set yet or has disconnected for
+-  // some reason, just return `false`. This could occur in the case of CCT for
+-  // captive portal -- see crbug.com/446496025 for more details, do the similar
+-  // check to CanSendSCTAuditingReport().
+-  if (!client_) {
+-    std::move(callback).Run(false);
+-    return;
+-  }
+-  client_->OnCanSendDomainReliabilityUpload(
+-      origin,
+-      base::BindOnce([](base::OnceCallback<void(bool)> callback,
+-                        bool allowed) { std::move(callback).Run(allowed); },
+-                     std::move(callback)));
+-}
+-
+ void NetworkContext::OnVerifyCertComplete(uint64_t cert_verify_id, int result) {
+   auto iter = cert_verifier_requests_.find(cert_verify_id);
+   CHECK(iter != cert_verifier_requests_.end());
+@@ -4222,14 +3866,6 @@ void NetworkContext::OnVerifyCertComplete(uint64_t cert_verify_id, int result) {
+   bool pkp_bypassed = false;
+   if (result == net::OK ||
+       result == net::ERR_CERTIFICATE_TRANSPARENCY_REQUIRED) {
+-#if BUILDFLAG(IS_CT_SUPPORTED)
+-    if (url_request_context_->sct_auditing_delegate()) {
+-      url_request_context_->sct_auditing_delegate()->MaybeEnqueueReport(
+-          pending_cert_verify->host_port,
+-          pending_cert_verify->result->verified_cert.get(),
+-          pending_cert_verify->result->scts);
+-    }
+-#endif  // BUILDFLAG(IS_CT_SUPPORTED)
+     net::TransportSecurityState::PKPStatus pin_validity =
+         url_request_context_->transport_security_state()->CheckPublicKeyPins(
+             pending_cert_verify->host_port.host(),
+@@ -4276,14 +3912,6 @@ void NetworkContext::InitializeCorsParams() {
+   acam_preflight_spec_conformant_ = params_->acam_preflight_spec_conformant;
+ }
+ 
+-void NetworkContext::FinishConstructingTrustTokenStore(
+-    std::unique_ptr<SQLiteTrustTokenPersister> persister) {
+-  trust_token_store_->OnStoreReady(std::make_unique<TrustTokenStore>(
+-      std::move(persister),
+-      std::make_unique<ExpiryInspectingRecordExpiryDelegate>(
+-          network_service()->trust_token_key_commitments())));
+-}
+-
+ bool NetworkContext::IsAllowedToUseAllHttpAuthSchemes(
+     const url::SchemeHostPort& scheme_host_port,
+     net::HttpAuth::Target target) {
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+index 89ab24388b175da742339064c9d19ef6a007c9eb..79795a4e7f103dfcc6143c05b02f09dc8813f3e3 100644
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -60,7 +60,6 @@
+ #include "services/network/http_cache_data_remover.h"
+ #include "services/network/logical_invalidation_store.h"
+ #include "services/network/network_qualities_pref_delegate.h"
+-#include "services/network/oblivious_http_request_handler.h"
+ #include "services/network/public/cpp/cors/origin_access_list.h"
+ #include "services/network/public/cpp/network_service_buildflags.h"
+ #include "services/network/public/cpp/originating_process_id.h"
+@@ -409,9 +408,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+       const net::SignedCertificateTimestampAndStatusList&
+           signed_certificate_timestamps);
+   void SetSCTAuditingMode(mojom::SCTAuditingMode mode) override;
+-  SCTAuditingHandler* sct_auditing_handler() {
+-    return sct_auditing_handler_.get();
+-  }
+   void CanSendSCTAuditingReport(base::OnceCallback<void(bool)> callback);
+   void OnNewSCTAuditingReportSent();
+ #endif  // BUILDFLAG(IS_CT_SUPPORTED)
+@@ -787,10 +783,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+       mojo::PendingReceiver<mojom::URLLoaderFactory>
+           url_loader_factory_pending_receiver);
+ 
+-  domain_reliability::DomainReliabilityMonitor* domain_reliability_monitor() {
+-    return domain_reliability_monitor_.get();
+-  }
+-
+   // The http_auth_dynamic_params_ would be used to populate
+   // the |http_auth_merged_preferences| of the given NetworkContext.
+   void OnHttpAuthDynamicParamsChanged(
+@@ -813,19 +805,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   GURL GetNetworkRestrictionResponseUrlForTesting(
+       const base::UnguessableToken& network_restrictions_id) const;
+ 
+-  // Maintains Trust Tokens protocol state
+-  // (https://github.com/WICG/trust-token-api). Used by URLLoader to check
+-  // preconditions before annotating requests with protocol-related headers
+-  // and to store information conveyed in the corresponding responses.
+-  //
+-  // May return null if Trust Tokens support is disabled.
+-  PendingTrustTokenStore* trust_token_store() {
+-    return trust_token_store_.get();
+-  }
+-  const PendingTrustTokenStore* trust_token_store() const {
+-    return trust_token_store_.get();
+-  }
+-  bool are_trust_tokens_blocked() const { return block_trust_tokens_; }
+ 
+   WebBundleManager& GetWebBundleManager() { return web_bundle_manager_; }
+ 
+@@ -1045,13 +1024,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+ 
+   void InitializeCorsParams();
+ 
+-  // If |trust_token_store_| is backed by an asynchronously-constructed (e.g.,
+-  // SQL-based) persistence layer, |FinishConstructingTrustTokenStore|
+-  // constructs and populates |trust_token_store_| once the persister's
+-  // asynchronous initialization has finished.
+-  void FinishConstructingTrustTokenStore(
+-      std::unique_ptr<SQLiteTrustTokenPersister> persister);
+-
+   // Returns whether `scheme_host_port` is allowed to use all HTTP auth
+   // schemes regardless of the AuthSchemes policy.
+   // `scheme_host_port` is the challenging server origin or proxy address.
+@@ -1114,9 +1086,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   // needs to be defined after `shared_dictionary_manager_`.
+   std::unique_ptr<SharedDictionaryManager> shared_dictionary_manager_;
+ 
+-  std::unique_ptr<domain_reliability::DomainReliabilityMonitor>
+-      domain_reliability_monitor_;
+-
+ #if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+   // This must be declared before `url_request_context_owner_` because the
+   // context builder takes a repeating callback referencing it via Unretained.
+@@ -1197,15 +1166,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+ 
+   mojo::ReceiverSet<mojom::SocketFactory> socket_factory_receivers_;
+ 
+-  // See the comment for |trust_token_store()|.
+-  std::unique_ptr<PendingTrustTokenStore> trust_token_store_;
+-
+-  // Ordering: this must be after |trust_token_store_| since the
+-  // TrustTokenQueryAnswerers are provided non-owning pointers to
+-  // |trust_token_store_|.
+-  mojo::UniqueReceiverSet<mojom::TrustTokenQueryAnswerer>
+-      trust_token_query_answerers_;
+-
+ #if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+   // One manager per Document pipe. Ordering: this must be after
+   // `url_request_context_owner_`, which owns the SessionService, and after
+@@ -1215,16 +1175,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+       restricted_device_bound_session_managers_;
+ #endif
+ 
+-  // Whether the user is blocking Trust Tokens, value provided by the
+-  // PrivacySandboxSettings service.
+-  bool block_trust_tokens_ = false;
+-
+ #if BUILDFLAG(ENABLE_WEBSOCKETS)
+   std::unique_ptr<WebSocketFactory> websocket_factory_;
+ #endif  // BUILDFLAG(ENABLE_WEBSOCKETS)
+ 
+-  std::set<std::unique_ptr<WebTransport>, base::UniquePtrComparator>
+-      web_transports_;
+ 
+   // A count of outstanding requests per initiating process.
+   std::map<OriginatingProcessId, uint32_t> loader_count_per_process_;
+@@ -1255,8 +1209,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+   scoped_refptr<certificate_transparency::ChromeRequireCTDelegate>
+       require_ct_delegate_;
+-
+-  std::unique_ptr<SCTAuditingHandler> sct_auditing_handler_;
+ #endif  // BUILDFLAG(IS_CT_SUPPORTED)
+ 
+ #if BUILDFLAG(IS_DIRECTORY_TRANSFER_REQUIRED)
+@@ -1307,10 +1259,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   // manages the lifetiem of a WebBundleURLLoaderFactory object.
+   WebBundleManager web_bundle_manager_;
+ 
+-  // The ohttp_handler_ needs to be destroyed before cookie_manager_, since it
+-  // depends on it indirectly through this context.
+-  ObliviousHttpRequestHandler ohttp_handler_;
+-
+   // Whether all external consumers are expected to provide a non-empty
+   // NetworkAnonymizationKey with all requests. When set, enabled a variety of
+   // DCHECKs on APIs used by external callers.
+diff --git a/services/network/network_service.cc b/services/network/network_service.cc
+index c9962796ee05dc7d06f1a5b3429a86d15dc18573..dfdd3921d43b1391e74530f84125aacc9e188778 100644
+--- a/services/network/network_service.cc
++++ b/services/network/network_service.cc
+@@ -115,7 +115,6 @@
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ #include "net/http/transport_security_state.h"
+-#include "services/network/sct_auditing/sct_auditing_cache.h"
+ #endif
+ 
+ #if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
+@@ -520,19 +519,11 @@ void NetworkService::Initialize(mojom::NetworkServiceParamsPtr params,
+   doh_probe_activator_ = std::make_unique<DelayedDohProbeActivator>(this);
+ #endif
+ 
+-  trust_token_key_commitments_ = std::make_unique<TrustTokenKeyCommitments>();
+-
+   if (params->default_observer) {
+     default_url_loader_network_service_observer_.Bind(
+         std::move(params->default_observer));
+   }
+ 
+-#if BUILDFLAG(IS_CT_SUPPORTED)
+-  constexpr size_t kMaxSCTAuditingCacheEntries = 1024;
+-  sct_auditing_cache_ =
+-      std::make_unique<SCTAuditingCache>(kMaxSCTAuditingCacheEntries);
+-#endif
+-
+ }
+ 
+ NetworkService::~NetworkService() {
+@@ -1031,7 +1022,6 @@ void NetworkService::SetEnvironment(
+ void NetworkService::SetTrustTokenKeyCommitments(
+     const std::string& raw_commitments,
+     base::OnceClosure done) {
+-  trust_token_key_commitments_->ParseAndSet(raw_commitments);
+   std::move(done).Run();
+ }
+ 
+@@ -1055,12 +1045,10 @@ void NetworkService::SetIPv6ReachabilityOverride(bool reachability_override) {
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+ void NetworkService::ClearSCTAuditingCache() {
+-  sct_auditing_cache_->ClearCache();
+ }
+ 
+ void NetworkService::ConfigureSCTAuditing(
+     mojom::SCTAuditingConfigurationPtr configuration) {
+-  sct_auditing_cache_->Configure(std::move(configuration));
+ }
+ 
+ void NetworkService::UpdateCtLogList(std::vector<mojom::CTLogInfoPtr> log_list,
+@@ -1073,7 +1061,6 @@ void NetworkService::UpdateCtLogList(std::vector<mojom::CTLogInfoPtr> log_list,
+ void NetworkService::UpdateCtKnownPopularSCTs(
+     const std::vector<std::vector<uint8_t>>& sct_hashes,
+     UpdateCtLogListCallback callback) {
+-  sct_auditing_cache_->set_popular_scts(std::move(sct_hashes));
+   std::move(callback).Run();
+ }
+ 
+diff --git a/services/network/network_service.h b/services/network/network_service.h
+index 18a67e631d43d6d26292023d3d03de494c1d08bd..feb8c41a6e14028fd7affd8ec1cc13eb263f7ebe 100644
+--- a/services/network/network_service.h
++++ b/services/network/network_service.h
+@@ -371,12 +371,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkService
+   // same object (although the object's state can change on updates to the
+   // commitments). As a consequence, it's safe to store long-lived copies of the
+   // pointer.
+-  const TrustTokenKeyCommitments* trust_token_key_commitments() const {
+-    return trust_token_key_commitments_.get();
+-  }
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+-  SCTAuditingCache* sct_auditing_cache() { return sct_auditing_cache_.get(); }
+ 
+   const std::vector<mojom::CTLogInfoPtr>& log_list() const { return log_list_; }
+ 
+@@ -596,17 +592,12 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkService
+ 
+   bool quic_disabled_ = false;
+ 
+-  // Globally-scoped cryptographic state for the Trust Tokens protocol
+-  // (https://github.com/wicg/trust-token-api), updated via a Mojo IPC and
+-  // provided to NetworkContexts via the getter.
+-  std::unique_ptr<TrustTokenKeyCommitments> trust_token_key_commitments_;
+ 
+ #if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
+   std::unique_ptr<DelayedDohProbeActivator> doh_probe_activator_;
+ #endif
+ 
+ #if BUILDFLAG(IS_CT_SUPPORTED)
+-  std::unique_ptr<SCTAuditingCache> sct_auditing_cache_;
+ 
+   std::vector<mojom::CTLogInfoPtr> log_list_;
+ 
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+index 20865a2081f7da8ac08de92726b3f867f3549e3e..1278adeb45195defad00949b78f7705d4103548c 100644
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -15,7 +15,6 @@
+ #include "base/types/optional_ref.h"
+ #include "base/types/optional_util.h"
+ #include "build/build_config.h"
+-#include "components/domain_reliability/monitor.h"
+ #include "net/base/features.h"
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+@@ -173,10 +172,7 @@ int NetworkServiceNetworkDelegate::OnHeadersReceived(
+ }
+ 
+ void NetworkServiceNetworkDelegate::OnBeforeRedirect(net::URLRequest* request,
+-                                                     const GURL& new_location) {
+-  if (network_context_->domain_reliability_monitor())
+-    network_context_->domain_reliability_monitor()->OnBeforeRedirect(request);
+-}
++                                                     const GURL& new_location) {}
+ 
+ void NetworkServiceNetworkDelegate::OnResponseStarted(net::URLRequest* request,
+                                                       int net_error) {
+@@ -190,11 +186,6 @@ void NetworkServiceNetworkDelegate::OnCompleted(net::URLRequest* request,
+   // this logic into URLLoader's completion method.
+   DCHECK_NE(net::ERR_IO_PENDING, net_error);
+ 
+-  if (network_context_->domain_reliability_monitor()) {
+-    network_context_->domain_reliability_monitor()->OnCompleted(
+-        request, started, net_error);
+-  }
+-
+   ForwardProxyErrors(net_error);
+ }
+ 
+diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
+index 2f8883d6199a04e68b981078248709e96b25e737..e42a4396e4bd300d4ec2c4559117a2870cba6a9c 100644
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -131,8 +131,6 @@
+ #include "services/network/shared_dictionary/shared_dictionary_storage.h"
+ #include "services/network/slop_bucket.h"
+ #include "services/network/ssl_private_key_proxy.h"
+-#include "services/network/trust_tokens/trust_token_request_helper.h"
+-#include "services/network/trust_tokens/trust_token_url_loader_interceptor.h"
+ #include "services/network/url_loader_factory.h"
+ #include "services/network/url_loader_util.h"
+ #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
+@@ -398,8 +396,6 @@ URLLoader::URLLoader(
+       local_network_access_interceptor_(request,
+                                         GetClientSecurityState(),
+                                         options_),
+-      trust_token_interceptor_(TrustTokenUrlLoaderInterceptor::MaybeCreate(
+-          std::move(trust_token_helper_factory))),
+       shared_dictionary_checker_(std::move(shared_dictionary_checker)),
+       origin_access_list_(context.GetOriginAccessList()),
+       cookie_observer_(std::move(cookie_observer)),
+@@ -693,75 +689,6 @@ void URLLoader::SetUpUpload(
+ 
+ void URLLoader::ProcessOutboundTrustTokenInterceptor(
+     const ResourceRequest& request) {
+-  // If no Trust Token parameters are specified, proceed to the next
+-  // interceptor.
+-  if (!request.trust_token_params) {
+-    ScheduleStart();
+-    return;
+-  }
+-  // If trust_token_params exist, the interceptor MUST have been created in the
+-  // URLLoader constructor.
+-  CHECK(trust_token_interceptor_);
+-
+-  // Ask the interceptor if any special load flags are needed.
+-  url_request_->SetLoadFlags(url_request_->load_flags() |
+-                             trust_token_interceptor_->GetAdditionalLoadFlags(
+-                                 request.trust_token_params.value()));
+-
+-  // Delegate the Begin phase of the Trust Token operation to the interceptor.
+-  // The interceptor will asynchronously handle helper creation, calling Begin,
+-  // and determining the outcome.
+-  trust_token_interceptor_->BeginOperation(
+-      request.trust_token_params->operation, url_request_->url(),
+-      url_request_->isolation_info().top_frame_origin().value_or(url::Origin()),
+-      url_request_->extra_request_headers(), request.trust_token_params.value(),
+-      url_request_->net_log(),
+-      // Provide a getter for the TrustTokenAccessObserver.
+-      base::BindOnce(
+-          [](base::WeakPtr<URLLoader> weak_ptr)
+-              -> mojom::TrustTokenAccessObserver* {
+-            return weak_ptr ? weak_ptr->trust_token_observer_.get() : nullptr;
+-          },
+-          weak_ptr_factory_.GetWeakPtr()),
+-      // Provide a getter for the DevTools reporting callback.
+-      base::BindOnce(
+-          [](base::WeakPtr<URLLoader> weak_ptr)
+-              -> base::OnceCallback<void(mojom::TrustTokenOperationResultPtr)> {
+-            if (weak_ptr && weak_ptr->devtools_observer_.get() &&
+-                weak_ptr->devtools_request_id_) {
+-              return base::BindOnce(
+-                  &mojom::DevToolsObserver::OnTrustTokenOperationDone,
+-                  base::Unretained(weak_ptr->devtools_observer_.get()),
+-                  *weak_ptr->devtools_request_id_);
+-            }
+-            return base::OnceCallback<void(
+-                mojom::TrustTokenOperationResultPtr)>();
+-          },
+-          weak_ptr_factory_.GetWeakPtr()),
+-      base::BindOnce(&URLLoader::OnDoneBeginningTrustTokenOperation,
+-                     weak_ptr_factory_.GetWeakPtr()));
+-}
+-
+-void URLLoader::OnDoneBeginningTrustTokenOperation(
+-    base::expected<net::HttpRequestHeaders, net::Error> result) {
+-  // If `result` does not have a value, the operation failed or completed
+-  // locally.
+-  if (!result.has_value()) {
+-    // Defer calling NotifyCompleted to make sure the URLLoader
+-    // finishes initializing before getting deleted.
+-    TaskRunner(url_request_->priority())
+-        ->PostTask(FROM_HERE, base::BindOnce(&URLLoader::NotifyCompleted,
+-                                             weak_ptr_factory_.GetWeakPtr(),
+-                                             result.error()));
+-    return;
+-  }
+-  // Operation succeeded and returned headers to add/overwrite.
+-  // Apply the headers provided by the interceptor.
+-  for (const auto& header_pair : result->GetHeaderVector()) {
+-    url_request_->SetExtraRequestHeaderByName(
+-        header_pair.key, header_pair.value, /*overwrite=*/true);
+-  }
+-  // Trust Token outbound processing is done, proceed to ScheduleStart.
+   ScheduleStart();
+ }
+ 
+@@ -1068,18 +995,6 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
+         net::CookieSettingOverride::kStorageAccessGrantEligibleViaHeader);
+     url_request_->cookie_setting_overrides().Remove(
+         net::CookieSettingOverride::kStorageAccessGrantEligible);
+-
+-    // Request headers added by `trust_token_interceptor_` are computed for the
+-    // initial request origin and must not be sent to a different origin. In
+-    // addition, `trust_token_interceptor_` must handle the cross-origin
+-    // redirect so that subsequent responses are not processed against the
+-    // initial request origin and the operation fails.
+-    if (trust_token_interceptor_) {
+-      for (std::string_view header : TrustTokensRequestHeaders()) {
+-        url_request_->RemoveRequestHeaderByName(header);
+-      }
+-      trust_token_interceptor_->OnCrossOriginRedirect();
+-    }
+   }
+ 
+   DCHECK_EQ(emitted_devtools_raw_request_, emitted_devtools_raw_response_);
+@@ -1245,27 +1160,6 @@ void URLLoader::OnResponseStarted(net::URLRequest* url_request, int net_error) {
+     return;
+   }
+ 
+-  // Parse and remove the Trust Tokens response headers, if any are expected,
+-  // potentially failing the request if an error occurs.
+-  if (response_ && response_->headers && trust_token_interceptor_) {
+-    DCHECK(response_);
+-    trust_token_interceptor_->FinalizeOperation(
+-        *response_->headers.get(),
+-        base::BindOnce(&URLLoader::OnDoneFinalizingTrustTokenOperation,
+-                       weak_ptr_factory_.GetWeakPtr()));
+-    // |this| may have been deleted.
+-    return;
+-  }
+-
+-  ContinueOnResponseStarted();
+-}
+-
+-void URLLoader::OnDoneFinalizingTrustTokenOperation(net::Error error) {
+-  if (error != net::OK) {
+-    NotifyCompleted(error);
+-    // |this| may have been deleted.
+-    return;
+-  }
+   ContinueOnResponseStarted();
+ }
+ 
+@@ -2142,9 +2036,6 @@ void URLLoader::NotifyCompleted(int error_code) {
+     status.decoded_body_length = total_written_bytes_;
+     status.resolve_error_info =
+         url_request_->response_info().resolve_error_info;
+-    if (trust_token_interceptor_ && trust_token_interceptor_->status()) {
+-      status.trust_token_operation_status = *trust_token_interceptor_->status();
+-    }
+     status.cors_error_status = cors_error_status_;
+ 
+     if ((options_ & mojom::kURLLoadOptionSendSSLInfoForCertificateError) &&
+diff --git a/services/network/url_loader.h b/services/network/url_loader.h
+index 185cf7ee07349df29d50a0953d70022af174090a..5390f00029d2c83b093da9baf613f8908659e971 100644
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -643,12 +643,6 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+   // request's URL (from `url_request_`), so `url_request_` must outlive this.
+   std::unique_ptr<FileOpenerForUpload> file_opener_for_upload_;
+ 
+-  // If the request is configured for Trust Tokens
+-  // (https://github.com/WICG/trust-token-api) protocol operations, annotates
+-  // the request with the pertinent request headers and, on receiving the
+-  // corresponding response, processes and strips Trust Tokens response headers.
+-  std::unique_ptr<TrustTokenUrlLoaderInterceptor> trust_token_interceptor_;
+-
+   // This is used to determine whether it is allowed to use a dictionary when
+   // there is a matching shared dictionary for the request.
+   std::unique_ptr<SharedDictionaryAccessChecker> shared_dictionary_checker_;
+diff --git a/services/network/url_loader_factory.cc b/services/network/url_loader_factory.cc
+index 0ab760874a336611c2d6c410a813bb73d4bc15cb..00ce817777673d2a63e6b52e22ec76ded08dcb97 100644
+--- a/services/network/url_loader_factory.cc
++++ b/services/network/url_loader_factory.cc
+@@ -304,43 +304,6 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
+   }
+ 
+   std::unique_ptr<TrustTokenRequestHelperFactory> trust_token_factory;
+-  if (resource_request.trust_token_params) {
+-    trust_token_factory = std::make_unique<TrustTokenRequestHelperFactory>(
+-        context_->trust_token_store(),
+-        context_->network_service()->trust_token_key_commitments(),
+-        // It's safe to use Unretained because |context_| is guaranteed to
+-        // outlive the URLLoader that will own this
+-        // TrustTokenRequestHelperFactory.
+-        base::BindRepeating(&NetworkContext::client,
+-                            base::Unretained(context_)),
+-        // It's safe to access cookie manager for |context_| here because
+-        // NetworkContext::CookieManager outlives the URLLoaders associated with
+-        // the NetworkContext.
+-        base::BindRepeating(
+-            [](NetworkContext* context, const GURL& resource_request_url,
+-               const GURL& top_frame_origin) {
+-              // Private state tokens will be blocked if the user has either
+-              // disabled the anti-abuse content setting or blocked the top
+-              // level site or issuer from storing data through the cookie
+-              // content settings.
+-              return (
+-                  // PST is not disabled through settings.
+-                  !context->are_trust_tokens_blocked() &&
+-                  // and top frame is not blocked.
+-                  context->cookie_manager()
+-                      ->cookie_settings()
+-                      .ArePrivateStateTokensAllowed(top_frame_origin) &&
+-                  // and issuer is not blocked.
+-                  context->cookie_manager()
+-                      ->cookie_settings()
+-                      .ArePrivateStateTokensAllowed(resource_request_url));
+-            },
+-            base::Unretained(context_), resource_request.url,
+-            params_->isolation_info.top_frame_origin()
+-                .value_or(url::Origin())
+-                .GetURL()));
+-  }
+-
+   std::unique_ptr<SharedDictionaryAccessChecker> shared_dictionary_checker;
+   if (context_->GetSharedDictionaryManager()) {
+     if (resource_request.trusted_params &&

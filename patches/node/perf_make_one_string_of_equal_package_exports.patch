@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: make one string of equal package exports
+
+The fields of a package.json are turned into strings again for every module that
+asks for the package it belongs to, and the lazily parsed ones keep their text
+alive, which can be long. Internalize them, so that there is one copy.
+Cost: a string table lookup per field.
+
+diff --git a/src/node_modules.cc b/src/node_modules.cc
+index fb81c03d5c9f7e3cd87caca90113cc9e7e93a633..32ce49677461ffc2081f5078e6124ea6b39c9eb6 100644
+--- a/src/node_modules.cc
++++ b/src/node_modules.cc
+@@ -83,12 +83,22 @@ Local<Array> BindingData::PackageConfig::Serialize(Realm* realm) const {
+                isolate, input.data(), NewStringType::kNormal, input.size())
+         .ToLocalChecked();
+   };
++  // This runs again for every module that asks for the package it belongs to,
++  // and the lazily parsed fields keep their text alive. It can be long.
++  const auto ToUniqueString =
++      [isolate](std::string_view input) -> Local<Primitive> {
++    return String::NewFromUtf8(isolate,
++                               input.data(),
++                               NewStringType::kInternalized,
++                               input.size())
++        .ToLocalChecked();
++  };
+   Local<Value> values[7] = {
+       name.has_value() ? ToString(*name) : Undefined(isolate),
+       main.has_value() ? ToString(*main) : Undefined(isolate),
+       ToString(type),
+-      imports.has_value() ? ToString(*imports) : Undefined(isolate),
+-      exports.has_value() ? ToString(*exports) : Undefined(isolate),
++      imports.has_value() ? ToUniqueString(*imports) : Undefined(isolate),
++      exports.has_value() ? ToUniqueString(*exports) : Undefined(isolate),
+       ToString(file_path),
+       is_private.has_value()
+           ? Boolean::New(isolate, *is_private).As<Primitive>()

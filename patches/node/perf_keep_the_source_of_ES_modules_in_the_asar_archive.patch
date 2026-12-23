@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: keep the source of ES modules in the asar archive
+
+CommonJS sources in an asar archive can be external strings over the mapped file,
+but ES modules were read as a buffer and decoded into the heap. Read them the same
+way. Cost: the BOM is removed here.
+
+diff --git a/lib/internal/modules/esm/load.js b/lib/internal/modules/esm/load.js
+index 03dae22f4b732370320c24dd9f5bed559f012ed5..d6df8243d001bf73b182c32a0ba654e3d11c58ee 100644
+--- a/lib/internal/modules/esm/load.js
++++ b/lib/internal/modules/esm/load.js
+@@ -9,7 +9,7 @@ const {
+ 
+ const { defaultGetFormat } = require('internal/modules/esm/get_format');
+ const { validateAttributes, emitImportAssertionWarning } = require('internal/modules/esm/assert');
+-const { loaderMethods } = require('internal/modules/helpers');
++const { loaderMethods, stripBOM } = require('internal/modules/helpers');
+ 
+ const { Buffer: { from: BufferFrom } } = require('buffer');
+ 
+@@ -35,7 +35,14 @@ function getSourceSync(url, context) {
+     // behavior - DO NOT depend on the patchability in new code: Node.js
+     // internals may stop going through the JavaScript fs module entirely.
+     // Prefer module.registerHooks() or other more formal fs hooks released in the future.
+-    source = loaderMethods.readFileSync(url);
++    if (context?.format === 'module') {
++      // Read the text at once instead of decoding a buffer. For a file in an
++      // archive this is an external string over the mapped file: V8 keeps the
++      // source of a module for as long as the module, but not in its heap.
++      source = stripBOM(loaderMethods.readFileSync(url, 'utf8'));
++    } else {
++      source = loaderMethods.readFileSync(url);
++    }
+   } else if (protocol === 'data:') {
+     const { dataURLProcessor } = require('internal/data_url');  // Only for data: URLs.
+     const result = dataURLProcessor(url);

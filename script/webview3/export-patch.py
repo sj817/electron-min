@@ -2,7 +2,7 @@
 
   python export-patch.py TARGET SPEC.json
 
-TARGET is chromium, node or v8. SPEC.json lists the new patches in order:
+TARGET is chromium, node, v8 or perfetto. SPEC.json lists the new patches in order:
 
   [{"file": "perf_x.patch", "subject": "perf: x", "body": "why",
     "hunks": {"src/a.cc": [""], "BUILD.gn": ["idle-heap-reducer"]}}]
@@ -22,7 +22,8 @@ import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 SRC = os.path.join(ROOT, 'dist/cr161/src')
-REPOS = {'chromium': SRC, 'v8': SRC + '/v8', 'node': SRC + '/third_party/electron_node'}
+REPOS = {'chromium': SRC, 'v8': SRC + '/v8', 'node': SRC + '/third_party/electron_node',
+         'perfetto': SRC + '/third_party/perfetto'}
 
 
 def git(cwd, *args, stdin=None, check=True):

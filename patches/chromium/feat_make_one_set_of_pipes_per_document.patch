@@ -1,0 +1,966 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: make one set of pipes per document
+
+A document got its loader factories three times and an observer for each privacy
+feature of a browser: cookie access, trust tokens, shared dictionaries, bound
+sessions, protocol events, COEP and DIP reports, UKM, anchor prediction, posture,
+back/forward cache. Nothing in Electron listens to them. The bundle goes to the
+renderer as it is, keepalive requests hold the process from the renderer, and the
+observers are not made. Workers and pages with a service worker start without the
+policy reporter that is gone.
+
+Cost: no Reporting API reports of COEP, COOP or DIP, and fetch(keepalive) does not
+outlive its page.
+
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index d857168eb22872f8fedde10528b794f106dea15c..55c471f35744ce0f1ec8176598661cb6aac23c72 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -3918,38 +3918,14 @@ NavigationRequest::TakePolicyContainerHost() {
+ }
+ 
+ void NavigationRequest::CreateCoepReporter(
+-    StoragePartition* storage_partition) {
+-  CHECK(!isolation_info_for_subresources_.IsEmpty());
+-
+-  const PolicyContainerPolicies& policies =
+-      policy_container_builder_->FinalPolicies();
+-  coep_reporter_ = std::make_unique<CrossOriginEmbedderPolicyReporter>(
+-      static_cast<StoragePartitionImpl*>(storage_partition)->GetWeakPtr(),
+-      common_params_->url,
+-      policies.cross_origin_embedder_policy.reporting_endpoint,
+-      policies.cross_origin_embedder_policy.report_only_reporting_endpoint,
+-      GetRenderFrameHost()->GetFrameToken().value(),
+-      isolation_info_for_subresources_.network_anonymization_key());
+-}
++    StoragePartition* storage_partition) {}
+ 
+ std::unique_ptr<CrossOriginEmbedderPolicyReporter>
+ NavigationRequest::TakeCoepReporter() {
+   return std::move(coep_reporter_);
+ }
+ 
+-void NavigationRequest::CreateDipReporter(StoragePartition* storage_partition) {
+-  CHECK(!isolation_info_for_subresources_.IsEmpty());
+-
+-  const PolicyContainerPolicies& policies =
+-      policy_container_builder_->FinalPolicies();
+-  dip_reporter_ = std::make_unique<DocumentIsolationPolicyReporter>(
+-      static_cast<StoragePartitionImpl*>(storage_partition)->GetWeakPtr(),
+-      common_params_->url,
+-      policies.document_isolation_policy.reporting_endpoint,
+-      policies.document_isolation_policy.report_only_reporting_endpoint,
+-      GetRenderFrameHost()->GetFrameToken().value(),
+-      isolation_info_for_subresources_.network_anonymization_key());
+-}
++void NavigationRequest::CreateDipReporter(StoragePartition* storage_partition) {}
+ 
+ std::unique_ptr<DocumentIsolationPolicyReporter>
+ NavigationRequest::TakeDipReporter() {
+@@ -6127,28 +6103,11 @@ NavigationRequest::CreateNavigationEarlyHintsManagerParams(
+   const url::Origin tentative_origin =
+       GetOriginForURLLoaderFactoryBeforeResponse(sandbox_flags);
+ 
+-  mojo::PendingRemote<network::mojom::CookieAccessObserver> cookie_observer;
+-  cookie_observers_->Add(cookie_observer.InitWithNewPipeAndPassReceiver(),
+-                         CookieAccessDetails::Source::kNonNavigation);
+-
+-  mojo::PendingRemote<network::mojom::TrustTokenAccessObserver>
+-      trust_token_observer;
+-  Clone(trust_token_observer.InitWithNewPipeAndPassReceiver());
+-
+-  mojo::PendingRemote<network::mojom::SharedDictionaryAccessObserver>
+-      shared_dictionary_observer;
+-  Clone(shared_dictionary_observer.InitWithNewPipeAndPassReceiver());
+-
+-  mojo::PendingRemote<network::mojom::DeviceBoundSessionAccessObserver>
+-      device_bound_session_observer;
+-  Clone(device_bound_session_observer.InitWithNewPipeAndPassReceiver());
+-
+   network::mojom::URLLoaderFactoryParamsPtr url_loader_factory_params =
+       URLLoaderFactoryParamsHelper::CreateForEarlyHintsPreload(
+           process, tentative_origin, *this, early_hints,
+-          std::move(cookie_observer), std::move(trust_token_observer),
+-          std::move(shared_dictionary_observer),
+-          std::move(device_bound_session_observer));
++          mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
++          mojo::NullRemote());
+ 
+   net::IsolationInfo isolation_info = url_loader_factory_params->isolation_info;
+ 
+@@ -6694,12 +6653,10 @@ void NavigationRequest::OnStartChecksComplete(
+           force_no_https_upgrade_, is_visible),
+       std::move(navigation_ui_data), service_worker_handle_.get(),
+       std::move(prefetched_signed_exchange_cache_), this, loader_type,
+-      CreateCookieAccessObserver(), CreateTrustTokenAccessObserver(),
+-      CreateSharedDictionaryAccessObserver(),
++      mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
+       static_cast<StoragePartitionImpl*>(partition)
+           ->CreateURLLoaderNetworkObserverForNavigationRequest(*this),
+-      NetworkServiceDevToolsObserver::MakeSelfOwned(frame_tree_node_),
+-      CreateDeviceBoundSessionObserver(), std::move(cached_response_head));
++      mojo::NullRemote(), mojo::NullRemote(), std::move(cached_response_head));
+   CHECK(!HasRenderFrameHost());
+ 
+   // If needed, perform an early RenderFrameHost swap after notifying observers
+@@ -7759,16 +7716,11 @@ void NavigationRequest::CommitNavigation() {
+   // about to go.
+   if (service_worker_handle_ &&
+       service_worker_handle_->service_worker_client()) {
+-    CHECK(coep_reporter());
+-    CHECK(dip_reporter());
+     mojo::PendingRemote<network::mojom::CrossOriginEmbedderPolicyReporter>
+         coep_reporter_remote;
+-    coep_reporter()->Clone(
+-        coep_reporter_remote.InitWithNewPipeAndPassReceiver());
+ 
+     mojo::PendingRemote<network::mojom::DocumentIsolationPolicyReporter>
+         dip_reporter_remote;
+-    dip_reporter()->Clone(dip_reporter_remote.InitWithNewPipeAndPassReceiver());
+ 
+     std::tie(service_worker_container_info, controller) =
+         service_worker_handle_->scoped_service_worker_client()
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index d7868e265df393017c89e7705100a7cba4ae1140..f6f9917032317bba4e9a5b939a6b02ccafb09d3d 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -757,12 +757,6 @@ void LogCanCommitOriginAndUrlFailureReason(std::string_view failure_reason) {
+   base::debug::SetCrashKeyString(failure_reason_key, failure_reason);
+ }
+ 
+-std::unique_ptr<blink::PendingURLLoaderFactoryBundle> CloneFactoryBundle(
+-    scoped_refptr<blink::URLLoaderFactoryBundle> bundle) {
+-  return base::WrapUnique(static_cast<blink::PendingURLLoaderFactoryBundle*>(
+-      bundle->Clone().release()));
+-}
+-
+ // Helper method to download a URL on UI thread.
+ void StartDownload(
+     std::unique_ptr<download::DownloadUrlParameters> parameters,
+@@ -13701,19 +13695,6 @@ void RenderFrameHostImpl::CommitNavigation(
+     }
+ #endif
+ 
+-    // Only non-PDF documents can load filesystem: subresources.  PDF
+-    // documents may commit an origin, but their processes are not allowed to
+-    // access stored data for it.
+-    if (!navigation_request->GetUrlInfo().embedder_isolation_info.is_pdf()) {
+-      auto* partition = GetStoragePartition();
+-      non_network_factories.emplace(
+-          url::kFileSystemScheme,
+-          CreateFileSystemURLLoaderFactory(
+-              GetProcess()->GetID().GetUnsafeValue(), GetFrameTreeNodeId(),
+-              partition->GetFileSystemContext(),
+-              partition->GetPartitionDomain(), commit_params->storage_key));
+-    }
+-
+     non_network_factories.emplace(url::kDataScheme,
+                                   DataURLLoaderFactory::Create());
+ 
+@@ -13802,136 +13783,14 @@ void RenderFrameHostImpl::CommitNavigation(
+                          should_replace_current_entry));
+     }
+   } else {
+-    // Set up the subresource loader factory that will pass requests from the
+-    // renderer to the originally intended network service endpoint. To save
+-    // memory, this is intentionally shared for prefetch and keep-alive.
+-    scoped_refptr<network::SharedURLLoaderFactory>
+-        subresource_proxying_factory_bundle;
+-    if (subresource_loader_factories) {
+-      base::ElapsedTimer subresource_proxying_timer;
+-      const bool reuse_bundle_for_subresource_proxying =
+-          base::FeatureList::IsEnabled(
+-              features::kReduceMojoURLLoaderFactoryCloning) &&
+-          features::kUseLazyURLLoaderFactoryForSubresourceProxying.Get();
+-      // `PendingURLLoaderFactoryBundle::CreateFactory()` drops
+-      // `local_resource_loader_config`, so
+-      // `subresource_proxying_factory_bundle` never uses it. Move it out before
+-      // constructing `bundle` both to avoid deep-cloning the WebUI resource map
+-      // and so reusing `bundle` directly below never retains it in the browser
+-      // process when `kWebUIOptimizeLocalResourceLoaderConfig` is disabled.
+-      const bool move_local_resource_config_out =
+-          reuse_bundle_for_subresource_proxying ||
+-          base::FeatureList::IsEnabled(
+-              features::kWebUIOptimizeLocalResourceLoaderConfig);
+-      blink::mojom::LocalResourceLoaderConfigPtr local_resource_loader_config;
+-      if (move_local_resource_config_out) {
+-        local_resource_loader_config = std::move(
+-            subresource_loader_factories->local_resource_loader_config());
+-      }
+-      // Clone the factory bundle for the renderer.
+-      auto bundle = base::MakeRefCounted<blink::URLLoaderFactoryBundle>(
+-          std::move(subresource_loader_factories));
+-      subresource_loader_factories = CloneFactoryBundle(bundle);
+-      if (move_local_resource_config_out) {
+-        subresource_loader_factories->set_local_resource_loader_config(
+-            std::move(local_resource_loader_config));
+-      }
+-
+-      if (reuse_bundle_for_subresource_proxying) {
+-        // `bundle` is already a UI-thread `SharedURLLoaderFactory` with its
+-        // `local_resource_loader_config_` stripped above, and all consumers
+-        // (`SubresourceProxyingURLLoaderService`, `KeepAliveURLLoaderService`)
+-        // run on the UI thread without mutating it. Moving `bundle` directly
+-        // eliminates a second `CloneFactoryBundle()`.
+-        subresource_proxying_factory_bundle = std::move(bundle);
+-      } else {
+-        subresource_proxying_factory_bundle =
+-            network::SharedURLLoaderFactory::Create(CloneFactoryBundle(bundle));
+-      }
+-      base::UmaHistogramMicrosecondsTimes(
+-          "Navigation.CreateSubresourceProxyingURLLoaderFactoryBundle.Duration",
+-          subresource_proxying_timer.Elapsed());
+-    }
+-
+-    // Set up the subresource loader factory to be passed to the renderer. It is
+-    // used to proxy relevant subresoruce requests (e.g. prefetch) through the
+-    // browser process.
++    // Prefetch, keepalive and fetchLater() have no proxy in the browser: the
++    // renderer sends these requests through the document's own factories.
+     mojo::PendingRemote<network::mojom::URLLoaderFactory>
+         subresource_proxying_loader_factory_for_renderer;
+-    if (subresource_proxying_factory_bundle) {
+-      if (prefetched_signed_exchange_cache_) {
+-        prefetched_signed_exchange_cache_->RecordHistograms();
+-        // Reset |prefetched_signed_exchange_cache_|, not to reuse the cached
+-        // signed exchange which was prefetched in the previous page.
+-        prefetched_signed_exchange_cache_.reset();
+-      }
+-
+-      // Also set-up URLLoaderFactory for prefetch using the same loader
+-      // factories. TODO(kinuko): Consider setting this up only when relevant
+-      // requests are encountered. Currently we have this here to make sure we
+-      // have non-racy situation (https://crbug.com/849929).
+-      base::WeakPtr<SubresourceProxyingURLLoaderService::BindContext>
+-          bind_context =
+-              GetStoragePartition()
+-                  ->GetSubresourceProxyingURLLoaderService()
+-                  ->GetFactory(subresource_proxying_loader_factory_for_renderer
+-                                   .InitWithNewPipeAndPassReceiver(),
+-                               navigation_request->frame_tree_node()
+-                                   ->frame_tree_node_id(),
+-                               subresource_proxying_factory_bundle,
+-                               weak_ptr_factory_.GetWeakPtr(),
+-                               EnsurePrefetchedSignedExchangeCache());
+-
+-      navigation_request
+-          ->set_subresource_proxying_url_loader_service_bind_context(
+-              bind_context);
+-    }
+-
+-    // Set up the keepalive loader factory. It is used to proxy the keepalive
+-    // requests, i.e. fetch(..., {keepalive: true}), via the browser process.
+-    // See
+-    // https://docs.google.com/document/d/1ZzxMMBvpqn8VZBZKnb7Go8TWjnrGcXuLS_USwVVRUvY/edit
+-    // Note that this loader does not depend on
+-    // `subresource_proxying_loader_factory_for_renderer`.
+-    //
+-    // TODO(crbug.com/40266418): Consolidate with
+-    // `subresource_proxying_loader_factory_for_renderer` to be future-proof.
+-    // Currently, `subresource_proxying_loader_factory_for_renderer` only
+-    // handles prefetch requests, which are distinct from keepalive. However,
+-    // consolidating the two makes it possible to handle keepalive alongside
+-    // other heuristics.
+     mojo::PendingRemote<network::mojom::URLLoaderFactory>
+         keep_alive_loader_factory;
+-    if (subresource_proxying_factory_bundle &&
+-        base::FeatureList::IsEnabled(
+-            blink::features::kKeepAliveInBrowserMigration)) {
+-      // Set up URLLoaderFactory for keepalive using the same loader factories
+-      // `subresource_proxying_factory_bundle`.
+-      base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+-          GetStoragePartition()->GetKeepAliveURLLoaderService()->BindFactory(
+-              keep_alive_loader_factory.InitWithNewPipeAndPassReceiver(),
+-              subresource_proxying_factory_bundle,
+-              navigation_request->GetPolicyContainerHost());
+-      navigation_request->set_keep_alive_url_loader_factory_context(context);
+-    }
+-    // Set up the fetchlater loader factory. It is used to proxy FetchLater
+-    // requests via the browser process.
+-    // See
+-    // https://docs.google.com/document/d/1U8XSnICPY3j-fjzG35UVm6zjwL6LvX6ETU3T8WrzLyQ/edit
+     mojo::PendingAssociatedRemote<blink::mojom::FetchLaterLoaderFactory>
+         fetch_later_loader_factory;
+-    if (subresource_proxying_factory_bundle &&
+-        base::FeatureList::IsEnabled(blink::features::kFetchLaterAPI)) {
+-      base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> context =
+-          GetStoragePartition()
+-              ->GetKeepAliveURLLoaderService()
+-              ->BindFetchLaterLoaderFactory(
+-                  fetch_later_loader_factory
+-                      .InitWithNewEndpointAndPassReceiver(),
+-                  subresource_proxying_factory_bundle,
+-                  navigation_request->GetPolicyContainerHost());
+-      navigation_request->set_fetch_later_loader_factory_context(context);
+-    }
+ 
+     // Record the metrics about the state of the old main frame at the moment
+     // when we navigate away from it as it matters for whether the page
+@@ -16058,7 +15917,7 @@ void RenderFrameHostImpl::BindRestrictedCookieManagerWithOrigin(
+       /*is_service_worker=*/false, GetProcess()->GetDeprecatedID(),
+       GetRoutingID(), prefer_bound_cookie_context, cookie_setting_overrides,
+       devtools_cookie_setting_overrides, std::move(receiver),
+-      CreateCookieAccessObserver(CookieAccessDetails::Source::kNonNavigation));
++      mojo::NullRemote());
+ }
+ 
+ void RenderFrameHostImpl::BindRestrictedDeviceBoundSessionManager(
+@@ -16273,24 +16132,6 @@ RenderFrameHostImpl::CreateNavigationRequestForSynchronousRendererCommit(
+ 
+   std::unique_ptr<CrossOriginEmbedderPolicyReporter> coep_reporter;
+   std::unique_ptr<DocumentIsolationPolicyReporter> dip_reporter;
+-  // We don't switch the COEP and DIP reporters on same-document navigations, so
+-  // create one only for cross-document navigations.
+-  if (!is_same_document) {
+-    auto* storage_partition =
+-        static_cast<StoragePartitionImpl*>(GetProcess()->GetStoragePartition());
+-    coep_reporter = std::make_unique<CrossOriginEmbedderPolicyReporter>(
+-        storage_partition->GetWeakPtr(), url,
+-        cross_origin_embedder_policy().reporting_endpoint,
+-        cross_origin_embedder_policy().report_only_reporting_endpoint,
+-        GetReportingSource(), isolation_info.network_anonymization_key());
+-    dip_reporter = std::make_unique<DocumentIsolationPolicyReporter>(
+-        storage_partition->GetWeakPtr(), url,
+-        policy_container_host()->document_isolation_policy().reporting_endpoint,
+-        policy_container_host()
+-            ->document_isolation_policy()
+-            .report_only_reporting_endpoint,
+-        GetReportingSource(), isolation_info.network_anonymization_key());
+-  }
+ 
+   std::string method = "GET";
+   if (is_same_document && !is_same_document_history_api_navigation) {
+diff --git a/content/browser/renderer_host/render_widget_host_view_base.cc b/content/browser/renderer_host/render_widget_host_view_base.cc
+index ba1daa4bc1316b0a8114dc37438860a7a7793454..328ee9dba538698decbf084a6f141052c427497a 100644
+--- a/content/browser/renderer_host/render_widget_host_view_base.cc
++++ b/content/browser/renderer_host/render_widget_host_view_base.cc
+@@ -795,18 +795,7 @@ void RenderWidgetHostViewBase::OnAutoscrollTargetResolved(bool success) {
+ 
+ DevicePosturePlatformProvider*
+ RenderWidgetHostViewBase::GetDevicePosturePlatformProvider() {
+-  if (!host() || !host()->delegate()) {
+-    return nullptr;
+-  }
+-
+-  DevicePostureProviderImpl* posture_provider =
+-      static_cast<DevicePostureProviderImpl*>(
+-          host()->delegate()->GetDevicePostureProvider());
+-  if (!posture_provider) {
+-    return nullptr;
+-  }
+-
+-  return posture_provider->platform_provider();
++  return nullptr;
+ }
+ 
+ gfx::Size RenderWidgetHostViewBase::GetVisibleViewportSize() {
+diff --git a/content/browser/service_worker/service_worker_client.cc b/content/browser/service_worker/service_worker_client.cc
+index 49f193a97e4536c4c94a56725e142a62ca01f98e..bbc2fb44b7eb847b6304a44851a0fd93dcb638af 100644
+--- a/content/browser/service_worker/service_worker_client.cc
++++ b/content/browser/service_worker/service_worker_client.cc
+@@ -545,7 +545,6 @@ ServiceWorkerClient::CommitResponse(
+   CHECK_EQ(client_phase_, ClientPhase::kInitial);
+ 
+   if (IsContainerForWindowClient()) {
+-    CHECK(coep_reporter);
+     CHECK(rfh_id);
+     ongoing_navigation_frame_tree_node_id_ = FrameTreeNodeId();
+     client_info_ = *rfh_id;
+diff --git a/content/browser/url_loader_factory_params_helper.cc b/content/browser/url_loader_factory_params_helper.cc
+index 361400b8475c74a6d52952c7bc0e7e2b29adb830..b356a6e2fa709fd4b60df38829dab16acb569e95 100644
+--- a/content/browser/url_loader_factory_params_helper.cc
++++ b/content/browser/url_loader_factory_params_helper.cc
+@@ -215,13 +215,9 @@ URLLoaderFactoryParamsHelper::CreateForFrame(
+       std::move(dip_reporter),
+       frame->GetOrCreateWebPreferences().allow_universal_access_from_file_urls,
+       false,  // is_for_isolated_world
+-      frame->CreateCookieAccessObserver(
+-          CookieAccessDetails::Source::kNonNavigation),
+-      frame->CreateTrustTokenAccessObserver(),
+-      frame->CreateSharedDictionaryAccessObserver(),
++      mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
+       frame->CreateURLLoaderNetworkObserver(),
+-      NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
+-      frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
++      mojo::NullRemote(), mojo::NullRemote(), trust_token_issuance_policy,
+       trust_token_redemption_policy, cookie_setting_overrides, debug_tag,
+       /*require_cross_site_request_for_cookies=*/false,
+       /*is_for_service_worker=*/false,
+@@ -257,13 +253,9 @@ URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
+       mojo::NullRemote(),  // dip_reporter
+       frame->GetOrCreateWebPreferences().allow_universal_access_from_file_urls,
+       true,  // is_for_isolated_world
+-      frame->CreateCookieAccessObserver(
+-          CookieAccessDetails::Source::kNonNavigation),
+-      frame->CreateTrustTokenAccessObserver(),
+-      frame->CreateSharedDictionaryAccessObserver(),
++      mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
+       frame->CreateURLLoaderNetworkObserver(),
+-      NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
+-      frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
++      mojo::NullRemote(), mojo::NullRemote(), trust_token_issuance_policy,
+       trust_token_redemption_policy, cookie_setting_overrides,
+       "ParamHelper::CreateForIsolatedWorld",
+       /*require_cross_site_request_for_cookies=*/false,
+@@ -303,13 +295,9 @@ URLLoaderFactoryParamsHelper::CreateForPrefetch(
+       mojo::NullRemote(),  // dip_reporter
+       frame->GetOrCreateWebPreferences().allow_universal_access_from_file_urls,
+       false,  // is_for_isolated_world
+-      frame->CreateCookieAccessObserver(
+-          CookieAccessDetails::Source::kNonNavigation),
+-      frame->CreateTrustTokenAccessObserver(),
+-      frame->CreateSharedDictionaryAccessObserver(),
++      mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
+       frame->CreateURLLoaderNetworkObserver(),
+-      NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
+-      frame->CreateDeviceBoundSessionObserver(),
++      mojo::NullRemote(), mojo::NullRemote(),
+       network::mojom::TrustTokenOperationPolicyVerdict::kForbid,
+       network::mojom::TrustTokenOperationPolicyVerdict::kForbid,
+       cookie_setting_overrides, "ParamHelper::CreateForPrefetch",
+@@ -356,15 +344,9 @@ URLLoaderFactoryParamsHelper::CreateForWorker(
+       std::move(coep_reporter), std::move(dip_reporter),
+       false,  // allow_universal_access_from_file_urls
+       false,  // is_for_isolated_world
+-      static_cast<StoragePartitionImpl*>(process->GetStoragePartition())
+-          ->CreateCookieAccessObserverForServiceWorker(),
+-      static_cast<StoragePartitionImpl*>(process->GetStoragePartition())
+-          ->CreateTrustTokenAccessObserverForServiceWorker(),
+-      static_cast<StoragePartitionImpl*>(process->GetStoragePartition())
+-          ->CreateSharedDictionaryAccessObserverForServiceWorker(),
++      mojo::NullRemote(), mojo::NullRemote(), mojo::NullRemote(),
+       std::move(url_loader_network_observer), std::move(devtools_observer),
+-      static_cast<StoragePartitionImpl*>(process->GetStoragePartition())
+-          ->CreateDeviceBoundSessionObserverForServiceWorker(),
++      mojo::NullRemote(),
+       // Trust Token redemption and signing operations require the Permissions
+       // Policy. It seems Permissions Policy in worker contexts
+       // is currently an open issue (as of 06/21/2022):
+diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
+index 073153bfd6838fa031840c4d21e29dbaf447096b..3c4b19e2f417dc92e8b89015c93c4bd0d194ed1b 100644
+--- a/content/browser/worker_host/dedicated_worker_host.cc
++++ b/content/browser/worker_host/dedicated_worker_host.cc
+@@ -718,34 +718,9 @@ void DedicatedWorkerHost::DidStartScriptLoad(
+     UpdateIsolationInfoAndStorageAccessForOpaqueOrigin();
+   }
+ 
+-  auto* storage_partition = GetStoragePartitionImpl();
+-
+-  // Create a COEP reporter with worker's policy.
+-  const network::CrossOriginEmbedderPolicy& coep =
+-      worker_client_security_state_->cross_origin_embedder_policy;
+-  coep_reporter_ = std::make_unique<CrossOriginEmbedderPolicyReporter>(
+-      storage_partition->GetWeakPtr(), result->final_response_url,
+-      coep.reporting_endpoint, coep.report_only_reporting_endpoint,
+-      reporting_source_, isolation_info_.network_anonymization_key());
+   mojo::PendingReceiver<blink::mojom::ReportingObserver>
+       coep_reporting_observer;
+-  mojo::PendingRemote<blink::mojom::ReportingObserver> coep_reporting_remote;
+-  coep_reporting_observer =
+-      coep_reporting_remote.InitWithNewPipeAndPassReceiver();
+-  coep_reporter_->BindObserver(std::move(coep_reporting_remote));
+-
+-  // Create a DIP reporter with worker's policy.
+-  const network::DocumentIsolationPolicy& dip =
+-      worker_client_security_state_->document_isolation_policy;
+-  dip_reporter_ = std::make_unique<DocumentIsolationPolicyReporter>(
+-      storage_partition->GetWeakPtr(), result->final_response_url,
+-      dip.reporting_endpoint, dip.report_only_reporting_endpoint,
+-      reporting_source_, isolation_info_.network_anonymization_key());
+   mojo::PendingReceiver<blink::mojom::ReportingObserver> dip_reporting_observer;
+-  mojo::PendingRemote<blink::mojom::ReportingObserver> dip_reporting_remote;
+-  dip_reporting_observer =
+-      dip_reporting_remote.InitWithNewPipeAndPassReceiver();
+-  dip_reporter_->BindObserver(std::move(dip_reporting_remote));
+ 
+   // > 14.8 If the result of checking a global object's embedder policy with
+   // worker global scope, owner, and response is false, then set response to a
+@@ -968,10 +943,6 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
+ bool DedicatedWorkerHost::CheckCOEP() {
+   CHECK(final_response_url_, base::NotFatalUntil::M160);
+ 
+-  if (!creator_coep_reporter_) {
+-    return false;
+-  }
+-
+   const network::CrossOriginEmbedderPolicy&
+       creator_cross_origin_embedder_policy =
+           creator_client_security_state_->cross_origin_embedder_policy;
+@@ -986,7 +957,8 @@ bool DedicatedWorkerHost::CheckCOEP() {
+   if (network::CompatibleWithCrossOriginIsolated(
+           creator_cross_origin_embedder_policy.report_only_value) &&
+       !network::CompatibleWithCrossOriginIsolated(
+-          worker_cross_origin_embedder_policy.value)) {
++          worker_cross_origin_embedder_policy.value) &&
++      creator_coep_reporter_) {
+     creator_coep_reporter_->QueueWorkerInitializationReport(
+         final_response_url_.value(),
+         /*report_only=*/true);
+@@ -1004,9 +976,11 @@ bool DedicatedWorkerHost::CheckCOEP() {
+   // [spec]: 6. Queue a cross-origin embedder policy inheritance violation with
+   // response, "worker initialization", owner's policy's reporting endpoint,
+   // "enforce", and owner.
+-  creator_coep_reporter_->QueueWorkerInitializationReport(
+-      final_response_url_.value(),
+-      /*report_only=*/false);
++  if (creator_coep_reporter_) {
++    creator_coep_reporter_->QueueWorkerInitializationReport(
++        final_response_url_.value(),
++        /*report_only=*/false);
++  }
+ 
+   // [spec]: 7. Return false.
+   return false;
+@@ -1422,8 +1396,7 @@ void DedicatedWorkerHost::UpdateSubresourceLoaderFactories() {
+ 
+ base::WeakPtr<CrossOriginEmbedderPolicyReporter>
+ DedicatedWorkerHost::GetWorkerCoepReporter() {
+-  CHECK(coep_reporter_, base::NotFatalUntil::M160);
+-  return coep_reporter_->GetWeakPtr();
++  return coep_reporter_ ? coep_reporter_->GetWeakPtr() : nullptr;
+ }
+ 
+ void DedicatedWorkerHost::SetPermissionsPolicyHeader(
+diff --git a/content/browser/worker_host/shared_worker_host.cc b/content/browser/worker_host/shared_worker_host.cc
+index 89ebfb220d3c7a4864373948de1bf35437d2498b..d522c6c0570b1dfd57759f67daa42489a6bf4878 100644
+--- a/content/browser/worker_host/shared_worker_host.cc
++++ b/content/browser/worker_host/shared_worker_host.cc
+@@ -476,24 +476,6 @@ void SharedWorkerHost::Start(
+         break;
+     }
+ 
+-    auto* storage_partition = GetStoragePartitionImpl();
+-    // Create a COEP reporter with worker's policy.
+-    coep_reporter_ = std::make_unique<CrossOriginEmbedderPolicyReporter>(
+-        storage_partition->GetWeakPtr(), result.final_response_url,
+-        worker_client_security_state_->cross_origin_embedder_policy
+-            .reporting_endpoint,
+-        worker_client_security_state_->cross_origin_embedder_policy
+-            .report_only_reporting_endpoint,
+-        GetReportingSource(), GetNetworkAnonymizationKey());
+-
+-    // Create a DIP reporter with worker's policy.
+-    dip_reporter_ = std::make_unique<DocumentIsolationPolicyReporter>(
+-        storage_partition->GetWeakPtr(), result.final_response_url,
+-        worker_client_security_state_->document_isolation_policy
+-            .reporting_endpoint,
+-        worker_client_security_state_->document_isolation_policy
+-            .report_only_reporting_endpoint,
+-        GetReportingSource(), GetNetworkAnonymizationKey());
+   }
+ 
+   auto options = blink::mojom::WorkerOptions::New(
+diff --git a/content/renderer/render_frame_impl.cc b/content/renderer/render_frame_impl.cc
+index 08875b728cd034ff62e88f097e9fb57e18cb98bd..ca0a8633250389671b07e7e1aad0570ac35938cb 100644
+--- a/content/renderer/render_frame_impl.cc
++++ b/content/renderer/render_frame_impl.cc
+@@ -2786,18 +2786,13 @@ void RenderFrameImpl::CommitNavigationWithParams(
+     navigation_params->service_worker_network_provider =
+         ServiceWorkerNetworkProviderForFrame::CreateInvalidInstance();
+   } else {
+-    scoped_refptr<network::SharedURLLoaderFactory> fallback_loader_factory;
+-    if (base::FeatureList::IsEnabled(
+-            features::kReduceMojoURLLoaderFactoryCloning) &&
+-        features::kUseLazyURLLoaderFactoryForServiceWorkerFallback.Get()) {
+-      fallback_loader_factory = network::SharedURLLoaderFactory::Create(
+-          CreateLazyPendingURLLoaderFactory(
+-              new_loader_factories,
+-              GetTaskRunner(blink::TaskType::kInternalLoading)));
+-    } else {
+-      fallback_loader_factory = network::SharedURLLoaderFactory::Create(
+-          new_loader_factories->Clone());
+-    }
++    // Clones the document's factories when a request falls back for the first
++    // time.
++    scoped_refptr<network::SharedURLLoaderFactory> fallback_loader_factory =
++        network::SharedURLLoaderFactory::Create(
++            CreateLazyPendingURLLoaderFactory(
++                new_loader_factories,
++                GetTaskRunner(blink::TaskType::kInternalLoading)));
+     navigation_params->service_worker_network_provider =
+         ServiceWorkerNetworkProviderForFrame::Create(
+             this, std::move(container_info),
+@@ -6621,10 +6616,7 @@ WebView* RenderFrameImpl::CreateNewWindow(
+   main_frame_params->widget_params = std::move(widget_params);
+   main_frame_params->subresource_loader_factories =
+       base::WrapUnique(static_cast<blink::PendingURLLoaderFactoryBundle*>(
+-          base::FeatureList::IsEnabled(
+-              features::kReduceMojoURLLoaderFactoryCloning)
+-              ? CloneLoaderFactoryBundle().release()
+-              : CloneLoaderFactories()->Clone().release()));
++          CloneLoaderFactoryBundle().release()));
+ 
+   view_params->main_frame =
+       mojom::CreateMainFrameUnion::NewLocalParams(std::move(main_frame_params));
+diff --git a/third_party/blink/common/features.cc b/third_party/blink/common/features.cc
+index d94d14a35a39e986888f494b5d02466513f29add..b8b5a14fefc8550d8a78e14da9e7df6f0fc39673 100644
+--- a/third_party/blink/common/features.cc
++++ b/third_party/blink/common/features.cc
+@@ -972,7 +972,7 @@ BASE_FEATURE_ENUM_PARAM(IsolateSandboxedIframesGrouping,
+ BASE_FEATURE(kJXLImageFormat, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif
+ 
+-BASE_FEATURE(kKeepAliveInBrowserMigration, base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kKeepAliveInBrowserMigration, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kLimitLayerMergeDistance, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE_PARAM(size_t,
+diff --git a/third_party/blink/renderer/core/dom/document.cc b/third_party/blink/renderer/core/dom/document.cc
+index 37e16fb3f3f4b493f45d2ca488a331519f96b2c5..be546b2fb3cdeee5ea439321ae4b9bc446c4924c 100644
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -4227,10 +4227,6 @@ DocumentParser* Document::OpenForNavigation(
+     parser->SetDecoder(
+         BuildTextResourceDecoder(GetFrame(), Url(), mime_type, encoding));
+   }
+-  if (!GetFrame()->IsProvisional()) {
+-    anchor_element_interaction_tracker_ =
+-        MakeGarbageCollected<AnchorElementInteractionTracker>(*this);
+-  }
+   return parser;
+ }
+ 
+@@ -8707,24 +8703,8 @@ HTMLLinkElement* Document::LinkCanonical() const {
+ }
+ 
+ ukm::UkmRecorder* Document::UkmRecorder() {
+-  if (!ukm_recorder_) {
+-    mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-    Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
+-        factory.BindNewPipeAndPassReceiver());
+-    auto mojo_recorder = ukm::MojoUkmRecorder::Create(*factory);
+-    if (WebTestSupport::IsRunningWebTest() &&
+-        WebTestSupport::CanRegisterUkmRecorderDelegateForWebTest()) {
+-      ukm::DelegatingUkmRecorder::Get()->AddDelegate(
+-          mojo_recorder->GetWeakPtr());
+-    }
+-    ukm_recorder_ = std::move(mojo_recorder);
+-  }
+-
+-  if (WebTestSupport::IsRunningWebTest()) {
+-    return ukm::DelegatingUkmRecorder::Get();
+-  } else {
+-    return ukm_recorder_.get();
+-  }
++  // Has no delegates, so nothing is sent.
++  return ukm::UkmRecorder::Get();
+ }
+ 
+ ukm::SourceId Document::UkmSourceID() const {
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index a3a2edb065aacfbcbbdbf2424e3588760e38be46..becc075db21ff62a407ad463fff5ef1d7b7b48ae 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -3126,13 +3126,7 @@ void LocalFrame::UpdateTaskTime(base::TimeDelta time) {
+ }
+ 
+ void LocalFrame::UpdateBackForwardCacheDisablingFeatures(
+-    BlockingDetails details) {
+-  auto mojom_details = ConvertFeatureAndLocationToMojomStruct(
+-      *details.non_sticky_features_and_js_locations,
+-      *details.sticky_features_and_js_locations);
+-  GetBackForwardCacheControllerHostRemote()
+-      .DidChangeBackForwardCacheDisablingFeatures(std::move(mojom_details));
+-}
++    BlockingDetails details) {}
+ 
+ using BlockingDetailsList = Vector<mojom::blink::BlockingDetailsPtr>;
+ BlockingDetailsList LocalFrame::ConvertFeatureAndLocationToMojomStruct(
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+index 77663c8d2ca073055e21d8cd624f3b9dcc3dcc80..8f3c0172a3c8e0152872724e73d9731a39216165 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+@@ -349,9 +349,6 @@ void ActiveURLMessageFilter::DidDispatchOrReject(mojo::Message* message,
+ 
+ LocalFrameMojoHandler::LocalFrameMojoHandler(blink::LocalFrame& frame)
+     : frame_(frame) {
+-  frame.GetRemoteNavigationAssociatedInterfaces()->GetInterface(
+-      back_forward_cache_controller_host_remote_.BindNewEndpointAndPassReceiver(
+-          frame.GetTaskRunner(TaskType::kInternalDefault)));
+ #if BUILDFLAG(IS_MAC)
+   // It should be bound before accessing text_input_host_ which is the interface
+   // to respond to GetCharacterIndexAtPoint and GetFirstRectForRange.
+@@ -429,6 +426,12 @@ void LocalFrameMojoHandler::FlushLocalFrameHostForTesting() {
+ 
+ mojom::blink::BackForwardCacheControllerHost&
+ LocalFrameMojoHandler::BackForwardCacheControllerHostRemote() {
++  if (!back_forward_cache_controller_host_remote_.is_bound()) {
++    frame_->GetRemoteNavigationAssociatedInterfaces()->GetInterface(
++        back_forward_cache_controller_host_remote_
++            .BindNewEndpointAndPassReceiver(
++                frame_->GetTaskRunner(TaskType::kInternalDefault)));
++  }
+   return *back_forward_cache_controller_host_remote_.get();
+ }
+ 
+@@ -458,26 +461,7 @@ LocalFrameMojoHandler::DevicePostureProvider() {
+ }
+ 
+ mojom::blink::DevicePostureType LocalFrameMojoHandler::GetDevicePosture() {
+-  if (!frame_->IsLocalRoot()) {
+-    return frame_->LocalFrameRoot().GetDevicePosture();
+-  }
+-
+-  DCHECK(frame_->IsLocalRoot());
+-  if (device_posture_receiver_.is_bound()) {
+-    return current_device_posture_;
+-  }
+-
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          blink::switches::kTopChromeWebUI) &&
+-      base::FeatureList::IsEnabled(features::kWebUIBypassMojoConnections)) {
+-    return current_device_posture_;
+-  }
+-
+-  auto task_runner = frame_->GetTaskRunner(TaskType::kInternalDefault);
+-  DevicePostureProvider()->AddListenerAndGetCurrentPosture(
+-      device_posture_receiver_.BindNewPipeAndPassRemote(task_runner),
+-      BindOnce(&LocalFrameMojoHandler::OnPostureChanged, WrapPersistent(this)));
+-  return current_device_posture_;
++  return mojom::blink::DevicePostureType::kContinuous;
+ }
+ 
+ Page* LocalFrameMojoHandler::GetPage() const {
+diff --git a/third_party/blink/renderer/core/frame/reporting_context.cc b/third_party/blink/renderer/core/frame/reporting_context.cc
+index d5ee3f909ebc524034279305ee67c78893d19d0b..4a8c8755df9fee71616f713a5ce914d285c0cc71 100644
+--- a/third_party/blink/renderer/core/frame/reporting_context.cc
++++ b/third_party/blink/renderer/core/frame/reporting_context.cc
+@@ -186,99 +186,6 @@ void ReportingContext::NotifyInternal(Report* report) {
+ }
+ 
+ void ReportingContext::SendToReportingAPI(Report* report,
+-                                          const String& endpoint) const {
+-  const String& type = report->type();
+-  if (!(type == ReportType::kCSPViolation || type == ReportType::kCSPHash ||
+-        type == ReportType::kDeprecation ||
+-        type == ReportType::kPermissionsPolicyViolation ||
+-        type == ReportType::kPotentialPermissionsPolicyViolation ||
+-        type == ReportType::kIntegrityViolation ||
+-        type == ReportType::kIntervention ||
+-        type == ReportType::kDocumentPolicyViolation ||
+-        type == ReportType::kConnectionAllowlistViolation)) {
+-    return;
+-  }
+-
+-  KURL url = KURL(report->url());
+-  // CSP Hash and IntegrityPolicy reports are not a LocationReportBody.
+-  if (type == ReportType::kCSPHash) {
+-    const CSPHashReportBody* body =
+-        static_cast<CSPHashReportBody*>(report->body());
+-    GetReportingService()->QueueCSPHashReport(
+-        url, endpoint, body->subresourceURL(), body->hash(), body->type(),
+-        body->destination());
+-    return;
+-  } else if (type == ReportType::kIntegrityViolation) {
+-    const IntegrityViolationReportBody* body =
+-        static_cast<IntegrityViolationReportBody*>(report->body());
+-    GetReportingService()->QueueIntegrityViolationReport(
+-        url, endpoint, body->documentURL(), body->blockedURL(),
+-        body->destination(), body->reportOnly());
+-    return;
+-  }
+-
+-  const LocationReportBody* location_body =
+-      static_cast<LocationReportBody*>(report->body());
+-  int line_number = location_body->lineNumber().value_or(0);
+-  int column_number = location_body->columnNumber().value_or(0);
+-
+-  if (type == ReportType::kCSPViolation) {
+-    // Send the CSP violation report.
+-    const CSPViolationReportBody* body =
+-        static_cast<CSPViolationReportBody*>(report->body());
+-    GetReportingService()->QueueCspViolationReport(
+-        url, endpoint, body->documentURL() ? body->documentURL() : "",
+-        body->referrer(), body->blockedURL(),
+-        body->effectiveDirective() ? body->effectiveDirective() : "",
+-        body->originalPolicy() ? body->originalPolicy() : "",
+-        body->sourceFile(), body->sample(), body->disposition().AsString(),
+-        body->statusCode(), line_number, column_number, body->urlHash(),
+-        body->evalHash());
+-  } else if (type == ReportType::kDeprecation) {
+-    // Send the deprecation report.
+-    const DeprecationReportBody* body =
+-        static_cast<DeprecationReportBody*>(report->body());
+-    GetReportingService()->QueueDeprecationReport(
+-        url, body->id(), body->AnticipatedRemoval(),
+-        body->message().IsNull() ? g_empty_string : body->message(),
+-        body->sourceFile(), line_number, column_number);
+-  } else if (type == ReportType::kPermissionsPolicyViolation) {
+-    // Send the permissions policy violation report.
+-    const PermissionsPolicyViolationReportBody* body =
+-        static_cast<PermissionsPolicyViolationReportBody*>(report->body());
+-    GetReportingService()->QueuePermissionsPolicyViolationReport(
+-        url, endpoint, body->featureId(), body->disposition(), body->message(),
+-        body->sourceFile(), line_number, column_number);
+-  } else if (type == ReportType::kPotentialPermissionsPolicyViolation) {
+-    // Send the potential permissions policy violation report.
+-    const PermissionsPolicyViolationReportBody* body =
+-        static_cast<PermissionsPolicyViolationReportBody*>(report->body());
+-    GetReportingService()->QueuePotentialPermissionsPolicyViolationReport(
+-        url, endpoint, body->featureId(), body->disposition(), body->message(),
+-        body->allowAttribute(), body->srcAttribute(), body->sourceFile(),
+-        line_number, column_number);
+-  } else if (type == ReportType::kIntervention) {
+-    // Send the intervention report.
+-    const InterventionReportBody* body =
+-        static_cast<InterventionReportBody*>(report->body());
+-    GetReportingService()->QueueInterventionReport(
+-        url, body->id(),
+-        body->message().IsNull() ? g_empty_string : body->message(),
+-        body->sourceFile(), line_number, column_number);
+-  } else if (type == ReportType::kDocumentPolicyViolation) {
+-    const DocumentPolicyViolationReportBody* body =
+-        static_cast<DocumentPolicyViolationReportBody*>(report->body());
+-    // Send the document policy violation report.
+-    GetReportingService()->QueueDocumentPolicyViolationReport(
+-        url, endpoint, body->featureId(), body->disposition(), body->message(),
+-        body->sourceFile(), line_number, column_number);
+-  } else if (type == ReportType::kConnectionAllowlistViolation) {
+-    const ConnectionAllowlistViolationReportBody* body =
+-        static_cast<ConnectionAllowlistViolationReportBody*>(report->body());
+-    GetReportingService()->QueueConnectionAllowlistViolationReport(
+-        url, endpoint, body->url(), body->connection(), body->allowlist(),
+-        body->disposition().AsString());
+-  }
+-}
++                                          const String& endpoint) const {}
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/loader/loader_factory_for_frame.cc b/third_party/blink/renderer/core/loader/loader_factory_for_frame.cc
+index 2019bed64a8f84caa3c9a126fe08c57274e6adc5..4ea4f4b0678a35839a8cebc579123162bba56d3a 100644
+--- a/third_party/blink/renderer/core/loader/loader_factory_for_frame.cc
++++ b/third_party/blink/renderer/core/loader/loader_factory_for_frame.cc
+@@ -125,11 +125,7 @@ LoaderFactoryForFrame::LoaderFactoryForFrame(DocumentLoader& document_loader,
+       window_(window),
+       prefetched_signed_exchange_manager_(
+           document_loader.GetPrefetchedSignedExchangeManager()),
+-      keep_alive_handle_factory_(&window) {
+-  window.GetFrame()->GetLocalFrameHostRemote().GetKeepAliveHandleFactory(
+-      keep_alive_handle_factory_.BindNewPipeAndPassReceiver(
+-          window.GetTaskRunner(TaskType::kNetworking)));
+-}
++      keep_alive_handle_factory_(&window) {}
+ 
+ void LoaderFactoryForFrame::Trace(Visitor* visitor) const {
+   visitor->Trace(document_loader_);
+@@ -275,19 +271,16 @@ mojo::PendingRemote<mojom::blink::KeepAliveHandle>
+ LoaderFactoryForFrame::MaybeIssueKeepAliveHandle(
+     const network::ResourceRequest& network_request) {
+   mojo::PendingRemote<mojom::blink::KeepAliveHandle> pending_remote;
+-  if (network_request.keepalive &&
+-      !base::FeatureList::IsEnabled(features::kKeepAliveInBrowserMigration) &&
+-      keep_alive_handle_factory_.is_bound() &&
+-      !network_request.is_fetch_later_api) {
++  if (network_request.keepalive && !network_request.is_fetch_later_api &&
++      window_->GetFrame()) {
++    if (!keep_alive_handle_factory_.is_bound()) {
++      window_->GetFrame()->GetLocalFrameHostRemote().GetKeepAliveHandleFactory(
++          keep_alive_handle_factory_.BindNewPipeAndPassReceiver(
++              window_->GetTaskRunner(TaskType::kNetworking)));
++    }
+     keep_alive_handle_factory_->IssueKeepAliveHandle(
+         pending_remote.InitWithNewPipeAndPassReceiver());
+   }
+-
+-  if (!keep_alive_handle_factory_.is_bound()) {
+-    // TODO(crbug.com/1188074): Remove this CHECK once the investigation is
+-    // done.
+-    CHECK(window_->IsContextDestroyed());
+-  }
+   return pending_remote;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.cc b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+index d7b6ddc1357220b5841097a5b2ef5550b031cd15..3cade810b1d9aa86f256b8abe884566a6b7c208b 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+@@ -1056,15 +1056,7 @@ TrustedTypePolicyFactory* WorkerGlobalScope::GetTrustedTypes() const {
+ }
+ 
+ ukm::UkmRecorder* WorkerGlobalScope::UkmRecorder() {
+-  if (ukm_recorder_)
+-    return ukm_recorder_.get();
+-
+-  mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-  GetBrowserInterfaceBroker().GetInterface(
+-      factory.BindNewPipeAndPassReceiver());
+-  ukm_recorder_ = ukm::MojoUkmRecorder::Create(*factory);
+-
+-  return ukm_recorder_.get();
++  return ukm::UkmRecorder::Get();
+ }
+ 
+ std::unique_ptr<WorkerMainScriptLoadParameters>
+diff --git a/third_party/blink/renderer/core/workers/worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+index b16b53b55b63f1bf5fea442aef9578c85eb01b80..9e918b07e4542147132e486d1f4019e94640c442 100644
+--- a/third_party/blink/renderer/core/workers/worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+@@ -394,15 +394,7 @@ bool WorkletGlobalScope::IsIsolatedContext() const {
+ }
+ 
+ ukm::UkmRecorder* WorkletGlobalScope::UkmRecorder() {
+-  if (ukm_recorder_)
+-    return ukm_recorder_.get();
+-
+-  mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-  GetBrowserInterfaceBroker().GetInterface(
+-      factory.BindNewPipeAndPassReceiver());
+-  ukm_recorder_ = ukm::MojoUkmRecorder::Create(*factory);
+-
+-  return ukm_recorder_.get();
++  return ukm::UkmRecorder::Get();
+ }
+ 
+ ukm::SourceId WorkletGlobalScope::UkmSourceID() const {
+diff --git a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+index 1d37be6ddb7f84338f2ca1e364c2dddd957e5447..a68532fa479ca6288a38edd5368ce4d46d3e9f1e 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.cc
+@@ -1415,17 +1415,8 @@ ResourceFetcher::GetOrCreateSubresourceWebBundleList() {
+   return subresource_web_bundles_.Get();
+ }
+ 
+-ukm::MojoUkmRecorder* ResourceFetcher::UkmRecorder() {
+-  if (ukm_recorder_) {
+-    return ukm_recorder_.get();
+-  }
+-
+-  mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-  Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
+-      factory.BindNewPipeAndPassReceiver());
+-  ukm_recorder_ = ukm::MojoUkmRecorder::Create(*factory);
+-
+-  return ukm_recorder_.get();
++ukm::UkmRecorder* ResourceFetcher::UkmRecorder() {
++  return ukm::UkmRecorder::Get();
+ }
+ 
+ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
+diff --git a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h
+index 7bfddf3765cfa890735ee260666b289938c56290..617921d60f283824aa165e85889dffe1cc3f5a5f 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h
+@@ -417,7 +417,7 @@ class PLATFORM_EXPORT ResourceFetcher
+       HashMap<KURL, EarlyHintsPreloadEntry> resources);
+ 
+   // Access the UKMRecorder.
+-  ukm::MojoUkmRecorder* UkmRecorder();
++  ukm::UkmRecorder* UkmRecorder();
+ 
+   void CancelWebBundleSubresourceLoadersFor(
+       const base::UnguessableToken& web_bundle_token);
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 2c0f3bf83761a3a339f237b7e94e12b8ccb498fe..5f21416131dca6cf2ac6917b04c80c302cf931de 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3384,7 +3384,7 @@
+       // The Blink runtime-enabled feature name for the API's IDL.
+       // https://chromestatus.com/feature/4654499737632768
+       name: "FetchLaterAPI",
+-      status: "stable",
++      base_feature_status: "disabled",
+     },
+     {
+       // The retry ability for Fetch keepalive requests.

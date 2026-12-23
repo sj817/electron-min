@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: keep the isolate layout without the sandbox
+
+The application's code is trusted, so V8 is built without the sandbox
+(v8_enable_sandbox = false), which needs no table of trusted pointers. Native
+modules that were built with the sandbox read the roots at a fixed offset behind
+four fields that only exist with it. Keep their room, 56 bytes per isolate, so
+that modules work with either setting.
+
+diff --git a/include/v8-internal.h b/include/v8-internal.h
+index 2e7108a6bd0eeaa7633c339a8bd20b77a59a1e76..30f6c92220801c6e4a8ae3dc07d141333e67e0da 100644
+--- a/include/v8-internal.h
++++ b/include/v8-internal.h
+@@ -1083,8 +1083,12 @@ class Internals {
+   static const int kIsolateJSDispatchTableOffset =
+       kIsolateTrustedPointerPublishingScopeOffset + kApiSystemPointerSize;
+ #else
++  // The size of the four fields above, see IsolateData::no_sandbox_padding_.
++  static const int kNoSandboxPaddingSize =
++      kExternalEntityTableSize + 3 * kApiSystemPointerSize;
+   static const int kIsolateJSDispatchTableOffset =
+-      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
++      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize +
++      kNoSandboxPaddingSize;
+ #endif  // V8_ENABLE_SANDBOX
+ #else
+   static const int kIsolateJSDispatchTableOffset =
+diff --git a/src/execution/isolate-data-fields.h b/src/execution/isolate-data-fields.h
+index 3d923b3e64872436a5daffee6025f243b3db71dd..a604f718bea4ca67763f0d5b8e2ed504cf73d8aa 100644
+--- a/src/execution/isolate-data-fields.h
++++ b/src/execution/isolate-data-fields.h
+@@ -99,6 +99,9 @@ namespace v8::internal {
+     shared_trusted_pointer_table)                                            \
+   V(TrustedPointerPublishingScope, kSystemPointerSize,                       \
+     trusted_pointer_publishing_scope)
++#elif defined(V8_COMPRESS_POINTERS)
++#define ISOLATE_DATA_FIELDS_SANDBOX(V) \
++  V(NoSandboxPadding, Internals::kNoSandboxPaddingSize, no_sandbox_padding)
+ #else
+ #define ISOLATE_DATA_FIELDS_SANDBOX(V)
+ #endif  // V8_ENABLE_SANDBOX
+diff --git a/src/execution/isolate-data.h b/src/execution/isolate-data.h
+index 7398d352852ce5436a788e5e462721cfa8aa74bc..b0c2efef0768769309de52536e7a6d83ce22aa23 100644
+--- a/src/execution/isolate-data.h
++++ b/src/execution/isolate-data.h
+@@ -445,6 +445,11 @@ class IsolateData final {
+   TrustedPointerTable trusted_pointer_table_;
+   TrustedPointerTable* shared_trusted_pointer_table_ = nullptr;
+   TrustedPointerPublishingScope* trusted_pointer_publishing_scope_ = nullptr;
++#elif defined(V8_COMPRESS_POINTERS)
++  // Keeps the offsets of what follows. Native modules are compiled with headers
++  // that expect the sandbox, and read the roots at such an offset.
++  [[maybe_unused]] Address no_sandbox_padding_
++      [Internals::kNoSandboxPaddingSize / kSystemPointerSize] = {};
+ #endif  // V8_ENABLE_SANDBOX
+ 
+   JSDispatchTable js_dispatch_table_;

@@ -1,0 +1,1829 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: leave web browser services out of content
+
+Removes the ways into prefetch, prerendering and speculation rules, the
+back/forward cache, signed exchanges, federated login, digital credentials,
+one-time codes, payments, background sync and fetch, push, content index, cookie
+subscriptions, bounce tracking, performance observers, cross-origin storage,
+storage access handles, trust tokens, contacts, installed apps, managed
+configuration, HID, USB, sensors, vibration, posture, compute pressure,
+presentation, speech, on-device models, translation, VR and WebRTC logging. A
+frame or worker that asks for an interface without a binder gets a closed pipe
+instead of a killed renderer. WebAuthn, geolocation, local fonts, file system
+access and the media pipes stay.
+
+diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
+index 857f03f599e9b37343490a318d0244f022b88949..8f4398117ad381a18bf8d091c7f5753dfe854e6c 100644
+--- a/content/browser/browser_context_impl.cc
++++ b/content/browser/browser_context_impl.cc
+@@ -77,31 +77,7 @@ BrowserContextImpl* BrowserContextImpl::From(BrowserContext* self) {
+   return self->impl();
+ }
+ 
+-void BrowserContextImpl::MaybeCleanupBtm() {
+-  base::ScopedClosureRunner quit_runner(btm_cleanup_loop_.QuitClosure());
+-  // Don't attempt to delete the database if the BTM feature is enabled; we need
+-  // it.
+-  if (base::FeatureList::IsEnabled(features::kBtm)) {
+-    return;
+-  }
+-
+-  // Don't attempt to delete the database if this browser context should never
+-  // have BTM enabled. (This is important for embedders like ChromeOS, which
+-  // have internal non-user-facing browser contexts. We don't want to touch
+-  // them.)
+-  if (!GetContentClient()->browser()->ShouldEnableBtm(self_)) {
+-    return;
+-  }
+-
+-  // Don't attempt to delete the database if this browser context doesn't write
+-  // to disk. (This is important for embedders like Chrome, which can make OTR
+-  // browser contexts share the same data directory as a non-OTR context.)
+-  if (self_->IsOffTheRecord()) {
+-    return;
+-  }
+-
+-  BtmStorage::DeleteDatabaseFiles(GetBtmFilePath(self_), quit_runner.Release());
+-}
++void BrowserContextImpl::MaybeCleanupBtm() {}
+ 
+ void BrowserContextImpl::WaitForBtmCleanupForTesting() {
+   btm_cleanup_loop_.Run();
+@@ -110,15 +86,6 @@ void BrowserContextImpl::WaitForBtmCleanupForTesting() {
+ BrowserContextImpl::BrowserContextImpl(BrowserContext* self) : self_(self) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+ 
+-  background_sync_scheduler_ = base::MakeRefCounted<BackgroundSyncScheduler>();
+-
+-  // Run MaybeCleanupBtm() very soon. We can't call it right now because it
+-  // calls a virtual function (BrowserContext::IsOffTheRecord()), which causes
+-  // undefined behavior since we're called by the BrowserContext constructor
+-  // and the method is not implemented by that class.
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(&BrowserContextImpl::MaybeCleanupBtm,
+-                                weak_factory_.GetWeakPtr()));
+ }
+ 
+ BrowserContextImpl::~BrowserContextImpl() {
+@@ -278,11 +245,6 @@ media::WebrtcVideoPerfHistory* BrowserContextImpl::GetWebrtcVideoPerfHistory() {
+ void BrowserContextImpl::ShutdownStoragePartitions() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+ 
+-  // The BackgroundSyncScheduler keeps raw pointers to partitions; clear it
+-  // first.
+-  CHECK(background_sync_scheduler_->HasOneRef(), base::NotFatalUntil::M159);
+-  background_sync_scheduler_.reset();
+-
+   // `PrefetchService` (and its owned `PrefetchContainer`s, cookie listeners,
+   // and origin probers) accesses the default `StoragePartition`; shut it down
+   // before resetting `storage_partition_map_` so pending callbacks cannot
+@@ -371,28 +333,8 @@ storage::ExternalMountPoints* BrowserContextImpl::GetMountPoints() {
+ }
+ 
+ PrefetchService* BrowserContextImpl::GetPrefetchService() {
+-  // `prefetch_service_` is destroyed in `ShutdownStoragePartitions()` and must
+-  // not be recreated afterwards (e.g. because creating and using it could
+-  // recreate `storage_partition_map_`). This must not be called when
+-  // `ShutdownStarted()` is `true` (or after `ShutdownStoragePartitions()`),
+-  // but temporarily returns null in those cases before M163 in official
+-  // builds, where the `CHECK()`s below are non-fatal.
+-  // TODO(crbug.com/582909503): Remove the early return once the `CHECK()`s
+-  // become fatal in M163.
+-  CHECK(!will_be_destroyed_soon_, base::NotFatalUntil::M163);
+-  CHECK(!storage_partitions_shut_down_, base::NotFatalUntil::M163);
+-  if (will_be_destroyed_soon_ || storage_partitions_shut_down_) {
+-    return nullptr;
+-  }
+-  if (!prefetch_service_) {
+-    base::ElapsedTimer timer;
+-    prefetch_service_ = std::make_unique<PrefetchService>(self_);
+-    base::UmaHistogramMicrosecondsTimes(
+-        "Preloading.Prefetch.PrefetchService.ServiceCreationTime",
+-        timer.Elapsed());
+-  }
+-
+-  return prefetch_service_.get();
++  // Nothing asks for prefetches: callers handle null.
++  return nullptr;
+ }
+ 
+ webid::InMemoryFederatedPermissionContext*
+@@ -441,32 +383,8 @@ void BrowserContextImpl::WriteIntoTrace(
+   proto->set_id(UniqueId());
+ }
+ 
+-namespace {
+-bool ShouldEnableBtm(BrowserContext* browser_context) {
+-  if (!base::FeatureList::IsEnabled(features::kBtm)) {
+-    return false;
+-  }
+-
+-  if (!GetContentClient()->browser()->ShouldEnableBtm(browser_context)) {
+-    return false;
+-  }
+-
+-  return true;
+-}
+-}  // namespace
+-
+ BtmServiceImpl* BrowserContextImpl::GetBtmService() {
+-  if (!btm_service_) {
+-    if (!ShouldEnableBtm(self_)) {
+-      return nullptr;
+-    }
+-    btm_service_ = std::make_unique<BtmServiceImpl>(
+-        base::PassKey<BrowserContextImpl>(), self_);
+-    GetContentClient()->browser()->OnBtmServiceCreated(self_,
+-                                                       btm_service_.get());
+-  }
+-
+-  return btm_service_.get();
++  return nullptr;
+ }
+ 
+ void BrowserContextImpl::RegisterKeepAliveHandle(
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+index 8bacbc5c2d878dba6c31cc72f2e72b7e3369d3b4..7e6fa1f8e06109498147ac8226e0701c99d4ac28 100644
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -271,66 +271,6 @@ namespace internal {
+ 
+ namespace {
+ 
+-void BindTranslationManagerForFrame(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<blink::mojom::TranslationManager> receiver) {
+-  GetContentClient()->browser()->BindTranslationManager(
+-      host->GetProcess(), host->GetBrowserContext(),
+-      &RenderFrameHostImpl::From(host)->document_associated_data(),
+-      host->GetLastCommittedOrigin(), std::move(receiver));
+-}
+-
+-template <typename WorkerHost>
+-void BindTranslationManagerForWorker(
+-    WorkerHost* host,
+-    mojo::PendingReceiver<blink::mojom::TranslationManager> receiver) {
+-  auto* process_host = host->GetProcessHost();
+-  GetContentClient()->browser()->BindTranslationManager(
+-      process_host, process_host->GetBrowserContext(), host,
+-      host->GetWorkerStorageKey().origin(), std::move(receiver));
+-}
+-
+-void BindTranslationManagerForServiceWorker(
+-    ServiceWorkerHost* host,
+-    mojo::PendingReceiver<blink::mojom::TranslationManager> receiver) {
+-  if (auto* process_host =
+-          RenderProcessHost::FromID(host->worker_process_id())) {
+-    GetContentClient()->browser()->BindTranslationManager(
+-        process_host, process_host->GetBrowserContext(), host,
+-        host->GetBucketStorageKey().origin(), std::move(receiver));
+-  }
+-}
+-
+-void BindLanguageDetectionDriverForFrame(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<
+-        language_detection::mojom::ContentLanguageDetectionDriver> receiver) {
+-  GetContentClient()->browser()->BindLanguageDetectionDriver(
+-      host->GetBrowserContext(),
+-      &RenderFrameHostImpl::From(host)->document_associated_data(),
+-      std::move(receiver));
+-}
+-
+-template <typename WorkerHost>
+-void BindLanguageDetectionDriverForWorker(
+-    WorkerHost* host,
+-    mojo::PendingReceiver<
+-        language_detection::mojom::ContentLanguageDetectionDriver> receiver) {
+-  GetContentClient()->browser()->BindLanguageDetectionDriver(
+-      host->GetProcessHost()->GetBrowserContext(), host, std::move(receiver));
+-}
+-
+-void BindLanguageDetectionDriverForServiceWorker(
+-    ServiceWorkerHost* host,
+-    mojo::PendingReceiver<
+-        language_detection::mojom::ContentLanguageDetectionDriver> receiver) {
+-  if (auto* process_host =
+-          RenderProcessHost::FromID(host->worker_process_id())) {
+-    GetContentClient()->browser()->BindLanguageDetectionDriver(
+-        process_host->GetBrowserContext(), host, std::move(receiver));
+-  }
+-}
+-
+ #if BUILDFLAG(IS_MAC)
+ void BindTextInputHost(
+     mojo::PendingReceiver<blink::mojom::TextInputHost> receiver) {
+@@ -340,12 +280,6 @@ void BindTextInputHost(
+ }
+ #endif
+ 
+-void BindUkmRecorderFactory(
+-    mojo::PendingReceiver<ukm::mojom::UkmRecorderFactory> receiver) {
+-  metrics::UkmRecorderFactoryImpl::Create(ukm::UkmRecorder::Get(),
+-                                          std::move(receiver));
+-}
+-
+ void BindColorChooserFactoryForFrame(
+     RenderFrameHost* host,
+     mojo::PendingReceiver<blink::mojom::ColorChooserFactory> receiver) {
+@@ -636,63 +570,6 @@ BindServiceWorkerReceiverForStorageKeyAndBucketContext(
+       base::Unretained(host), method);
+ }
+ 
+-template <typename Interface>
+-void EmptyBinderForFrame(RenderFrameHost* host,
+-                         mojo::PendingReceiver<Interface> receiver) {
+-  DVLOG(1) << "Empty binder for interface " << Interface::Name_
+-           << " for the frame/document scope";
+-}
+-
+-void BindVibrationManager(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<device::mojom::VibrationManager> receiver) {
+-  if (host->IsNestedWithinFencedFrame()) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(), bad_message::BadMessageReason::
+-                                BIBI_BIND_VIBRATION_MANAGER_FOR_FENCED_FRAME);
+-    return;
+-  }
+-  GetDeviceService().BindVibrationManager(
+-      std::move(receiver), static_cast<RenderFrameHostImpl*>(host)
+-                               ->CreateVibrationManagerListener());
+-}
+-
+-#if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+-void BindPressureManager(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<blink::mojom::WebPressureManager> receiver) {
+-  if (!network::IsOriginPotentiallyTrustworthy(
+-          host->GetLastCommittedOrigin())) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(), bad_message::BadMessageReason::
+-                                BIBI_BIND_PRESSURE_MANAGER_FOR_INSECURE_ORIGIN);
+-    return;
+-  }
+-
+-  if (host->IsNestedWithinFencedFrame()) {
+-    // The renderer is supposed to disallow the use of compute pressure API
+-    // when inside a fenced frame. Anything getting past the renderer checks
+-    // must be marked as a bad request.
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(), bad_message::BadMessageReason::
+-                                BIBI_BIND_PRESSURE_MANAGER_FOR_FENCED_FRAME);
+-    return;
+-  }
+-
+-  if (!host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kComputePressure)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_PRESSURE_MANAGER_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  PressureServiceForFrame::GetOrCreateForCurrentDocument(host)->BindReceiver(
+-      std::move(receiver));
+-}
+-#endif  // BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+-
+ void BindMediaPlayerObserverClientHandler(
+     RenderFrameHost* frame_host,
+     mojo::PendingReceiver<media::mojom::MediaPlayerObserverClient> receiver) {
+@@ -730,73 +607,6 @@ void BindImageCaptureImpl(
+   ImageCaptureImpl::Create(frame_host, std::move(receiver));
+ }
+ 
+-void BindCrossOriginStorageManager(
+-    RenderFrameHost* frame_host,
+-    mojo::PendingReceiver<blink::mojom::CrossOriginStorageManager> receiver) {
+-  if (!frame_host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kCrossOriginStorage)) {
+-    // Drop cleanly rather than reporting a bad message: pre-commit frames and
+-    // reused `RenderFrameHost`s transitioning off an initial empty document can
+-    // race unassociated `BrowserInterfaceBroker` requests with
+-    // `NavigationClient` commits.
+-    return;
+-  }
+-  CrossOriginStorageManagerImpl::BindForFrame(frame_host, std::move(receiver));
+-}
+-
+-void BindCrossOriginStorageManagerForDedicatedWorker(
+-    DedicatedWorkerHost* host,
+-    mojo::PendingReceiver<blink::mojom::CrossOriginStorageManager> receiver) {
+-  // TODO(crbug.com/562705553): Check the Permissions Policy on
+-  // `DedicatedWorkerHost` itself once it tracks its own Permissions Policy,
+-  // instead of checking the ancestor `RenderFrameHost`.
+-  auto* ancestor_render_frame_host = host->GetAncestorRenderFrameHost();
+-  if (!ancestor_render_frame_host ||
+-      !ancestor_render_frame_host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kCrossOriginStorage)) {
+-    // Drop cleanly rather than reporting a bad message: the ancestor frame may
+-    // be detached, or a synchronous `about:blank` commit may have downgraded
+-    // its Permissions Policy without terminating this live `DedicatedWorker`.
+-    return;
+-  }
+-  CrossOriginStorageManagerImpl::BindForWorker(
+-      host, host->GetProcessHost(), host->GetWorkerStorageKey(),
+-      host->creator_cos_scope_ceiling(), host->creator_document(),
+-      std::move(receiver));
+-}
+-
+-void BindCrossOriginStorageManagerForSharedWorker(
+-    SharedWorkerHost* host,
+-    mojo::PendingReceiver<blink::mojom::CrossOriginStorageManager> receiver) {
+-  // Without `PermissionsPolicyForSharedWorkers`, shared workers have no
+-  // initialized Permissions Policy to inherit from or restrict via headers.
+-  // Disallow Cross-Origin Storage in shared workers until that feature is
+-  // enabled, preventing Permissions Policy bypasses.
+-  if (!base::FeatureList::IsEnabled(
+-          blink::features::kPermissionsPolicyForSharedWorkers) ||
+-      !host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kCrossOriginStorage)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcessHost(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_CROSS_ORIGIN_STORAGE_MANAGER_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  CrossOriginStorageManagerImpl::BindForWorker(
+-      host, host->GetProcessHost(), host->GetWorkerStorageKey(),
+-      host->creator_cos_scope_ceiling(), host->creator_document(),
+-      std::move(receiver));
+-}
+-
+-void BindDevicePostureProvider(
+-    RenderFrameHost* frame_host,
+-    mojo::PendingReceiver<blink::mojom::DevicePostureProvider> receiver) {
+-  DevicePostureProviderImpl::GetOrCreate(
+-      WebContents::FromRenderFrameHost(frame_host))
+-      ->Bind(std::move(receiver));
+-}
+-
+ void BindPictureInPictureService(
+     RenderFrameHost* host,
+     mojo::PendingReceiver<blink::mojom::PictureInPictureService> receiver) {
+@@ -822,24 +632,6 @@ void BindPictureInPictureService(
+   PictureInPictureServiceImpl::Create(host, std::move(receiver));
+ }
+ 
+-void BindWebOTPService(
+-    RenderFrameHost* host,
+-    mojo::PendingReceiver<blink::mojom::WebOTPService> receiver) {
+-  // Blink checks the "otp-credentials" Permissions Policy before requesting
+-  // WebOTPService, but a compromised renderer can skip that check.
+-  if (!host->IsFeatureEnabled(
+-          network::mojom::PermissionsPolicyFeature::kOTPCredentials)) {
+-    bad_message::ReceivedBadMessage(
+-        host->GetProcess(),
+-        bad_message::BadMessageReason::
+-            BIBI_BIND_WEBOTP_SERVICE_BLOCKED_BY_PERMISSIONS_POLICY);
+-    return;
+-  }
+-
+-  RenderFrameHostImpl::From(host)->BindWebOTPServiceReceiver(
+-      std::move(receiver));
+-}
+-
+ template <auto Method, typename Interface>
+ void BindRenderFrameHostImpl(RenderFrameHost* host,
+                              mojo::PendingReceiver<Interface> receiver)
+@@ -856,24 +648,6 @@ void BindRenderFrameHostImpl(RenderFrameHost* host,
+ void PopulateBinderMapWithContext(
+     RenderFrameHostImpl* host,
+     mojo::BinderMapWithContext<RenderFrameHost*>* map) {
+-  // Register empty binders for interfaces not bound by content but requested
+-  // by blink.
+-  // This avoids renderer kills when no binder is found in the absence of the
+-  // production embedder (such as in tests).
+-  map->Add<blink::mojom::NoStatePrefetchProcessor>(
+-      &EmptyBinderForFrame<blink::mojom::NoStatePrefetchProcessor>);
+-  map->Add<payments::mojom::PaymentRequest>(
+-      &EmptyBinderForFrame<payments::mojom::PaymentRequest>);
+-  map->Add<blink::mojom::AnchorElementMetricsHost>(
+-      &EmptyBinderForFrame<blink::mojom::AnchorElementMetricsHost>);
+-  map->Add<blink::mojom::CredentialManager>(
+-      &EmptyBinderForFrame<blink::mojom::CredentialManager>);
+-  map->Add<blink::mojom::LCPCriticalPathPredictorHost>(
+-      &EmptyBinderForFrame<blink::mojom::LCPCriticalPathPredictorHost>);
+-  map->Add<blink::mojom::ScriptToolHost>(
+-      &EmptyBinderForFrame<blink::mojom::ScriptToolHost>);
+-  map->Add<blink::mojom::WebInstallService>(
+-      &EmptyBinderForFrame<blink::mojom::WebInstallService>);
+ 
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kExposeInternalsForTesting)) {
+@@ -886,22 +660,9 @@ void PopulateBinderMapWithContext(
+         }));
+   }
+ 
+-  map->Add<blink::mojom::DeclarativePerformanceObserverHost>(
+-      base::BindRepeating(&DeclarativePerformanceObserver::Bind));
+ #if !BUILDFLAG(IS_ANDROID)
+-  map->Add<media::mojom::SpeechRecognitionContext>(
+-      &EmptyBinderForFrame<media::mojom::SpeechRecognitionContext>);
+-  map->Add<media::mojom::SpeechRecognitionClientBrowserInterface>(
+-      &EmptyBinderForFrame<
+-          media::mojom::SpeechRecognitionClientBrowserInterface>);
+-  map->Add<media::mojom::MediaFoundationRendererNotifier>(
+-      &EmptyBinderForFrame<media::mojom::MediaFoundationRendererNotifier>);
+-  map->Add<media::mojom::MediaPlayerObserverClient>(
+-      &EmptyBinderForFrame<media::mojom::MediaPlayerObserverClient>);
+ #endif
+ #if BUILDFLAG(ENABLE_UNHANDLED_TAP)
+-  map->Add<blink::mojom::UnhandledTapNotifier>(
+-      &EmptyBinderForFrame<blink::mojom::UnhandledTapNotifier>);
+ #endif
+ 
+   map->Add<blink::mojom::AudioContextManager>(
+@@ -918,11 +679,9 @@ void PopulateBinderMapWithContext(
+ 
+ #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+   if (base::FeatureList::IsEnabled(blink::features::kComputePressure)) {
+-    map->Add<blink::mojom::WebPressureManager>(&BindPressureManager);
+   }
+ #endif  // BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+ 
+-  map->Add<blink::mojom::ContactsManager>(&ContactsManagerImpl::Create);
+ 
+   map->Add<blink::mojom::ContentSecurityNotifier>(base::BindRepeating(
+       [](RenderFrameHost* host,
+@@ -934,15 +693,12 @@ void PopulateBinderMapWithContext(
+       }));
+ 
+   if (base::FeatureList::IsEnabled(blink::features::kCrossOriginStorage)) {
+-    map->Add<blink::mojom::CrossOriginStorageManager>(
+-        base::BindRepeating(&BindCrossOriginStorageManager));
+   }
+ 
+   map->Add<blink::mojom::DedicatedWorkerHostFactory>(
+       &BindRenderFrameHostImpl<
+           &RenderFrameHostImpl::CreateDedicatedWorkerHostFactory>);
+ 
+-  map->Add<blink::mojom::DevicePostureProvider>(&BindDevicePostureProvider);
+ 
+   map->Add<blink::mojom::FeatureObserver>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetFeatureObserver>);
+@@ -978,43 +734,22 @@ void PopulateBinderMapWithContext(
+   map->Add<network::mojom::P2PSocketManager>(&BindSocketManager);
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+ 
+-  map->Add<blink::mojom::PeerConnectionTrackerHost>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::BindPeerConnectionTrackerHost>);
+ 
+   map->Add<blink::mojom::PermissionService>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::CreatePermissionService>);
+ 
+-  map->Add<blink::mojom::PresentationReceiverService>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::GetPresentationReceiverService>);
+ 
+-  map->Add<blink::mojom::PresentationService>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetPresentationService>);
+ 
+   map->Add<blink::mojom::QuotaManagerHost>(&BindQuotaManagerHost);
+ 
+-  map->Add<blink::mojom::ReportingServiceProxy>(
+-      &CreateReportingServiceProxyForFrame);
+ 
+   map->Add<blink::mojom::SharedWorkerConnector>(&BindSharedWorkerConnector);
+ 
+-  map->Add<media::mojom::SpeechRecognizer>(
+-      &EmptyBinderForFrame<media::mojom::SpeechRecognizer>);
+ 
+-  map->Add<blink::mojom::SpeechSynthesis>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetSpeechSynthesis>);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+-  map->Add<blink::mojom::DeviceAPIService>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetDeviceInfoService>);
+-  map->Add<blink::mojom::ManagedConfigurationService>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::GetManagedConfigurationService>);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+-  map->Add<blink::mojom::WebUsbService>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::CreateWebUsbService>);
+ 
+   map->Add<blink::mojom::WebSocketConnector>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::CreateWebSocketConnector>);
+@@ -1036,14 +771,8 @@ void PopulateBinderMapWithContext(
+       base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+ 
+-  map->Add<blink::mojom::WebSensorProvider>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetSensorProvider>);
+ 
+-  map->Add<payments::mojom::PaymentManager>(
+-      &EmptyBinderForFrame<payments::mojom::PaymentManager>);
+ 
+-  map->Add<blink::mojom::PushMessaging>(
+-      &EmptyBinderForFrame<blink::mojom::PushMessaging>);
+ 
+   // BrowserMainLoop::GetInstance() may be null on unit tests.
+   if (BrowserMainLoop::GetInstance()) {
+@@ -1070,8 +799,6 @@ void PopulateBinderMapWithContext(
+         &DocumentMediaStreamHostTracker::BindVideoCaptureHost));
+   }
+ 
+-  map->Add<blink::mojom::RTCLoggingDispatcher>(
+-      base::BindRepeating(&RTCLoggingDispatcherImpl::Create));
+ 
+   map->Add<blink::mojom::RendererAudioInputStreamFactory>(
+       &BindRenderFrameHostImpl<
+@@ -1101,25 +828,7 @@ void PopulateBinderMapWithContext(
+       &BindRenderFrameHostImpl<
+           &RenderFrameHostImpl::BindVideoEncoderMetricsProviderReceiver>);
+ 
+-  map->Add<media::mojom::WebrtcVideoPerfRecorder>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<media::mojom::WebrtcVideoPerfRecorder>
+-             receiver) {
+-        CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-        media::WebrtcVideoPerfRecorder::Create(
+-            BrowserContextImpl::From(host->GetBrowserContext())
+-                ->GetWebrtcVideoPerfHistory(),
+-            std::move(receiver));
+-      }));
+ 
+-  map->Add<media::mojom::WebrtcVideoPerfHistory>(base::BindRepeating(
+-      [](RenderFrameHost* host,
+-         mojo::PendingReceiver<media::mojom::WebrtcVideoPerfHistory> receiver) {
+-        CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-        BrowserContextImpl::From(host->GetBrowserContext())
+-            ->GetWebrtcVideoPerfHistory()
+-            ->BindReceiver(std::move(receiver));
+-      }));
+ 
+ #if BUILDFLAG(ENABLE_MEDIA_REMOTING)
+   map->Add<media::mojom::RemoterFactory>(
+@@ -1127,11 +836,7 @@ void PopulateBinderMapWithContext(
+           &RenderFrameHostImpl::BindMediaRemoterFactoryReceiver>);
+ #endif
+ 
+-  map->Add<blink::mojom::OneShotBackgroundSyncService>(
+-      &EmptyBinderForFrame<blink::mojom::OneShotBackgroundSyncService>);
+ 
+-  map->Add<blink::mojom::PeriodicBackgroundSyncService>(
+-      &EmptyBinderForFrame<blink::mojom::PeriodicBackgroundSyncService>);
+ 
+   map->Add<media::mojom::VideoDecodePerfHistory>(base::BindRepeating(
+       [](RenderFrameHost* host,
+@@ -1140,39 +845,25 @@ void PopulateBinderMapWithContext(
+       }));
+ 
+   if (base::FeatureList::IsEnabled(features::kDeviceBoundSessionJsApi)) {
+-    map->Add<network::mojom::RestrictedDeviceBoundSessionManager>(
+-        &BindRenderFrameHostImpl<
+-            &RenderFrameHostImpl::BindRestrictedDeviceBoundSessionManager>);
+   }
+ 
+   map->Add<network::mojom::RestrictedCookieManager>(
+       &BindRenderFrameHostImpl<
+           &RenderFrameHostImpl::BindRestrictedCookieManager>);
+ 
+-  map->Add<network::mojom::TrustTokenQueryAnswerer>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::BindTrustTokenQueryAnswerer>);
+ 
+   auto* command_line = base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(switches::kEnableGpuBenchmarking)) {
+-    map->Add<mojom::InputInjector>(
+-        &BindRenderFrameHostImpl<
+-            &RenderFrameHostImpl::BindInputInjectorReceiver>);
+   }
+ 
+ #if BUILDFLAG(IS_ANDROID) || (BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS))
+   map->Add<device::mojom::NFC>(
+       &BindRenderFrameHostImpl<&RenderFrameHostImpl::BindNFCReceiver>);
+ #else
+-  map->Add<blink::mojom::InstalledAppProvider>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::CreateInstalledAppProvider>);
+ #endif  // BUILDFLAG(IS_ANDROID) || (BUILDFLAG(IS_IOS) &&
+         // !BUILDFLAG(IS_IOS_TVOS))
+ 
+ #if !BUILDFLAG(IS_IOS)
+-  map->Add<blink::mojom::HidService>(
+-      &BindRenderFrameHostImpl<&RenderFrameHostImpl::GetHidService>);
+ #endif  // !BUILDFLAG(IS_IOS)
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -1191,15 +882,6 @@ void PopulateBinderMapWithContext(
+       &BindRenderFrameHostImpl<
+           &RenderFrameHostImpl::BindNonAssociatedLocalFrameHost>);
+ 
+-  map->Add<blink::mojom::AIManager>(base::BindRepeating(
+-      [](ContentBrowserClient* browser_client, RenderFrameHost* host,
+-         mojo::PendingReceiver<blink::mojom::AIManager> receiver) {
+-        browser_client->BindAIManager(
+-            host->GetBrowserContext(),
+-            &RenderFrameHostImpl::From(host)->document_associated_data(), host,
+-            std::move(receiver));
+-      },
+-      base::Unretained(GetContentClient()->browser())));
+ 
+ #if BUILDFLAG(IS_FUCHSIA)
+   map->Add<media::mojom::FuchsiaMediaCodecProvider>(base::BindRepeating(
+@@ -1210,28 +892,16 @@ void PopulateBinderMapWithContext(
+       }));
+ #endif
+ 
+-  map->Add<blink::mojom::TranslationManager>(&BindTranslationManagerForFrame);
+-  map->Add<language_detection::mojom::ContentLanguageDetectionDriver>(
+-      &BindLanguageDetectionDriverForFrame);
+ 
+-  map->Add<blink::mojom::BackgroundFetchService>(
+-      &EmptyBinderForFrame<blink::mojom::BackgroundFetchService>);
+   map->Add<blink::mojom::ColorChooserFactory>(&BindColorChooserFactoryForFrame);
+   map->Add<blink::mojom::EyeDropperChooser>(&EyeDropperChooserImpl::Create);
+-  map->Add<blink::mojom::CookieStore>(
+-      &EmptyBinderForFrame<blink::mojom::CookieStore>);
+-  map->Add<blink::mojom::ContentIndexService>(
+-      &EmptyBinderForFrame<blink::mojom::ContentIndexService>);
+   map->Add<blink::mojom::KeyboardLockService>(
+       &KeyboardLockServiceImpl::CreateMojoService);
+   map->Add<blink::mojom::MediaSessionService>(&MediaSessionServiceImpl::Create);
+   map->Add<blink::mojom::PictureInPictureService>(&BindPictureInPictureService);
+   map->Add<blink::mojom::WakeLockService>(&WakeLockServiceImpl::Create);
+ #if BUILDFLAG(ENABLE_VR)
+-  map->Add<device::mojom::VRService>(&VRServiceImpl::Create);
+ #else
+-  map->Add<device::mojom::VRService>(
+-      &EmptyBinderForFrame<device::mojom::VRService>);
+ #endif
+ #if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+   RegisterWebUIControllerInterfaceBinder<storage::mojom::IdbInternalsHandler,
+@@ -1255,33 +925,16 @@ void PopulateBinderMapWithContext(
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   map->Add<blink::mojom::TextSuggestionHost>(&BindTextSuggestionHostForFrame);
+-#else
+-  map->Add<blink::mojom::TextSuggestionHost>(
+-      &EmptyBinderForFrame<blink::mojom::TextSuggestionHost>);
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+   map->Add<blink::mojom::Authenticator>(
+       &BindRenderFrameHostImpl<
+           &RenderFrameHostImpl::GetWebAuthenticationService>);
+   if (base::FeatureList::IsEnabled(features::kWebOTP)) {
+-    map->Add<blink::mojom::WebOTPService>(&BindWebOTPService);
+   }
+-  map->Add<blink::mojom::DigitalIdentityRequest>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::BindDigitalIdentityRequestReceiver>);
+-  map->Add<blink::mojom::FederatedRequestService>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::BindFederatedRequestServiceReceiver>);
+-  map->Add<payments::mojom::SecurePaymentConfirmationService>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::CreateSecurePaymentConfirmationService>);
+ 
+   map->Add<blink::mojom::ClipboardHost>(&ClipboardHostImpl::Create);
+-  map->Add<blink::mojom::SpeculationHost>(&SpeculationHostImpl::Bind);
+-  map->Add<blink::mojom::AnchorElementInteractionHost>(
+-      &AnchorElementInteractionHostImpl::Create);
+ 
+-  map->Add<device::mojom::VibrationManager>(&BindVibrationManager);
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   if (base::FeatureList::IsEnabled(features::kWebLockScreenApi)) {
+@@ -1304,12 +957,7 @@ void PopulateBinderMapWithContext(
+   }
+ #endif
+ 
+-  map->Add<blink::mojom::OriginTrialStateHost>(
+-      &OriginTrialStateHostImpl::Create);
+-  map->Add<blink::mojom::StorageAccessHandle>(&StorageAccessHandle::Create);
+ 
+-  map->Add<optimization_guide::mojom::ModelBroker>(
+-      &EmptyBinderForFrame<optimization_guide::mojom::ModelBroker>);
+ 
+   // This should be last to allow overrides of any interface.
+   GetContentClient()->browser()->RegisterBrowserInterfaceBindersForFrame(host,
+@@ -1338,15 +986,11 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+   map->Add<blink::mojom::FeatureObserver>(base::DoNothing());
+ 
+   // static binders
+-  map->Add<ukm::mojom::UkmRecorderFactory>(&BindUkmRecorderFactory);
+ 
+   // worker host binders
+   // base::Unretained(host) is safe because the map is owned by
+   // |DedicatedWorkerHost::broker_|.
+   if (base::FeatureList::IsEnabled(blink::features::kCrossOriginStorage)) {
+-    map->Add<blink::mojom::CrossOriginStorageManager>(
+-        base::BindRepeating(&BindCrossOriginStorageManagerForDedicatedWorker,
+-                            base::Unretained(host)));
+   }
+   map->Add<blink::mojom::DedicatedWorkerHostFactory>(
+       base::BindRepeating(&DedicatedWorkerHost::CreateNestedDedicatedWorker,
+@@ -1361,8 +1005,6 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+ 
+ 
+-  map->Add<blink::mojom::WebUsbService>(base::BindRepeating(
+-      &DedicatedWorkerHost::CreateWebUsbService, base::Unretained(host)));
+   map->Add<blink::mojom::WebSocketConnector>(base::BindRepeating(
+       &DedicatedWorkerHost::CreateWebSocketConnector, base::Unretained(host)));
+   map->Add<blink::mojom::WakeLockService>(base::BindRepeating(
+@@ -1380,10 +1022,6 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+   map->Add<blink::mojom::BlobURLStore>(
+       base::BindRepeating(&DedicatedWorkerHost::CreateBlobUrlStoreProvider,
+                           base::Unretained(host)));
+-  map->Add<blink::mojom::ReportingServiceProxy>(base::BindRepeating(
+-      &CreateReportingServiceProxyForDedicatedWorker, base::Unretained(host)));
+-  map->Add<blink::mojom::HidService>(base::BindRepeating(
+-      &DedicatedWorkerHost::BindHidService, base::Unretained(host)));
+   map->Add<blink::mojom::BucketManagerHost>(base::BindRepeating(
+       &DedicatedWorkerHost::CreateBucketManagerHost, base::Unretained(host)));
+   map->Add<blink::mojom::FileSystemAccessManager>(
+@@ -1391,16 +1029,12 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+                           base::Unretained(host)));
+ #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+   if (base::FeatureList::IsEnabled(blink::features::kComputePressure)) {
+-    map->Add<blink::mojom::WebPressureManager>(base::BindRepeating(
+-        &DedicatedWorkerHost::BindPressureService, base::Unretained(host)));
+   }
+ #endif  // BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+ 
+   // RenderProcessHost binders
+   map->Add<media::mojom::VideoDecodePerfHistory>(BindWorkerReceiver(
+       &RenderProcessHostImpl::BindVideoDecodePerfHistory, host));
+-  map->Add<media::mojom::WebrtcVideoPerfHistory>(BindWorkerReceiver(
+-      &RenderProcessHostImpl::BindWebrtcVideoPerfHistory, host));
+ #if BUILDFLAG(IS_FUCHSIA)
+   map->Add<media::mojom::FuchsiaMediaCodecProvider>(
+       BindWorkerReceiver(&RenderProcessHostImpl::BindMediaCodecProvider, host));
+@@ -1418,35 +1052,17 @@ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+           blink::features::kServiceWorkerInDedicatedWorker) &&
+       base::FeatureList::IsEnabled(
+           blink::features::kServiceWorkerBackgroundSyncInDedicatedWorker)) {
+-    map->Add<blink::mojom::OneShotBackgroundSyncService>(
+-        +[](mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>) {});
+-    map->Add<blink::mojom::PeriodicBackgroundSyncService>(
+-        +[](mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>) {});
+   }
+   map->Add<blink::mojom::NotificationService>(BindNotificationService(
+       host->GetAncestorRenderFrameHostId(),
+       RenderProcessHost::NotificationServiceCreatorType::kDedicatedWorker,
+       host));
+-  map->Add<blink::mojom::AIManager>(
+-      base::BindRepeating(&ContentBrowserClient::BindAIManager,
+-                          base::Unretained(GetContentClient()->browser()),
+-                          host->GetProcessHost()->GetBrowserContext(),
+-                          base::Unretained(host), /*rfh=*/nullptr));
+-  map->Add<blink::mojom::TranslationManager>(
+-      base::BindRepeating(&BindTranslationManagerForWorker<DedicatedWorkerHost>,
+-                          base::Unretained(host)));
+-  map->Add<language_detection::mojom::ContentLanguageDetectionDriver>(
+-      base::BindRepeating(
+-          &BindLanguageDetectionDriverForWorker<DedicatedWorkerHost>,
+-          base::Unretained(host)));
+ }
+ 
+ void PopulateBinderMapWithContext(
+     DedicatedWorkerHost* host,
+     mojo::BinderMapWithContext<const url::Origin&>* map) {
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(
+-      +[](const url::Origin&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+   map->Add<blink::mojom::FileBackedBlobFactory>(BindWorkerReceiverForOrigin(
+@@ -1478,7 +1094,6 @@ void PopulateSharedWorkerBinders(SharedWorkerHost* host, mojo::BinderMap* map) {
+   map->Add<blink::mojom::ContentSecurityNotifier>(base::DoNothing());
+ 
+   // static binders
+-  map->Add<ukm::mojom::UkmRecorderFactory>(&BindUkmRecorderFactory);
+ 
+   // worker host binders
+   // base::Unretained(host) is safe because the map is owned by
+@@ -1500,44 +1115,24 @@ void PopulateSharedWorkerBinders(SharedWorkerHost* host, mojo::BinderMap* map) {
+                           base::Unretained(host)));
+   map->Add<blink::mojom::BlobURLStore>(base::BindRepeating(
+       &SharedWorkerHost::CreateBlobUrlStoreProvider, base::Unretained(host)));
+-  map->Add<blink::mojom::ReportingServiceProxy>(base::BindRepeating(
+-      &CreateReportingServiceProxyForSharedWorker, base::Unretained(host)));
+   map->Add<blink::mojom::BucketManagerHost>(base::BindRepeating(
+       &SharedWorkerHost::CreateBucketManagerHost, base::Unretained(host)));
+   map->Add<blink::mojom::FileSystemAccessManager>(
+       base::BindRepeating(&SharedWorkerHost::CreateFileSystemAccessManager,
+                           base::Unretained(host)));
+-  map->Add<blink::mojom::AIManager>(
+-      base::BindRepeating(&ContentBrowserClient::BindAIManager,
+-                          base::Unretained(GetContentClient()->browser()),
+-                          host->GetProcessHost()->GetBrowserContext(),
+-                          base::Unretained(host), /*rfh=*/nullptr));
+   map->Add<blink::mojom::LockManager>(base::BindRepeating(
+       &SharedWorkerHost::CreateLockManager, base::Unretained(host)));
+   if (base::FeatureList::IsEnabled(blink::features::kCrossOriginStorage)) {
+-    map->Add<blink::mojom::CrossOriginStorageManager>(base::BindRepeating(
+-        &BindCrossOriginStorageManagerForSharedWorker, base::Unretained(host)));
+   }
+ 
+ #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+   if (base::FeatureList::IsEnabled(blink::features::kComputePressure)) {
+-    map->Add<blink::mojom::WebPressureManager>(base::BindRepeating(
+-        &SharedWorkerHost::BindPressureService, base::Unretained(host)));
+   }
+ #endif  // BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+-  map->Add<blink::mojom::TranslationManager>(
+-      base::BindRepeating(&BindTranslationManagerForWorker<SharedWorkerHost>,
+-                          base::Unretained(host)));
+-  map->Add<language_detection::mojom::ContentLanguageDetectionDriver>(
+-      base::BindRepeating(
+-          &BindLanguageDetectionDriverForWorker<SharedWorkerHost>,
+-          base::Unretained(host)));
+ 
+   // RenderProcessHost binders
+   map->Add<media::mojom::VideoDecodePerfHistory>(BindWorkerReceiver(
+       &RenderProcessHostImpl::BindVideoDecodePerfHistory, host));
+-  map->Add<media::mojom::WebrtcVideoPerfHistory>(BindWorkerReceiver(
+-      &RenderProcessHostImpl::BindWebrtcVideoPerfHistory, host));
+ 
+   // RenderProcessHost binders taking a StorageKey
+   map->Add<blink::mojom::FileSystemManager>(BindWorkerReceiverForStorageKey(
+@@ -1556,8 +1151,6 @@ void PopulateBinderMapWithContext(
+     SharedWorkerHost* host,
+     mojo::BinderMapWithContext<const url::Origin&>* map) {
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(
+-      +[](const url::Origin&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+   map->Add<blink::mojom::FileBackedBlobFactory>(BindWorkerReceiverForOrigin(
+@@ -1592,7 +1185,6 @@ void PopulateServiceWorkerBinders(ServiceWorkerHost* host,
+   // static binders
+   map->Add<blink::mojom::FileUtilitiesHost>(
+       base::BindRepeating(&BindFileUtilitiesHost, host));
+-  map->Add<ukm::mojom::UkmRecorderFactory>(&BindUkmRecorderFactory);
+ 
+   // worker host binders
+   map->Add<blink::mojom::WebSocketConnector>(base::BindRepeating(
+@@ -1606,29 +1198,16 @@ void PopulateServiceWorkerBinders(ServiceWorkerHost* host,
+                           base::Unretained(host)));
+   map->Add<blink::mojom::BlobURLStore>(base::BindRepeating(
+       &ServiceWorkerHost::CreateBlobUrlStoreProvider, base::Unretained(host)));
+-  map->Add<blink::mojom::ReportingServiceProxy>(base::BindRepeating(
+-      &CreateReportingServiceProxyForServiceWorker, base::Unretained(host)));
+ #if BUILDFLAG(IS_ANDROID)
+   if (base::FeatureList::IsEnabled(blink::features::kWebHID) &&
+       base::FeatureList::IsEnabled(
+           features::kWebHidOnDesktopAndroidServiceWorkers))
+ #endif  // BUILDFLAG(IS_ANDROID)
+   {
+-    map->Add<blink::mojom::HidService>(base::BindRepeating(
+-        &ServiceWorkerHost::BindHidService, base::Unretained(host)));
+   }
+   map->Add<blink::mojom::BucketManagerHost>(base::BindRepeating(
+       &ServiceWorkerHost::CreateBucketManagerHost, base::Unretained(host)));
+-  map->Add<blink::mojom::WebUsbService>(base::BindRepeating(
+-      &ServiceWorkerHost::BindUsbService, base::Unretained(host)));
+-  map->Add<blink::mojom::AIManager>(base::BindRepeating(
+-      &ServiceWorkerHost::BindAIManager, base::Unretained(host)));
+-
+-  map->Add<blink::mojom::TranslationManager>(base::BindRepeating(
+-      &BindTranslationManagerForServiceWorker, base::Unretained(host)));
+-  map->Add<language_detection::mojom::ContentLanguageDetectionDriver>(
+-      base::BindRepeating(&BindLanguageDetectionDriverForServiceWorker,
+-                          base::Unretained(host)));
++
+   map->Add<blink::mojom::ClipboardHost>(base::BindRepeating(
+       &ServiceWorkerHost::BindClipboardHost, base::Unretained(host)));
+   map->Add<network::mojom::RestrictedCookieManager>(base::BindRepeating(
+@@ -1637,8 +1216,6 @@ void PopulateServiceWorkerBinders(ServiceWorkerHost* host,
+   // RenderProcessHost binders
+   map->Add<media::mojom::VideoDecodePerfHistory>(BindServiceWorkerReceiver(
+       &RenderProcessHostImpl::BindVideoDecodePerfHistory, host));
+-  map->Add<media::mojom::WebrtcVideoPerfHistory>(BindServiceWorkerReceiver(
+-      &RenderProcessHostImpl::BindWebrtcVideoPerfHistory, host));
+ }
+ 
+ void PopulateBinderMapWithContext(
+@@ -1646,26 +1223,12 @@ void PopulateBinderMapWithContext(
+     mojo::BinderMapWithContext<const ServiceWorkerVersionBaseInfo&>* map) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+ 
+-  map->Add<blink::mojom::BackgroundFetchService>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::BackgroundFetchService>) {});
+-  map->Add<blink::mojom::ContentIndexService>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::ContentIndexService>) {});
+-  map->Add<blink::mojom::CookieStore>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::CookieStore>) {});
+ 
+   // RenderProcessHost binders taking an origin
+-  map->Add<payments::mojom::PaymentManager>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<payments::mojom::PaymentManager>) {});
+   map->Add<blink::mojom::PermissionService>(BindServiceWorkerReceiverForOrigin(
+       &RenderProcessHostImpl::CreatePermissionService, host));
+ 
+   // RenderProcessHost binders taking a storage key
+-  map->Add<blink::mojom::OneShotBackgroundSyncService>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::OneShotBackgroundSyncService>) {});
+-  map->Add<blink::mojom::PeriodicBackgroundSyncService>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::PeriodicBackgroundSyncService>) {});
+-  map->Add<blink::mojom::PushMessaging>(
+-      +[](const ServiceWorkerVersionBaseInfo&, mojo::PendingReceiver<blink::mojom::PushMessaging>) {});
+   map->Add<blink::mojom::IDBFactory>(
+       BindServiceWorkerReceiverForStorageKeyAndBucketContext(
+           &RenderProcessHostImpl::BindIndexedDB, host));
+diff --git a/content/browser/browser_interface_broker_impl.h b/content/browser/browser_interface_broker_impl.h
+index c8fcfbadc5f78a97f6e1e836176903a45951e8eb..d3864e5baac198e6f403a1d707222fb7828b00f7 100644
+--- a/content/browser/browser_interface_broker_impl.h
++++ b/content/browser/browser_interface_broker_impl.h
+@@ -99,8 +99,9 @@ class BrowserInterfaceBrokerImpl : public blink::mojom::BrowserInterfaceBroker {
+     if (!binder_map_.TryBind(&receiver)) {
+       if (!binder_map_with_context_.TryBind(internal::GetContextForHost(host_),
+                                             &receiver)) {
+-        host_->ReportNoBinderForInterface("No binder found for interface " +
+-                                          *receiver.interface_name());
++        // The service is not part of this build: dropping the receiver closes
++        // the pipe, which every client has to handle anyway.
++        DVLOG(1) << "No binder for " << *receiver.interface_name();
+       }
+     }
+   }
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index d6bfc24d71ec013c747eb5ea3c682cfc3fdfab52..53a3ef5c180742c03aeb22a471c902208f65d4a5 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -1171,8 +1171,6 @@ int BrowserMainLoop::PreMainMessageLoopRun() {
+                       self->parts_->OnFirstIdle();
+                     }
+ 
+-                    self->responsiveness_watcher_->OnFirstIdle();
+-
+                     // Enable MessagePumpPhases metrics/tracing on-first-idle,
+                     // not before as queuing time is not relevant before first
+                     // idle.
+@@ -1205,8 +1203,6 @@ int BrowserMainLoop::PreMainMessageLoopRun() {
+   // responsiveness::Watcher to catch jank induced by any unintentionally
+   // blocking tasks.
+   base::DisallowUnresponsiveTasks();
+-  responsiveness_watcher_ = std::make_unique<BrowserResponsivenessWatcher>();
+-  responsiveness_watcher_->SetUp();
+   return result_code_;
+ }
+ 
+@@ -1780,10 +1776,7 @@ bool BrowserMainLoop::AudioServiceOutOfProcess() const {
+ }
+ 
+ SmsProvider* BrowserMainLoop::GetSmsProvider() {
+-  if (!sms_provider_) {
+-    sms_provider_ = SmsProvider::Create();
+-  }
+-  return sms_provider_.get();
++  return nullptr;
+ }
+ 
+ void BrowserMainLoop::SetSmsProviderForTesting(
+diff --git a/content/browser/loader/navigation_url_loader_impl.cc b/content/browser/loader/navigation_url_loader_impl.cc
+index 0d09c9146d9db83eef339dfa6d380be478e38d16..843526dfb92fe3c58da813915c170ba1e3df7238 100644
+--- a/content/browser/loader/navigation_url_loader_impl.cc
++++ b/content/browser/loader/navigation_url_loader_impl.cc
+@@ -752,19 +752,6 @@ void NavigationURLLoaderImpl::Start() {
+ void NavigationURLLoaderImpl::CreateInterceptors() {
+   TRACE_EVENT("navigation", "NavigationURLLoaderImpl::CreateInterceptors",
+               perfetto::Flow::FromPointer(this));
+-  if (prefetched_signed_exchange_cache_) {
+-    std::unique_ptr<NavigationLoaderInterceptor>
+-        prefetched_signed_exchange_interceptor =
+-            prefetched_signed_exchange_cache_->MaybeCreateInterceptor(
+-                url_, frame_tree_node_id_,
+-                resource_request().trusted_params->isolation_info);
+-    prefetched_signed_exchange_cache_.reset();
+-    if (prefetched_signed_exchange_interceptor) {
+-      interceptors_.push_back(
+-          std::move(prefetched_signed_exchange_interceptor));
+-    }
+-  }
+-
+   // Set up an interceptor for service workers.
+   if (service_worker_handle_) {
+     auto service_worker_interceptor =
+@@ -774,38 +761,10 @@ void NavigationURLLoaderImpl::CreateInterceptors() {
+     // The interceptor may not be created in certain cases (e.g., the origin
+     // is not secure).
+     if (service_worker_interceptor) {
+-      if (features::IsPrefetchServiceWorkerEnabled(browser_context_)) {
+-        // Set up an interceptor for ServiceWorker-controlled prefetches. This
+-        // is needed before the ServiceWorkerMainResourceLoaderInterceptor which
+-        // would also intercept the request for ServiceWorker-controlled URLs.
+-        // See the design docs at https://crbug.com/40947546.
+-        interceptors_.push_back(std::make_unique<PrefetchURLLoaderInterceptor>(
+-            PrefetchServiceWorkerState::kControlled,
+-            service_worker_handle_->AsWeakPtr(), frame_tree_node_id_,
+-            request_info_->initiator_document_token));
+-      }
+-
+       interceptors_.push_back(std::move(service_worker_interceptor));
+     }
+   }
+ 
+-  // Set-up an interceptor for SignedExchange handling if it is enabled.
+-  if (signed_exchange_utils::IsSignedExchangeHandlingEnabled(
+-          browser_context_)) {
+-    interceptors_.push_back(CreateSignedExchangeRequestHandler(
+-        *request_info_, network_loader_factory_));
+-  }
+-
+-  // Set up an interceptor for prefetch.
+-  // When `features::kPrefetchServiceWorker` is enabled, we intentionally add
+-  // two `PrefetchURLLoaderInterceptor`s, one for ServiceWorker-controlled
+-  // prefetches above, and one for non-ServiceWorker-controlled prefetches here.
+-  // See the design docs at https://crbug.com/40947546.
+-  interceptors_.push_back(std::make_unique<PrefetchURLLoaderInterceptor>(
+-      PrefetchServiceWorkerState::kDisallowed,
+-      /*service_worker_handle=*/nullptr, frame_tree_node_id_,
+-      request_info_->initiator_document_token));
+-
+   // See if embedders want to add interceptors.
+   std::vector<std::unique_ptr<URLLoaderRequestInterceptor>>
+       browser_interceptors =
+diff --git a/content/browser/preloading/prerender/prerender_host_registry.cc b/content/browser/preloading/prerender/prerender_host_registry.cc
+index 16910c38db2b0f55b87b8a769a228e46615199f2..40e90efad0618d9d751c9dce2858edcb76014089 100644
+--- a/content/browser/preloading/prerender/prerender_host_registry.cc
++++ b/content/browser/preloading/prerender/prerender_host_registry.cc
+@@ -102,38 +102,6 @@ bool IsBackground(Visibility visibility) {
+   }
+ }
+ 
+-bool DeviceHasEnoughMemoryForPrerender() {
+-  // This method disallows prerendering on low-end devices if the
+-  // kPrerender2MemoryControls feature is enabled.
+-  if (!base::FeatureList::IsEnabled(
+-          blink::features::kPrerender2MemoryControls)) {
+-    return true;
+-  }
+-
+-  // On Android, Prerender2 is only enabled for 2GB+ high memory devices.  The
+-  // default threshold value is set to 1700 MB to account for all 2GB devices
+-  // which report lower RAM due to carveouts.
+-  // Previously used the same default threshold as the back/forward cache. See
+-  // comments in DeviceHasEnoughMemoryForBackForwardCache().
+-  // TODO(crbug.com/40277975): experiment with 1200 MB threshold like
+-  // back/forward cache.
+-  static constexpr int kDefaultMemoryThresholdMb =
+-#if BUILDFLAG(IS_ANDROID)
+-      1700;
+-#else
+-      0;
+-#endif
+-
+-  // The default is overridable by field trial param.
+-  int memory_threshold_mb = base::GetFieldTrialParamByFeatureAsInt(
+-      blink::features::kPrerender2MemoryControls,
+-      blink::features::kPrerender2MemoryThresholdParamName,
+-      kDefaultMemoryThresholdMb);
+-
+-  return base::SysInfo::AmountOfTotalPhysicalMemory() >
+-         base::MiB(base::saturated_cast<uint64_t>(memory_threshold_mb));
+-}
+-
+ // Create a resource request for `back_url` that only checks whether the
+ // resource is in the HTTP cache.
+ std::unique_ptr<network::SimpleURLLoader> CreateHttpCacheQueryingResourceLoad(
+@@ -571,355 +539,7 @@ void PrerenderHostRegistry::RemoveObserver(Observer* observer) {
+ PrerenderHostId PrerenderHostRegistry::CreateAndStartHost(
+     const PrerenderAttributes& attributes,
+     PreloadingAttempt* attempt) {
+-  std::string recorded_url =
+-      attributes.initiator_origin.has_value()
+-          ? attributes.initiator_origin.value().GetURL().spec()
+-          : "(empty_url)";
+-
+-  TRACE_EVENT("navigation", "PrerenderHostRegistry::CreateAndStartHost",
+-              "attributes", attributes, "initiator_origin", recorded_url);
+-
+-  // The initiator WebContents can be different from the WebContents that will
+-  // host a prerendered page only when the prerender-in-new-tab runs.
+-  CHECK(attributes.initiator_web_contents);
+-  auto& initiator_web_contents =
+-      static_cast<WebContentsImpl&>(*attributes.initiator_web_contents);
+-  auto& prerender_web_contents = static_cast<WebContentsImpl&>(*web_contents());
+-
+-  PrerenderHostId prerender_host_id;
+-
+-  std::optional<blink::mojom::SpeculationEagerness> eagerness =
+-      attributes.GetEagerness();
+-
+-  {
+-    RenderFrameHostImpl* initiator_rfh =
+-        attributes.IsBrowserInitiated()
+-            ? nullptr
+-            : RenderFrameHostImpl::FromFrameToken(
+-                  attributes.initiator_process_id,
+-                  attributes.initiator_frame_token.value());
+-    if (!attributes.IsBrowserInitiated()) {
+-      CHECK(initiator_rfh);
+-      CHECK(initiator_rfh->IsInPrimaryMainFrame());
+-    }
+-
+-    // Ensure observers are notified that a trigger occurred.
+-    absl::Cleanup notify_trigger = [this, &attributes] {
+-      NotifyTrigger(attributes.prerendering_url);
+-    };
+-
+-    auto builder = PrerenderHostBuilder(attempt);
+-
+-    // We don't know the root cause, but there is a case this is null.
+-    //
+-    // TODO(crbug.com/40904828): Continue investigation and fix the root
+-    // cause.
+-    if (initiator_web_contents.GetDelegate() == nullptr) {
+-      // Note that return without consuming `builder` is exceptional.
+-      builder.Drop();
+-      return PrerenderHostId();
+-    }
+-
+-    // Check the about://flags toggle.
+-    if (!base::FeatureList::IsEnabled(blink::features::kPrerender2)) {
+-      builder.RejectAsNotEligible(attributes,
+-                                  PrerenderFinalStatus::kPreloadingDisabled);
+-      return PrerenderHostId();
+-    }
+-
+-    // Check whether preloading is enabled. If it is not enabled, report the
+-    // reason.
+-    switch (initiator_web_contents.GetDelegate()->IsPrerender2Supported(
+-        initiator_web_contents, attributes.trigger_type)) {
+-      case PreloadingEligibility::kEligible:
+-        // nop
+-        break;
+-      case PreloadingEligibility::kPreloadingDisabled:
+-        builder.RejectAsNotEligible(attributes,
+-                                    PrerenderFinalStatus::kPreloadingDisabled);
+-        return PrerenderHostId();
+-      case PreloadingEligibility::kDataSaverEnabled:
+-        builder.RejectAsNotEligible(attributes,
+-                                    PrerenderFinalStatus::kDataSaverEnabled);
+-        return PrerenderHostId();
+-      case PreloadingEligibility::kBatterySaverEnabled:
+-        builder.RejectAsNotEligible(attributes,
+-                                    PrerenderFinalStatus::kBatterySaverEnabled);
+-        return PrerenderHostId();
+-      case PreloadingEligibility::kPreloadingUnsupportedByWebContents:
+-        builder.RejectAsNotEligible(
+-            attributes,
+-            PrerenderFinalStatus::kPreloadingUnsupportedByWebContents);
+-        return PrerenderHostId();
+-      default:
+-        NOTREACHED();
+-    }
+-
+-    // Don't prerender when the initiator is in the background and its type is
+-    // `kEmbedder`, as current implementation doesn't use `pending_prerenders_`
+-    // when kEmbedder.
+-    // If the trigger type is speculation rules, nothing should be done here and
+-    // then prerender host will be created and its id will be enqueued to
+-    // `pending_prerenders_`. The visibility of the initiator will be considered
+-    // when trying to pop from `pending_prerenders_` on `StartPrerendering()`.
+-    if (attributes.trigger_type == PreloadingTriggerType::kEmbedder &&
+-        initiator_web_contents.GetVisibility() == Visibility::HIDDEN) {
+-      builder.RejectAsNotEligible(attributes,
+-                                  PrerenderFinalStatus::kTriggerBackgrounded);
+-      return PrerenderHostId();
+-    }
+-
+-    // Don't prerender on low-end devices.
+-    if (!DeviceHasEnoughMemoryForPrerender()) {
+-      builder.RejectAsNotEligible(attributes,
+-                                  PrerenderFinalStatus::kLowEndDevice);
+-      return PrerenderHostId();
+-    }
+-
+-    // Don't prerender under critical memory pressure.
+-    if (memory_limit() <= base::MemoryLimit::CriticalPressureThreshold()) {
+-      builder.RejectAsNotEligible(
+-          attributes, PrerenderFinalStatus::kMemoryPressureOnTrigger);
+-      return PrerenderHostId();
+-    }
+-
+-    // Allow prerendering only for same-site. The initiator origin is nullopt
+-    // when prerendering is initiated by the browser (not by a renderer using
+-    // Speculation Rules API). In that case, skip this same-site check.
+-    // TODO(crbug.com/40168192): Support cross-site prerendering.
+-    if (!attributes.IsBrowserInitiated() &&
+-        !prerender_navigation_utils::IsSameSite(
+-            attributes.prerendering_url, attributes.initiator_origin.value())) {
+-      builder.RejectAsNotEligible(
+-          attributes,
+-          PrerenderFinalStatus::kCrossSiteNavigationInInitialNavigation);
+-      return PrerenderHostId();
+-    }
+-
+-    // Allow prerendering only HTTP(S) scheme URLs. For redirection, this will
+-    // be checked in PrerenderNavigationThrottle::WillStartOrRedirectRequest().
+-    if (!attributes.prerendering_url.SchemeIsHTTPOrHTTPS()) {
+-      builder.RejectAsNotEligible(
+-          attributes, PrerenderFinalStatus::kInvalidSchemeNavigation);
+-      return PrerenderHostId();
+-    }
+-
+-    // Disallow all pages that have an effective URL like hosted apps and NTP.
+-    auto* browser_context = prerender_web_contents.GetBrowserContext();
+-    if (SiteInstanceImpl::HasEffectiveURL(browser_context,
+-                                          initiator_web_contents.GetURL())) {
+-      builder.RejectAsNotEligible(
+-          attributes, PrerenderFinalStatus::kTriggerUrlHasEffectiveUrl);
+-      return PrerenderHostId();
+-    }
+-    if (SiteInstanceImpl::HasEffectiveURL(browser_context,
+-                                          attributes.prerendering_url)) {
+-      builder.RejectAsNotEligible(
+-          attributes, PrerenderFinalStatus::kPrerenderingUrlHasEffectiveUrl);
+-      return PrerenderHostId();
+-    }
+-
+-    if (initiator_rfh && initiator_rfh->frame_tree() &&
+-        !devtools_instrumentation::IsPrerenderAllowed(
+-            *initiator_rfh->frame_tree())) {
+-      builder.RejectAsNotEligible(
+-          attributes, PrerenderFinalStatus::kPrerenderingDisabledByDevTools);
+-      return PrerenderHostId();
+-    }
+-
+-    // Once all eligibility checks are completed, set the status to kEligible.
+-    if (attempt) {
+-      attempt->SetEligibility(PreloadingEligibility::kEligible);
+-    }
+-
+-    // Normally CheckIfShouldHoldback() computes the holdback status based on
+-    // PreloadingConfig. In special cases, we call SetHoldbackOverride() to
+-    // override that processing.
+-    bool has_devtools_open =
+-        initiator_rfh &&
+-        RenderFrameDevToolsAgentHost::GetFor(initiator_rfh) != nullptr;
+-
+-    if (has_devtools_open) {
+-      // Never holdback when DevTools is opened, to avoid web developer
+-      // frustration.
+-      builder.SetHoldbackOverride(PreloadingHoldbackStatus::kAllowed);
+-    } else if (attributes.holdback_status_override !=
+-               PreloadingHoldbackStatus::kUnspecified) {
+-      // The caller (e.g. from chrome/) is allowed to specify a holdback that
+-      // overrides the default logic.
+-      builder.SetHoldbackOverride(attributes.holdback_status_override);
+-    }
+-
+-    // Check if the attempt is held back either due to the check above or via
+-    // PreloadingConfig.
+-    if (builder.CheckIfShouldHoldback()) {
+-      builder.RejectDueToHoldback();
+-      return PrerenderHostId();
+-    }
+-
+-    // Ignore prerendering requests that duplicate an existing host. Two
+-    // requests are considered duplicates when they target the same URL, or
+-    // when they share the same No-Vary-Search hint and their URLs are
+-    // equivalent under that hint (e.g. /p?a=1 and /p?a=2 with hint
+-    // `params=("a")`).
+-    for (auto& iter : prerender_host_by_id_) {
+-      const PrerenderHost& existing_host = *iter.second;
+-      const GURL& existing_url = existing_host.GetInitialUrl();
+-      if (existing_url == attributes.prerendering_url) {
+-        builder.RejectAsDuplicate();
+-        return PrerenderHostId();
+-      }
+-      if (attributes.no_vary_search_hint.has_value() &&
+-          existing_host.no_vary_search_hint() ==
+-              attributes.no_vary_search_hint &&
+-          attributes.no_vary_search_hint->AreEquivalent(
+-              existing_url, attributes.prerendering_url)) {
+-        builder.RejectAsDuplicate();
+-        return PrerenderHostId();
+-      }
+-    }
+-
+-    // Since IsAllowedToStartPrerenderingForTrigger will check
+-    // the number of the active PrerenderHosts triggered by the embedder, we
+-    // need to tentatively move the reuse host out of the map first
+-    // so that the count can be correctly calculated.
+-    // The reuse_host is not yet deleted at this point and can be added back
+-    // if the check failes.
+-    std::unique_ptr<PrerenderHost> reuse_host;
+-    if (base::FeatureList::IsEnabled(features::kPrerender2ReuseHost)) {
+-      reuse_host = FindAndTakePrerenderHostToReuse(attributes);
+-    }
+-
+-    // CreateAndStartHost can be called in the newly created WebContents's
+-    // PrerenderHostRegistry for new tab triggers, rather than in initiator
+-    // WebContents's registry, while it is called in initiator ones for normal
+-    // triggers. In either case, we want to control the limit based on the
+-    // initiator WebContents.
+-    //
+-    // TODO(crbug.com/40235847): Enqueue the request exceeding the number limit
+-    // until the forerunners are cancelled, and suspend starting a new prerender
+-    // when the number reaches the limit.
+-    if (!initiator_web_contents.GetPrerenderHostRegistry()
+-             ->IsAllowedToStartPrerenderingForTrigger(attributes.trigger_type,
+-                                                      eagerness)) {
+-      // The reason we don't consider limit exceeded as an ineligibility
+-      // reason is because we can't replicate the behavior in our other
+-      // experiment groups for analysis. To prevent this we set
+-      // TriggeringOutcome to kFailure and look into the failure reason to
+-      // learn more.
+-      PrerenderFinalStatus final_status;
+-      switch (GetPrerenderLimitGroup(attributes.trigger_type, eagerness)) {
+-        case PrerenderLimitGroup::kSpeculationRulesImmediate:
+-          final_status =
+-              PrerenderFinalStatus::kMaxNumOfRunningImmediatePrerendersExceeded;
+-          break;
+-        case PrerenderLimitGroup::kSpeculationRulesNonImmediate:
+-          final_status = PrerenderFinalStatus::
+-              kMaxNumOfRunningNonImmediatePrerendersExceeded;
+-          break;
+-        case PrerenderLimitGroup::kEmbedder:
+-          final_status =
+-              PrerenderFinalStatus::kMaxNumOfRunningEmbedderPrerendersExceeded;
+-          break;
+-      }
+-      builder.RejectAsFailure(attributes, final_status);
+-      // If we cannot start a new prerender, we should release the reuse host
+-      // back to the pool.
+-      if (reuse_host) {
+-        PrerenderHostId reuse_id = reuse_host->prerender_host_id();
+-        const PrerenderLimitGroup reuse_group = GetPrerenderLimitGroup(
+-            reuse_host->trigger_type(), reuse_host->eagerness());
+-        prerender_host_by_id_[reuse_id] = std::move(reuse_host);
+-        arrival_order_queue_by_limit_group_[std::to_underlying(reuse_group)]
+-            .push_front(reuse_id);
+-      }
+-      return PrerenderHostId();
+-    }
+-
+-    // If we find a reusable prerender host under the same site. We will
+-    // take over its frame tree and initiate a new navigation to the new
+-    // prerender URL.
+-    if (!reuse_host) {
+-      base::UmaHistogramCounts100(
+-          "Prerender.Experimental.ReusePrerenderHost.PrerenderHostCount.Failed",
+-          prerender_host_by_id_.size());
+-    }
+-    base::UmaHistogramBoolean("Prerender.Experimental.FoundReusePrerenderHost",
+-                              reuse_host != nullptr);
+-    std::unique_ptr<PrerenderHost> prerender_host = builder.Build(
+-        std::move(reuse_host), attributes, prerender_web_contents);
+-    prerender_host_id = prerender_host->prerender_host_id();
+-
+-    CHECK(!prerender_host_by_id_.contains(prerender_host_id));
+-    prerender_host_by_id_[prerender_host_id] = std::move(prerender_host);
+-
+-    const PrerenderLimitGroup limit_group =
+-        GetPrerenderLimitGroup(attributes.trigger_type, eagerness);
+-    arrival_order_queue_by_limit_group_[std::to_underlying(limit_group)]
+-        .push_back(prerender_host_id);
+-  }
+-
+-  // Now start prerender the new page. If the PrerenderHost is reusing a frame
+-  // tree, the previous page will be unloaded after initiating a new navigation.
+-  switch (attributes.trigger_type) {
+-    case PreloadingTriggerType::kSpeculationRule:
+-    case PreloadingTriggerType::kSpeculationRuleFromIsolatedWorld:
+-    case PreloadingTriggerType::kSpeculationRuleFromAutoSpeculationRules:
+-      pending_prerenders_.push_back(prerender_host_id);
+-      if (running_prerender_host_id_.is_null()) {
+-        // Start the initial prerendering navigation of the pending request in
+-        // the head of the queue if there's no running prerender and the
+-        // initiator is in the foreground. If the initiator page is in the
+-        // background, `StartPrerendering` will return a corresponding
+-        // PrerenderHostId if allowed by
+-        // `PrerenderCanBeStartedWhenInitiatorIsInBackground`.
+-        if (IsBackground(initiator_web_contents.GetVisibility()) &&
+-            !initiator_web_contents.GetPrerenderHostRegistry()
+-                 ->PrerenderCanBeStartedWhenInitiatorIsInBackground()) {
+-          // Cancel if it is prerender-into-new-tab.
+-          // TODO(crbug.com/350785853): Add queue
+-          // mechanism and update test expectation.
+-          if (web_contents() != &initiator_web_contents) {
+-            return PrerenderHostId();
+-          }
+-          break;
+-        }
+-        // Note that the started prerender is not necessarily the new one. The
+-        // queue can still have other pending requests here, for example, when
+-        // the initiator has just become visible and the task to start them
+-        // hasn't run yet (see `OnVisibilityChanged()`), or when a request to
+-        // start the next prerender was dropped because `StartPrerendering()`
+-        // was reentered. In that case, the new one stays pending and its id is
+-        // returned below. If the new one failed to start and was cancelled,
+-        // the lookup below returns a null id.
+-        //
+-        // TODO(crbug.com/553069087): Stop dropping reentrant
+-        // `StartPrerendering()` requests so that the queue doesn't stall.
+-        StartPrerendering(PrerenderHostId());
+-      }
+-      break;
+-    case PreloadingTriggerType::kEmbedder:
+-      // The prerendering request from embedder should have high-priority
+-      // because embedder prediction is more likely for the user to visit. Hold
+-      // the return value of `StartPrerendering` because the requested prerender
+-      // might be cancelled due to some restrictions and a null FrameTreeNodeId
+-      // should be returned in that case.
+-      //
+-      // TODO(crbug.com/553069087): If `StartPrerendering()` is reentered, it
+-      // returns a null id, but the host is left in `prerender_host_by_id_`
+-      // without being started or cancelled. Handle it together with the
+-      // reentrancy issue above.
+-      const PrerenderHostId started_prerender_host_id =
+-          StartPrerendering(prerender_host_id);
+-      prerender_host_id = started_prerender_host_id;
+-      break;
+-  }
+-
+-  auto it = prerender_host_by_id_.find(prerender_host_id);
+-  if (it == prerender_host_by_id_.end()) {
+-    return PrerenderHostId();
+-  }
+-  return it->second->prerender_host_id();
++  return PrerenderHostId();
+ }
+ 
+ PrerenderHostId PrerenderHostRegistry::CreateAndStartHostForNewTab(
+diff --git a/content/browser/renderer_host/render_frame_host_manager.cc b/content/browser/renderer_host/render_frame_host_manager.cc
+index 9ccb2e7dc30b95562317c5fb83e159d02cfe4125..b161941b06a1ee22f9b3dd7ee3c5541727754402 100644
+--- a/content/browser/renderer_host/render_frame_host_manager.cc
++++ b/content/browser/renderer_host/render_frame_host_manager.cc
+@@ -1433,79 +1433,6 @@ void RenderFrameHostManager::UnloadOldFrame(
+         old_render_frame_host.get());
+   }
+ 
+-  // BackForwardCache:
+-  //
+-  // If the old RenderFrameHost can be stored in the BackForwardCache, return
+-  // early without unloading and running unload handlers, as the document may
+-  // be restored later.
+-  if (!old_render_frame_host->GetParentOrOuterDocument() &&
+-      frame_tree_node_->frame_tree().is_primary()) {
+-    BackForwardCacheImpl& back_forward_cache =
+-        GetNavigationController().GetBackForwardCache();
+-
+-    // The result of this eligibility check will only include sticky reasons.
+-    // Non-sticky reasons will be checked later and if any, the page will be
+-    // evicted from BFCache.
+-    BackForwardCacheCanStoreDocumentResultWithTree bfcache_eligibility =
+-        back_forward_cache.GetCurrentBackForwardCacheEligibility(
+-            old_render_frame_host.get(), is_backward_navigation);
+-    bool can_store = bfcache_eligibility.CanStore();
+-    if (old_page_back_forward_cache_metrics &&
+-        old_page_back_forward_cache_metrics->had_form_data_associated()) {
+-      UMA_HISTOGRAM_ENUMERATION(
+-          kBackForwardCachePageWithFormStorableHistogramName,
+-          BackForwardCacheMetrics::PageWithFormStorable::kPageSeen);
+-      if (can_store) {
+-        UMA_HISTOGRAM_ENUMERATION(
+-            kBackForwardCachePageWithFormStorableHistogramName,
+-            BackForwardCacheMetrics::PageWithFormStorable::kPageStored);
+-      }
+-    }
+-    TRACE_EVENT("navigation", "BackForwardCache_MaybeStorePage",
+-                "old_render_frame_host", old_render_frame_host,
+-                "bfcache_eligibility",
+-                bfcache_eligibility.flattened_reasons.ToString());
+-
+-    if (can_store) {
+-      bool is_same_process =
+-          (old_render_frame_host->GetProcess() ==
+-           frame_tree_node_->current_frame_host()->GetProcess());
+-      if (old_render_frame_host->GetSiteInstance()
+-              ->GetRelatedActiveContentsCount() > 0) {
+-        SCOPED_CRASH_KEY_NUMBER("rvh-double", "related_active_contents",
+-                                old_render_frame_host->GetSiteInstance()
+-                                    ->GetRelatedActiveContentsCount());
+-        SCOPED_CRASH_KEY_BOOL("rvh-double", "is_same_process", is_same_process);
+-        base::debug::DumpWithoutCrashing();
+-      }
+-
+-      auto stored_page = CollectPage(std::move(old_render_frame_host),
+-                                     focused_frame_tree_node_id);
+-      auto entry =
+-          std::make_unique<BackForwardCacheImpl::Entry>(std::move(stored_page));
+-      // Ensures RenderViewHosts are not reused while they are in the cache.
+-      for (const auto& rvh : entry->render_view_hosts()) {
+-        rvh->EnterBackForwardCache();
+-      }
+-      back_forward_cache.StoreEntry(std::move(entry));
+-      return;
+-    }
+-
+-    if (old_page_back_forward_cache_metrics) {
+-      // Reasons set in the metrics object will be used for DevTools and
+-      // NotRestoredReasons API. We should include non-sticky reasons as well
+-      // here for better debugging, though non-sticky features might get cleaned
+-      // in pagehide handlers.
+-      BackForwardCacheCanStoreDocumentResultWithTree
+-          eligibility_including_non_sticky =
+-              back_forward_cache
+-                  .GetCompleteBackForwardCacheEligibilityForReporting(
+-                      old_render_frame_host.get(), is_backward_navigation);
+-      old_page_back_forward_cache_metrics->SetNotRestoredReasons(
+-          eligibility_including_non_sticky);
+-    }
+-  }
+-
+   // If a ViewTransition is in progress, we need to delay the shutdown of
+   // the old process to ensure that the ViewTransition resources are not
+   // cleaned up before they can be used by the new process.
+diff --git a/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc b/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
+index a33ca88123e19182be4b14934e4aded42123420e..3da1c6430c40b1ea4f10200bc1439f64eae1c6cd 100644
+--- a/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
++++ b/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
+@@ -417,12 +417,6 @@ void RenderProcessHostImpl::IOThreadHostImpl::BindHostReceiver(
+     return;
+   }
+ 
+-  if (auto r = receiver.As<ukm::mojom::UkmRecorderFactory>()) {
+-    metrics::UkmRecorderFactoryImpl::Create(ukm::UkmRecorder::Get(),
+-                                            std::move(r));
+-    return;
+-  }
+-
+ #if BUILDFLAG(IS_ANDROID)
+   // Bind the font lookup on the IO thread as an optimization to avoid
+   // running navigation critical path tasks on the UI thread.
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+index 183d32629f2fc1683c1992e1f62dbd9c4a725062..eabd780c6c5568d085f95e3f88f4d77681a61017 100644
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -1535,9 +1535,6 @@ void StoragePartitionImpl::Initialize(
+   // WebView3 keeps service workers without auxiliary background services.
+   broadcast_channel_service_ = std::make_unique<BroadcastChannelService>();
+ 
+-  bluetooth_allowed_devices_map_ =
+-      std::make_unique<BluetoothAllowedDevicesMap>();
+-
+   shared_url_loader_factory_for_browser_process_ = std::make_unique<
+       ReconnectableURLLoaderFactoryForIOThreadWrapper>(base::BindRepeating(
+       &StoragePartitionImpl::CreateURLLoaderFactoryForBrowserProcessInternal,
+@@ -1556,14 +1553,6 @@ void StoragePartitionImpl::Initialize(
+ 
+   blob_registry_ = BlobRegistryWrapper::Create(blob_context);
+ 
+-  subresource_proxying_url_loader_service_ =
+-      std::make_unique<SubresourceProxyingURLLoaderService>(browser_context_);
+-
+-  if (blink::features::IsKeepAliveURLLoaderServiceEnabled()) {
+-    keep_alive_url_loader_service_ =
+-        std::make_unique<KeepAliveURLLoaderService>(this);
+-  }
+-
+   base::UmaHistogramTimes(
+       "Storage.StoragePartition.InitializeDuration.ServiceWorkerContext",
+       step_timer.Elapsed());
+@@ -1619,12 +1608,6 @@ void StoragePartitionImpl::Initialize(
+ #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ 
+-  if (base::FeatureList::IsEnabled(
+-          blink::features::kDeclarativePerformanceObserver)) {
+-    declarative_performance_observer_store_ =
+-        std::make_unique<DeclarativePerformanceObserverStore>(is_in_memory(),
+-                                                              path);
+-  }
+   base::UmaHistogramTimes(
+       "Storage.StoragePartition.InitializeDuration.CodeCacheAndInterestGroup",
+       step_timer.Elapsed());
+@@ -3434,7 +3417,6 @@ void StoragePartitionImpl::ResetURLLoaderFactories() {
+ void StoragePartitionImpl::ClearBluetoothAllowedDevicesMap() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+   CHECK(initialized_);
+-  bluetooth_allowed_devices_map_->Clear();
+ }
+ 
+ void StoragePartitionImpl::AddObserver(DataRemovalObserver* observer) {
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index eafba1be6222599daf7e252f27e3b750fbfd492b..d6f7794d8191fbfab41ba9be8cb0574711f88f04 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -13743,37 +13743,6 @@ std::unique_ptr<PrerenderHandle> WebContentsImpl::StartPrerendering(
+         prerender_navigation_handle_callback,
+     bool allow_reuse,
+     std::unique_ptr<NavigationUIData> navigation_ui_data) {
+-  PrerenderAttributes attributes(
+-      prerendering_url, trigger_type, embedder_histogram_suffix,
+-      /*speculation_rules_params=*/std::nullopt, content::Referrer(),
+-      no_vary_search_hint,
+-      /*initiator_render_frame_host=*/nullptr, GetWeakPtr(), page_transition,
+-      should_warm_up_compositor, should_prepare_paint_tree,
+-      blink::mojom::SpeculationAction::kPrerender,
+-      std::move(url_match_predicate),
+-      std::move(prerender_navigation_handle_callback),
+-      base::WrapRefCounted(
+-          static_cast<PreloadPipelineInfoImpl*>(preload_pipeline_info.get())),
+-      allow_reuse,
+-      /*form_submission=*/false);
+-#if BUILDFLAG(IS_ANDROID)
+-  attributes.additional_headers = std::move(additional_headers);
+-#else
+-  CHECK(additional_headers.IsEmpty())
+-      << "additional_headers is supported only on Android WebView.";
+-#endif  // BUILDFLAG(IS_ANDROID)
+-  attributes.holdback_status_override = holdback_status_override;
+-  attributes.navigation_ui_data = std::move(navigation_ui_data);
+-
+-  PrerenderHostId prerender_host_id =
+-      GetPrerenderHostRegistry()->CreateAndStartHost(attributes,
+-                                                     preloading_attempt);
+-
+-  if (prerender_host_id) {
+-    return std::make_unique<PrerenderHandleImpl>(
+-        GetPrerenderHostRegistry()->GetWeakPtr(), prerender_host_id,
+-        prerendering_url, std::move(no_vary_search_hint));
+-  }
+   return nullptr;
+ }
+ 
+diff --git a/services/device/device_service.cc b/services/device/device_service.cc
+index 5f46780ef217c50e80db1b57d6a2b04572252a09..9d02abbb4e0aa5ea32afaa289b49f23d9de7fc88 100644
+--- a/services/device/device_service.cc
++++ b/services/device/device_service.cc
+@@ -85,39 +85,9 @@ DeviceService::DeviceService(
+   java_nfc_delegate_.Reset(params->java_nfc_delegate);
+ #endif
+ 
+-#if BUILDFLAG(IS_SERIAL_ENABLED_PLATFORM)
+-#if BUILDFLAG(IS_MAC)
+-  // On macOS the SerialDeviceEnumerator needs to run on the UI thread so that
+-  // it has access to a CFRunLoop where it can register a notification source.
+-  auto serial_port_manager_task_runner =
+-      base::SingleThreadTaskRunner::GetCurrentDefault();
+-#else
+-  // On other platforms it must be allowed to do blocking IO.
+-  auto serial_port_manager_task_runner =
+-      base::ThreadPool::CreateSequencedTaskRunner(
+-          {base::MayBlock(), base::TaskPriority::USER_VISIBLE});
+-#endif
+-  serial_port_manager_.emplace(
+-      std::move(serial_port_manager_task_runner), io_task_runner_,
+-      base::SingleThreadTaskRunner::GetCurrentDefault());
+-#endif  // BUILDFLAG(IS_SERIAL_ENABLED_PLATFORM)
+-
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS_TVOS)
+-  // Ensure that the battery backend is initialized now; otherwise it may end up
+-  // getting initialized on access during destruction, when it's no longer safe
+-  // to initialize.
+-  device::BatteryStatusService::GetInstance();
+-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS_TVOS)
+ }
+ 
+ DeviceService::~DeviceService() {
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_IOS_TVOS)
+-  // NOTE: We don't call this on Chrome OS due to https://crbug.com/856771, as
+-  // Shutdown() implicitly depends on DBusThreadManager, which may already be
+-  // destroyed by the time DeviceService is destroyed. Fortunately on Chrome OS
+-  // it's not really important that this runs anyway.
+-  device::BatteryStatusService::GetInstance()->Shutdown();
+-#endif
+ }
+ 
+ void DeviceService::AddReceiver(
+@@ -164,13 +134,7 @@ void DeviceService::OverrideUsbDeviceManagerBinderForTesting(
+ }
+ 
+ void DeviceService::BindBatteryMonitor(
+-    mojo::PendingReceiver<mojom::BatteryMonitor> receiver) {
+-#if BUILDFLAG(IS_ANDROID)
+-  GetJavaInterfaceProvider()->GetInterface(std::move(receiver));
+-#elif !BUILDFLAG(IS_IOS_TVOS)
+-  BatteryMonitorImpl::Create(std::move(receiver));
+-#endif
+-}
++    mojo::PendingReceiver<mojom::BatteryMonitor> receiver) {}
+ 
+ #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
+ void DeviceService::BindPressureManager(
+@@ -208,32 +172,13 @@ void DeviceService::BindNFCProvider(
+ 
+ void DeviceService::BindVibrationManager(
+     mojo::PendingReceiver<mojom::VibrationManager> receiver,
+-    mojo::PendingRemote<mojom::VibrationManagerListener> listener) {
+-#if BUILDFLAG(IS_ANDROID)
+-  VibrationManagerAndroid::Create(std::move(receiver), std::move(listener));
+-#else
+-  VibrationManagerImpl::Create(std::move(receiver), std::move(listener));
+-#endif
+-}
++    mojo::PendingRemote<mojom::VibrationManagerListener> listener) {}
+ 
+ void DeviceService::BindHapticsService(
+-    mojo::PendingReceiver<mojom::HapticsService> receiver) {
+-  const auto& binder_override = internal::GetHapticsServiceBinderOverride();
+-  if (binder_override) {
+-    binder_override.Run(std::move(receiver));
+-    return;
+-  }
+-
+-  HapticsManagerImpl::Create(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::HapticsService> receiver) {}
+ 
+ void DeviceService::BindHidManager(
+-    mojo::PendingReceiver<mojom::HidManager> receiver) {
+-  if (!hid_manager_) {
+-    hid_manager_ = std::make_unique<HidManagerImpl>();
+-  }
+-  hid_manager_->AddReceiver(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::HidManager> receiver) {}
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+ void DeviceService::BindMtpManager(
+@@ -255,9 +200,7 @@ void DeviceService::BindInputDeviceManager(
+ #endif
+ 
+ void DeviceService::BindFingerprint(
+-    mojo::PendingReceiver<mojom::Fingerprint> receiver) {
+-  Fingerprint::Create(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::Fingerprint> receiver) {}
+ 
+ void DeviceService::BindGeolocationContext(
+     mojo::PendingReceiver<mojom::GeolocationContext> receiver) {
+@@ -277,10 +220,7 @@ void DeviceService::BindGeolocationControl(
+ }
+ 
+ void DeviceService::BindGeolocationInternals(
+-    mojo::PendingReceiver<mojom::GeolocationInternals> receiver) {
+-  GeolocationProviderImpl::GetInstance()->BindGeolocationInternalsReceiver(
+-      std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::GeolocationInternals> receiver) {}
+ 
+ void DeviceService::BindPowerMonitor(
+     mojo::PendingReceiver<mojom::PowerMonitor> receiver) {
+@@ -314,27 +254,10 @@ void DeviceService::BindScreenOrientationListener(
+ }
+ 
+ void DeviceService::BindSensorProvider(
+-    mojo::PendingReceiver<mojom::SensorProvider> receiver) {
+-  if (!sensor_provider_) {
+-    auto platform_provider = PlatformSensorProvider::Create();
+-    if (!platform_provider) {
+-      return;
+-    }
+-    sensor_provider_ =
+-        std::make_unique<SensorProviderImpl>(std::move(platform_provider));
+-  }
+-  sensor_provider_->Bind(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::SensorProvider> receiver) {}
+ 
+ void DeviceService::BindSerialPortManager(
+-    mojo::PendingReceiver<mojom::SerialPortManager> receiver) {
+-#if BUILDFLAG(IS_SERIAL_ENABLED_PLATFORM)
+-  serial_port_manager_.AsyncCall(&SerialPortManagerImpl::Bind, FROM_HERE)
+-      .WithArgs(std::move(receiver));
+-#else   // BUILDFLAG(IS_SERIAL_ENABLED_PLATFORM)
+-  NOTREACHED() << "Serial devices not supported on this platform.";
+-#endif  // BUILDFLAG(IS_SERIAL_ENABLED_PLATFORM)
+-}
++    mojo::PendingReceiver<mojom::SerialPortManager> receiver) {}
+ 
+ void DeviceService::BindTimeZoneMonitor(
+     mojo::PendingReceiver<mojom::TimeZoneMonitor> receiver) {
+@@ -356,39 +279,10 @@ void DeviceService::BindWakeLockProvider(
+ }
+ 
+ void DeviceService::BindUsbDeviceManager(
+-    mojo::PendingReceiver<mojom::UsbDeviceManager> receiver) {
+-  const auto& binder_override = internal::GetUsbDeviceManagerBinderOverride();
+-  if (binder_override) {
+-    binder_override.Run(std::move(receiver));
+-    return;
+-  }
+-
+-  // TODO(crbug.com/40141825): usb::DeviceManagerImpl depends on the
+-  // permission_broker service on Chromium OS. We will need to redirect
+-  // connections for LaCrOS here.
+-  if (!usb_device_manager_) {
+-    usb_device_manager_ = std::make_unique<usb::DeviceManagerImpl>();
+-  }
+-
+-  usb_device_manager_->AddReceiver(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::UsbDeviceManager> receiver) {}
+ 
+ void DeviceService::BindUsbDeviceManagerTest(
+-    mojo::PendingReceiver<mojom::UsbDeviceManagerTest> receiver) {
+-  // TODO(crbug.com/40141825): usb::DeviceManagerImpl depends on the
+-  // permission_broker service on Chromium OS. We will need to redirect
+-  // connections for LaCrOS here.
+-  if (!usb_device_manager_) {
+-    usb_device_manager_ = std::make_unique<usb::DeviceManagerImpl>();
+-  }
+-
+-  if (!usb_device_manager_test_) {
+-    usb_device_manager_test_ = std::make_unique<usb::DeviceManagerTest>(
+-        usb_device_manager_->GetUsbService());
+-  }
+-
+-  usb_device_manager_test_->BindReceiver(std::move(receiver));
+-}
++    mojo::PendingReceiver<mojom::UsbDeviceManagerTest> receiver) {}
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ service_manager::InterfaceProvider* DeviceService::GetJavaInterfaceProvider() {

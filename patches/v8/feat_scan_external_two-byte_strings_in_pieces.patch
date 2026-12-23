@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: scan external two-byte strings in pieces
+
+An ExternalStringResource that is not cacheable can now hand out its characters
+in pieces through CopyCharacters(), so that compiling one function does not make
+the embedder have all of a script in memory. The new virtual function is at the
+end of the class and only called if IsCacheable() is false, so native modules
+built with older headers keep working.
+
+diff --git a/include/v8-primitive.h b/include/v8-primitive.h
+index 3900e3ff7c43e1d1c58ef3353c8b53612b7967ab..cb3b69101565027cf3862ced36c962fe08b59883 100644
+--- a/include/v8-primitive.h
++++ b/include/v8-primitive.h
+@@ -391,6 +391,18 @@ class V8_EXPORT String : public Name {
+      */
+     virtual size_t length() const = 0;
+ 
++    /**
++     * Copies `length` characters, from the one at `start` on, to `destination`.
++     * For a resource that would have to create what data() returns, and can do
++     * with less for a part of it. Returns false, whatever the range, if data()
++     * has to be used. Only called if the resource is not cacheable, and on any
++     * thread.
++     */
++    virtual bool CopyCharacters(size_t start, size_t length,
++                                uint16_t* destination) const {
++      return false;
++    }
++
+     /**
+      * Returns the cached data from the underlying buffer. This method can be
+      * called only for cacheable resources (i.e. IsCacheable() == true) and only
+diff --git a/src/parsing/scanner-character-streams.cc b/src/parsing/scanner-character-streams.cc
+index 88db25889712fc5b475f35e6587a160c48fe3dd8..6d9d435d2661217e50c0ea76f59cb14eac39cee4 100644
+--- a/src/parsing/scanner-character-streams.cc
++++ b/src/parsing/scanner-character-streams.cc
+@@ -57,7 +57,6 @@ class V8_NODISCARD ScopedExternalStringLock {
+     return reinterpret_cast<const Char*>(res->data());
+   }
+ 
+- private:
+   const v8::String::ExternalStringResourceBase* resource() const {
+     DCHECK_NOT_NULL(wrapper_.Get());
+     const v8::String::ExternalStringResourceBase* res = wrapper_->resource();
+@@ -65,6 +64,7 @@ class V8_NODISCARD ScopedExternalStringLock {
+     return res;
+   }
+ 
++ private:
+   // For off-thread access, Oilpan must not move the wrapper (asserted here)
+   // or anything it references (it has no Oilpan references).
+   static_assert(!cppgc::internal::IsAllocatedOnCompactableSpace<
+@@ -424,6 +424,60 @@ class BufferedCharacterStream : public Utf16CharacterStream {
+   ByteStream<uint8_t> byte_stream_;
+ };
+ 
++// Provides a buffered utf-16 view on an external string that hands out its
++// characters in pieces, so that it doesn't have to be in memory as a whole just
++// because one of its functions is compiled.
++class CopyingCharacterStream final : public Utf16CharacterStream {
++ public:
++  static bool Supports(Isolate* isolate, Tagged<ExternalTwoByteString> string) {
++    const auto* resource =
++        static_cast<const v8::String::ExternalStringResource*>(
++            string->resource_wrapper(isolate)->resource());
++    return !resource->IsCacheable() && resource->CopyCharacters(0, 0, nullptr);
++  }
++
++  CopyingCharacterStream(size_t pos, Isolate* isolate,
++                         Tagged<ExternalTwoByteString> string,
++                         size_t start_offset, size_t length)
++      : lock_(isolate, string), start_offset_(start_offset), length_(length) {
++    buffer_pos_ = pos;
++  }
++
++  bool can_access_heap() const final { return false; }
++  bool can_be_cloned() const final { return true; }
++  std::unique_ptr<Utf16CharacterStream> Clone() const final {
++    return std::unique_ptr<Utf16CharacterStream>(
++        new CopyingCharacterStream(*this));
++  }
++
++ protected:
++  bool ReadBlock(size_t position) final {
++    const size_t length =
++        std::min(kBufferSize, length_ - std::min(length_, position));
++    buffer_pos_ = position;
++    buffer_start_ = &buffer_[0];
++    buffer_cursor_ = buffer_start_;
++    buffer_end_ = &buffer_[length];
++    if (length == 0) return false;
++    CHECK(static_cast<const v8::String::ExternalStringResource*>(
++              lock_.resource())
++              ->CopyCharacters(start_offset_ + position, length, buffer_));
++    return true;
++  }
++
++ private:
++  CopyingCharacterStream(const CopyingCharacterStream& other) V8_NOEXCEPT
++      : lock_(other.lock_),
++        start_offset_(other.start_offset_),
++        length_(other.length_) {}
++
++  static constexpr size_t kBufferSize = 512;
++  base::uc16 buffer_[kBufferSize];
++  const ScopedExternalStringLock lock_;
++  const size_t start_offset_;
++  const size_t length_;
++};
++
+ // Provides an unbuffered utf-16 view on the bytes from the underlying
+ // ByteStream.
+ template <template <typename T> class ByteStream>
+@@ -1035,6 +1089,13 @@ Utf16CharacterStream* ScannerStream::For(Isolate* isolate, Handle<String> data,
+         Cast<ExternalOneByteString>(*data), start_offset,
+         static_cast<size_t>(end_pos));
+   } else if (IsExternalTwoByteString(*data)) {
++    if (CopyingCharacterStream::Supports(isolate,
++                                         Cast<ExternalTwoByteString>(*data))) {
++      return new CopyingCharacterStream(
++          static_cast<size_t>(start_pos), isolate,
++          Cast<ExternalTwoByteString>(*data), start_offset,
++          static_cast<size_t>(end_pos));
++    }
+     return new UnbufferedCharacterStream<ExternalStringStream>(
+         static_cast<size_t>(start_pos), isolate,
+         Cast<ExternalTwoByteString>(*data), start_offset,

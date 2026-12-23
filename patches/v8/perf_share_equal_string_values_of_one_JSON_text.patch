@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: share equal string values of one JSON text
+
+JSON.parse() of 16 KB and more now returns one string for values that are equal,
+as far as it remembers them: a table of 2048 recent values by hash, strings of up
+to 256 characters. Large JSON texts such as grammars repeat their values many
+times. Cost: the table while parsing, and a hash and a comparison per value.
+
+diff --git a/src/json/json-parser.cc b/src/json/json-parser.cc
+index 5985eecbf1c78483b730a08d9ae77211fca9d1bd..1df5db5c4a976b7be1275a962418ce14cbb53635 100644
+--- a/src/json/json-parser.cc
++++ b/src/json/json-parser.cc
+@@ -425,6 +425,10 @@ JsonParser<Char>::JsonParser(Isolate* isolate, Handle<String> source,
+     source_ = String::Flatten(isolate, source);
+   }
+ 
++  if (length >= kMinSourceLengthForSharing) {
++    shared_values_ = factory()->NewFixedArray(kSharedValues);
++  }
++
+   // JsonParser with --shared-string-table is currently not supported on worker
+   // threads due to known issues (see crbug.com/486551890).
+   // We still allow fuzzers to explore this path further.
+@@ -2254,12 +2258,27 @@ Handle<String> JsonParser<Char>::MakeString(const JsonString& string,
+                         : string.needs_conversion()) {
+     Handle<SeqOneByteString> intermediate =
+         factory()->NewRawOneByteString(string.length()).ToHandleChecked();
+-    return DecodeString(string, intermediate, hint);
++    return ShareStringValue(DecodeString(string, intermediate, hint));
+   }
+ 
+   Handle<SeqTwoByteString> intermediate =
+       factory()->NewRawTwoByteString(string.length()).ToHandleChecked();
+-  return DecodeString(string, intermediate, hint);
++  return ShareStringValue(DecodeString(string, intermediate, hint));
++}
++
++template <typename Char>
++Handle<String> JsonParser<Char>::ShareStringValue(Handle<String> string) {
++  if (shared_values_.is_null() || string->length() > kMaxSharedValueLength ||
++      IsInternalizedString(*string)) {
++    return string;
++  }
++  const int index = string->EnsureHash() & (kSharedValues - 1);
++  Tagged<Object> known = shared_values_->get(index);
++  if (IsString(known) && Cast<String>(known)->Equals(*string)) {
++    return handle(Cast<String>(known), isolate_);
++  }
++  shared_values_->set(index, *string);
++  return string;
+ }
+ 
+ template <typename Char>
+diff --git a/src/json/json-parser.h b/src/json/json-parser.h
+index 81993f601e081308a615974bb70d8aaa2391d048..cf5b21541db2d069eb6a2ee98f29eb93b0ef60b6 100644
+--- a/src/json/json-parser.h
++++ b/src/json/json-parser.h
+@@ -606,6 +606,13 @@ class JsonParser final {
+   Handle<String> MakeString(const JsonString& string,
+                             Handle<String> hint = Handle<String>());
+ 
++  // Returns an equal string that this parser made earlier, if it still knows
++  // one, so that the values of large texts do not hold many copies of it.
++  static constexpr size_t kMinSourceLengthForSharing = 16 * KB;
++  static constexpr uint32_t kMaxSharedValueLength = 256;
++  static constexpr int kSharedValues = 2048;  // A power of two.
++  Handle<String> ShareStringValue(Handle<String> string);
++
+   template <typename SinkChar>
+   void DecodeString(SinkChar* sink, uint32_t start, uint32_t length);
+ 
+@@ -780,6 +787,9 @@ class JsonParser final {
+   // Remaining budget for heuristic internalization of non-key, short one-byte
+   // strings.
+   uint32_t remaining_heuristic_internalizations_;
++
++  // Recent string values by hash. Only used for texts that are large enough.
++  Handle<FixedArray> shared_values_;
+ };
+ 
+ // Explicit instantiation declarations.

@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: collect the young generation and old space sooner
+
+An application has a small heap and allocates a few MB per second at most, so the
+defaults hold memory that does nothing:
+
+- A semi-space is at most 1 MB instead of 32 MB, from-space is given back after
+  each scavenge, and pooled pages are released after 1 s instead of 8.
+- A memory reducing GC runs in the first pause after old space grew by 2 MB.
+- On Windows, sweeping for memory reduction also discards free ranges of 16 KB
+  and more.
+- Bytecode that was unused for 30 s is flushed instead of 180 s.
+
+Cost: more scavenges and GCs, a system call per discarded range, and functions
+that run again after a while are compiled again.
+
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 7c43638f3b161d44262cec62388fe063e5ffdd3c..17b2fc3f5a13c07286b5d96a5d7459e468998767 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2749,13 +2749,13 @@ DEFINE_BOOL(move_object_start, true, "enable moving of object starts")
+ DEFINE_BOOL(memory_reducer, true, "use memory reducer")
+ DEFINE_BOOL(memory_reducer_for_small_heaps, true,
+             "use memory reducer for small heaps")
+-DEFINE_UINT(memory_reducer_gc_count, 2u,
++DEFINE_UINT(memory_reducer_gc_count, 1u,
+             "Maximum number of memory reducer GCs scheduled")
+ DEFINE_MIN_VALUE_IMPLICATION(memory_reducer_gc_count, 1u)
+-DEFINE_UINT(memory_reducer_delay_ms, 8'000u,
++DEFINE_UINT(memory_reducer_delay_ms, 1'000u,
+             "Delay before memory reducer start")
+ DEFINE_MIN_VALUE_IMPLICATION(memory_reducer_delay_ms, 1u)
+-DEFINE_UINT(gc_memory_reducer_start_delay_ms, 30'000u,
++DEFINE_UINT(gc_memory_reducer_start_delay_ms, 1'000u,
+             "Delay before memory reducer start")
+ DEFINE_MIN_VALUE_IMPLICATION(gc_memory_reducer_start_delay_ms, 1u)
+ DEFINE_BOOL(idle_heap_reduction, false,
+@@ -2864,7 +2864,7 @@ DEFINE_BOOL(flush_baseline_code, false,
+             "flush of baseline code when it has not been executed recently")
+ DEFINE_BOOL(flush_bytecode, true,
+             "flush of bytecode when it has not been executed recently")
+-DEFINE_INT(bytecode_old_time, 180, "number of seconds before we flush code")
++DEFINE_INT(bytecode_old_time, 30, "number of seconds before we flush code")
+ DEFINE_BOOL(stress_flush_code, false, "stress code flushing")
+ DEFINE_WEAK_IMPLICATION(stress_flush_code, flush_baseline_code)
+ DEFINE_DEVELOPER_FLAG(trace_flush_code, "trace bytecode flushing")
+@@ -2888,7 +2888,7 @@ DEFINE_BOOL(
+     "Share memory on Isolate teardown using other Isolate's task runners")
+ DEFINE_BOOL(memory_pool_release_on_malloc_failures, false,
+             "discard the memory pool on malloc retries")
+-DEFINE_SIZE_T(memory_pool_timeout, 8, "Release pooled pages after X seconds.")
++DEFINE_SIZE_T(memory_pool_timeout, 1, "Release pooled pages after X seconds.")
+ DEFINE_BOOL(large_page_pool, true, "Add large pages to the page pool")
+ DEFINE_SIZE_T(max_large_page_pool_size, 32,
+               "Maximum size of pooled large pages in MB.")
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index 735a89074bc0dd21ac56d8077851ef44e121442b..e597b4717ea56802ff503f19e3a8bbc7251fba46 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -352,7 +352,7 @@ size_t Heap::YoungGenerationSizeFromHeapSize(uint64_t physical_memory,
+   // Compute the semi space size and cap it.
+   size_t semi_space = heap_size / HeapSizeToSemiSpaceRatio(physical_memory);
+   semi_space =
+-      RoundUp(std::clamp<size_t>(semi_space, 2 * MB,
++      RoundUp(std::clamp<size_t>(semi_space, DefaultMinSemiSpaceSize(),
+                                  DefaultMaxSemiSpaceSize(physical_memory)),
+               NormalPage::kPageSize);
+   return YoungGenerationSizeFromSemiSpaceSize(semi_space);
+@@ -1608,6 +1608,16 @@ void Heap::CollectGarbage(
+     StartIncrementalMarkingIfAllocationLimitIsReached(
+         main_thread_local_heap(), GCFlagsForIncrementalMarking(),
+         kGCCallbackScheduleIdleGarbageCollection);
++    // A small heap takes long to reach that limit, up to then everything that
++    // the start of an application or an action leaves behind stays. Collect it
++    // as soon as the application pauses.
++    static constexpr size_t kMinGrowthForMemoryReducer = 2 * MB;
++    if (memory_reducer_ != nullptr &&
++        OldGenerationConsumedBytes() >
++            limits()->OldGenerationConsumedBytesAtLastGC() +
++                kMinGrowthForMemoryReducer) {
++      memory_reducer_->NotifyPossibleGarbage();
++    }
+   }
+ 
+   if (perform_heap_limit_check) {
+@@ -3390,7 +3400,8 @@ size_t ComputeReducedNewSpaceSize(NewSpace* new_space) {
+ }  // anonymous namespace
+ 
+ void Heap::ResizeNewSpace() {
+-  switch (ShouldResizeNewSpace()) {
++  const ResizeNewSpaceMode mode = ShouldResizeNewSpace();
++  switch (mode) {
+     case ResizeNewSpaceMode::kShrink:
+       ReduceNewSpaceSize();
+       break;
+@@ -3400,6 +3411,18 @@ void Heap::ResizeNewSpace() {
+     case ResizeNewSpaceMode::kNone:
+       break;
+   }
++
++  // Nothing uses from-space until the next collection. Upstream keeps it as a
++  // second, unused young generation. Give its pages to the pool instead:
++  // to-space takes them from there as it grows, and what it does not take goes
++  // back to the system.
++  new_space_->from_space().Uncommit();
++  if (mode == ResizeNewSpaceMode::kShrink) {
++    // Little is allocated, so to-space will not need them soon.
++    if (MemoryPool* pool = isolate()->isolate_group()->memory_pool()) {
++      pool->ReleaseImmediately(isolate());
++    }
++  }
+ }
+ 
+ void Heap::ReduceNewSpaceSizeForTesting() { ReduceNewSpaceSize(); }
+@@ -4479,7 +4502,10 @@ size_t Heap::DefaultMinSemiSpaceSize() {
+ // static
+ size_t Heap::DefaultMaxSemiSpaceSize(uint64_t physical_memory) {
+   // Compute default max semi space size for Scavenger.
+-  static constexpr size_t kScavengerDefaultMaxCapacity = 32 * MB;
++  // An application that is used allocates a few MB per second at most, for which
++  // 1 MB is as fast as more (measured: start, typing, scrolling). Upstream has
++  // 32 MB. --max-semi-space-size changes it.
++  static constexpr size_t kScavengerDefaultMaxCapacity = 1 * MB;
+   size_t max_semi_space_size = kScavengerDefaultMaxCapacity;
+ 
+ #if defined(ANDROID)
+@@ -4502,7 +4528,7 @@ size_t Heap::HeapSizeToSemiSpaceRatio(uint64_t physical_memory) {
+     return 128;  // DefaultMaxSemiSpaceSize() = 8MB
+   }
+ #endif
+-  return 32;  // DefaultMaxSemiSpaceSize() = 32MB
++  return 32;
+ }
+ 
+ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
+diff --git a/src/heap/memory-reducer.cc b/src/heap/memory-reducer.cc
+index af3e8a89acebe532db6e90b5c54679ef93e217d4..d716fee55bfec4f5701e64c65893611ec59145ec 100644
+--- a/src/heap/memory-reducer.cc
++++ b/src/heap/memory-reducer.cc
+@@ -8,7 +8,6 @@
+ #include "src/heap/gc-tracer.h"
+ #include "src/heap/heap-controller.h"
+ #include "src/heap/heap-inl.h"
+-#include "src/heap/idle-heap-reducer.h"
+ #include "src/heap/incremental-marking.h"
+ #include "src/heap/local-heap-inl.h"
+ #include "src/init/v8.h"
+@@ -84,10 +83,7 @@ void MemoryReducer::TimerTask::RunInternal() {
+       GetCommitedSize(heap),
+       false,
+       low_allocation_rate || optimize_for_memory,
+-      // An idle reduction collects more than this would.
+-      heap->incremental_marking()->CanAndShouldBeStarted() &&
+-          !(heap->idle_heap_reducer() &&
+-            heap->idle_heap_reducer()->IsReductionPending()),
++      heap->incremental_marking()->CanAndShouldBeStarted(),
+   };
+   memory_reducer_->NotifyTimer(event);
+ }
+diff --git a/src/heap/sweeper.cc b/src/heap/sweeper.cc
+index 7eded402b1eb0dc2f3f03df009784df6b9a5450e..d56a135c7bdb7cf9cee9c52fd85216e6bdebb931 100644
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -431,13 +431,17 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
+ #if !defined(V8_OS_WIN)
+   constexpr bool kDiscardEmptyPages = true;
+ #else
+-  // Discarding memory on Windows does not decommit the memory and does not
+-  // contribute to reduce the memory footprint. On the other hand, these
+-  // calls become expensive the more memory is allocated in the system and
+-  // can result in hangs. Thus, it is better to not discard on Windows.
++  // Upstream does not discard on Windows, as the memory stays committed and the
++  // calls can become expensive. It does leave the working set, though, and an
++  // application has a small heap: ranges of 16 KB and more are 90% of what there
++  // is to gain, in a few dozen calls on the threads that sweep. This function
++  // is only used when the memory footprint is to be reduced.
+   // An idle reduction compacts first, so few calls are left, and nothing waits
+   // for them.
+-  const bool kDiscardEmptyPages = is_idle_reduction_ && !page->is_executable();
++  constexpr size_t kMinDiscardedSize = 16 * KB;
++  const bool kDiscardEmptyPages =
++      !page->is_executable() && discard_area &&
++      (is_idle_reduction_ || discard_area->size() >= kMinDiscardedSize);
+ #endif  // !defined(V8_OS_WIN)
+ 
+ #if defined(V8_OS_WIN)

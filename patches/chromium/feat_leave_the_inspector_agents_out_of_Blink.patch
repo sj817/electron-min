@@ -1,0 +1,1549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: leave the inspector agents out of Blink
+
+No DevTools client can attach, so the agents of core/inspector, their overlay,
+session code and generated protocol code never run. They were in the renderer
+because the generated probes name every agent. The probes now know only the
+observers that work without a client, and a probe with no observer is an empty
+inline function. Pages do not collect inspector issues anymore, of which each kept
+up to 1000. The console and V8's own inspector stay.
+
+Cost: a large change to the probe templates to carry through rolls.
+
+diff --git a/content/renderer/media/media_factory.cc b/content/renderer/media/media_factory.cc
+index 384fe23f9a156675bf311f155a1fe8f9e8559df0..4154da6197198363b386aaa5431fe5c27fbd0795 100644
+--- a/content/renderer/media/media_factory.cc
++++ b/content/renderer/media/media_factory.cc
+@@ -441,8 +441,10 @@ std::unique_ptr<blink::WebMediaPlayer> MediaFactory::CreateMediaPlayer(
+ 
+   media::MediaPlayerLoggingID player_id = media::GetNextMediaPlayerLoggingID();
+   std::vector<std::unique_ptr<BatchingMediaLog::EventHandler>> handlers;
+-  handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
+-      inspector_context, client->GetElementId()));
++  if (inspector_context) {
++    handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
++        inspector_context, client->GetElementId()));
++  }
+   handlers.push_back(std::make_unique<RenderMediaEventHandler>(player_id));
+ 
+   // This must be created for every new WebMediaPlayer. We use the inspector
+@@ -749,8 +751,10 @@ MediaFactory::CreateWebMediaPlayerForMediaStream(
+ 
+   media::MediaPlayerLoggingID player_id = media::GetNextMediaPlayerLoggingID();
+   std::vector<std::unique_ptr<BatchingMediaLog::EventHandler>> handlers;
+-  handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
+-      inspector_context, client->GetElementId()));
++  if (inspector_context) {
++    handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
++        inspector_context, client->GetElementId()));
++  }
+   handlers.push_back(std::make_unique<RenderMediaEventHandler>(player_id));
+ 
+   // This must be created for every new WebMediaPlayer, each instance generates
+diff --git a/content/renderer/renderer_blink_platform_impl.cc b/content/renderer/renderer_blink_platform_impl.cc
+index ae8f94e0be67dc874b4905544a5df17f2dff944f..903fc1e80f2002550bfd7007ead1afdd800bc2a3 100644
+--- a/content/renderer/renderer_blink_platform_impl.cc
++++ b/content/renderer/renderer_blink_platform_impl.cc
+@@ -1095,8 +1095,10 @@ std::unique_ptr<media::MediaLog> RendererBlinkPlatformImpl::GetMediaLog(
+   }
+ 
+   // For devtools' media tab.
+-  handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
+-      inspector_context, 0 /* dom_node_id */));
++  if (inspector_context) {
++    handlers.push_back(std::make_unique<InspectorMediaEventHandler>(
++        inspector_context, 0 /* dom_node_id */));
++  }
+ 
+   return std::make_unique<BatchingMediaLog>(owner_task_runner,
+                                             std::move(handlers));
+diff --git a/third_party/blink/renderer/build/scripts/make_instrumenting_probes.py b/third_party/blink/renderer/build/scripts/make_instrumenting_probes.py
+index e5ed6dde4ec6728ca1e037e19962112f4c98419f..4f655b3dac438db4203f0b494921265ee4ca64bc 100644
+--- a/third_party/blink/renderer/build/scripts/make_instrumenting_probes.py
++++ b/third_party/blink/renderer/build/scripts/make_instrumenting_probes.py
+@@ -217,12 +217,11 @@ def build_observers(config, files):
+             if probe not in all_pidl_probes:
+                 raise Exception('Probe %s is not declared in PIDL file' % probe)
+             observers_by_probe.setdefault(probe, set()).add(observer_name)
+-    if unused_probes:
+-        raise Exception("Unused probes: %s" % unused_probes)
+-
++    # A probe without observers is an empty inline function. There is no DevTools
++    # protocol in the build, so most probes have none.
+     for f in files:
+         for probe in f.declarations:
+-            probe.agents = observers_by_probe[probe.name]
++            probe.agents = observers_by_probe.get(probe.name, set())
+     return all_observers
+ 
+ 
+diff --git a/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_impl.cc.tmpl b/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_impl.cc.tmpl
+index 8fac19d6b2a24c1837a8887b4976b0419b033b43..8e2953402b71ad9e06fad4c655112d431000059c 100644
+--- a/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_impl.cc.tmpl
++++ b/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_impl.cc.tmpl
+@@ -116,6 +116,9 @@ std::reference_wrapper<std::remove_reference_t<{{param.type}}>>
+ 
+ {% for file in files|sort %}
+ {% for probe in file.declarations %}
++{% if not probe.agents %}
++{% continue %}
++{% endif %}
+ {% if probe.is_scoped %}
+ {{probe.name}}::{{probe.name}}({{ params_list(probe) }}) :
+ {% for param in probe.params %}
+diff --git a/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_inl.h.tmpl b/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_inl.h.tmpl
+index e30cbba84518ccbe0f0490badc489060cc4ab064..e5fc9615113748429742aeda51744635d583415f 100644
+--- a/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_inl.h.tmpl
++++ b/third_party/blink/renderer/build/scripts/templates/instrumenting_probes_inl.h.tmpl
+@@ -38,6 +38,19 @@ std::reference_wrapper<std::remove_reference_t<{{param.type}}>>
+ {%- endfor %}
+ {%- endmacro -%}
+ 
++{%- macro params_init(probe) %}
++{%- for param in probe.params %}
++{%- if param.is_reference %}
++std::reference_wrapper<std::remove_reference_t<{{param.type}}>>
++{%- else %}
++{{ param.type }}
++{%- endif %} {{param.name}}
++{%- if param.default_value %} = {{ param.default_value }}
++{%- endif %}
++{%- if not loop.last %}, {% endif %}
++{%- endfor %}
++{%- endmacro -%}
++
+ {%- macro params_list(probe) %}
+ {%- for param in probe.params %}
+ {{param.type}} {{param.name}}
+@@ -45,7 +58,28 @@ std::reference_wrapper<std::remove_reference_t<{{param.type}}>>
+ {%- endfor -%}
+ {%- endmacro %}
+ 
+-{% if probe.is_scoped %}
++{% if probe.is_scoped and not probe.agents %}
++
++class {{probe.name}} : public ProbeBase {
++  STACK_ALLOCATED();
++
++ public:
++  explicit {{probe.name}}({{ params_init(probe) }})
++      : {% for param in probe.params %}
++{{param.name}}({{param.name}})
++{%- if not loop.last %}, {% endif %}
++{%- endfor %} {}
++  ~{{probe.name}}() {}
++{% for param in probe.params %}
++  {{param.type}} {{param.name}};
++{% endfor %}
++};
++
++{%- elif not probe.agents %}
++
++inline void {{probe.name}}({{params_list(probe)}}) {}
++
++{%- elif probe.is_scoped %}
+ 
+ class {{export_symbol}} {{probe.name}} : public ProbeBase {
+   STACK_ALLOCATED();
+diff --git a/third_party/blink/renderer/build/scripts/templates/probe_sink.h.tmpl b/third_party/blink/renderer/build/scripts/templates/probe_sink.h.tmpl
+index 98c0ef77d33e2d189a96d9ea7280b8dbe1cdc93f..8a0b01bd3825b3edab8ec6f0717b38338933be84 100644
+--- a/third_party/blink/renderer/build/scripts/templates/probe_sink.h.tmpl
++++ b/third_party/blink/renderer/build/scripts/templates/probe_sink.h.tmpl
+@@ -49,6 +49,15 @@ class {{export_symbol}} {{sink_class}} final : public GarbageCollected<{{sink_cl
+   void Remove{{agent}}({{class_name}}* agent);
+ 
+ {% endfor %}
++  // The agents of the DevTools protocol are not in the build. This is for the
++  // code that asks for them by name.
++  static constexpr unsigned kInspectorEmulationAgent = 0;
++  static constexpr unsigned kInspectorLayerTreeAgent = 0;
++  static constexpr unsigned kInspectorNetworkAgent = 0;
++  static constexpr bool HasDevToolsSessions() { return false; }
++  static constexpr bool HasInspectorAuditsAgents() { return false; }
++  static constexpr bool HasInspectorNetworkAgents() { return false; }
++
+   // Queries process-wide. Intended for fast-return cases only.
+   static bool HasAgentsGlobal(unsigned mask) {
+     return s_existingAgents.load(std::memory_order_acquire) & mask;
+diff --git a/third_party/blink/renderer/core/exported/build.gni b/third_party/blink/renderer/core/exported/build.gni
+index 960e32648fdd7492744316d43b1146e1ab90cec3..8efe2df99c46916b3bd70403ece184e3c54ad35d 100644
+--- a/third_party/blink/renderer/core/exported/build.gni
++++ b/third_party/blink/renderer/core/exported/build.gni
+@@ -12,7 +12,6 @@ blink_core_sources_exported = [
+   "web_console_message.cc",
+   "web_content_holder.cc",
+   "web_custom_element.cc",
+-  "web_dev_tools_agent_impl.cc",
+   "web_dev_tools_agent_impl.h",
+   "web_disallow_transition_scope.cc",
+   "web_document.cc",
+diff --git a/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h b/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h
+index 6ccdcec980fd9b74c31cbc6cdc44c8e8da4ce8c3..56aa5102a451a5acb8479cdbacaac6dbfa80f9ea 100644
+--- a/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h
++++ b/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h
+@@ -69,7 +69,7 @@ class CORE_EXPORT WebDevToolsAgentImpl final
+   WebDevToolsAgentImpl(WebLocalFrameImpl*);
+   ~WebDevToolsAgentImpl() override;
+   void Trace(Visitor*) const override;
+-  DevToolsAgent* GetDevToolsAgent() const { return agent_.Get(); }
++  DevToolsAgent* GetDevToolsAgent() const { return nullptr; }
+ 
+   void WillBeDestroyed();
+   void FlushProtocolNotifications();
+@@ -122,19 +122,6 @@ class CORE_EXPORT WebDevToolsAgentImpl final
+   void WillProcessTask(const base::PendingTask&, bool) override;
+   void DidProcessTask(const base::PendingTask&) override;
+ 
+-  Member<DevToolsAgent> agent_;
+-  HeapHashMap<Member<DevToolsSession>, Member<InspectorNetworkAgent>>
+-      network_agents_;
+-  HeapHashMap<Member<DevToolsSession>, Member<InspectorOverlayAgent>>
+-      overlay_agents_;
+-  HeapHashMap<Member<DevToolsSession>, Member<InspectorPageAgent>> page_agents_;
+-  Member<InputVisualizer> input_visualizer_;
+-  Member<WebLocalFrameImpl> web_local_frame_impl_;
+-  Member<CoreProbeSink> probe_sink_;
+-  Member<InspectorResourceContentLoader> resource_content_loader_;
+-  Member<InspectedFrames> inspected_frames_;
+-  Member<InspectorResourceContainer> resource_container_;
+-  Member<Node> node_to_inspect_;
+   std::optional<base::ScopedClosureRunner> client_navigation_throttler_;
+   bool wait_for_debugger_when_shown_ = false;
+   bool is_paused_for_new_window_shown_ = false;
+diff --git a/third_party/blink/renderer/core/frame/web_local_frame_impl.cc b/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
+index 566a510b11935426f11959a41af2f7019d57b467..1c77b7defde81618f7044c443ca4f8d401b82b4a 100644
+--- a/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
+@@ -3498,11 +3498,6 @@ void WebLocalFrameImpl::AddMessageToConsoleImpl(
+ void WebLocalFrameImpl::AddInspectorIssueImpl(
+     mojom::blink::InspectorIssueCode code) {
+   DCHECK(GetFrame());
+-  auto info = mojom::blink::InspectorIssueInfo::New(
+-      code, mojom::blink::InspectorIssueDetails::New());
+-  GetFrame()->AddInspectorIssue(
+-      AuditsIssue(ConvertInspectorIssueToProtocolFormat(
+-          InspectorIssue::Create(std::move(info)))));
+ }
+ 
+ void WebLocalFrameImpl::AddGenericIssueImpl(
+@@ -3558,7 +3553,9 @@ Node* WebLocalFrameImpl::ContextMenuImageNodeInner() const {
+ 
+ void WebLocalFrameImpl::WaitForDebuggerWhenShown() {
+   DCHECK(frame_->IsLocalRoot());
+-  DevToolsAgentImpl(/*create_if_necessary=*/true)->WaitForDebuggerWhenShown();
++  if (auto* agent = DevToolsAgentImpl(/*create_if_necessary=*/true)) {
++    agent->WaitForDebuggerWhenShown();
++  }
+ }
+ 
+ WebDevToolsAgentImpl* WebLocalFrameImpl::DevToolsAgentImpl(
+diff --git a/third_party/blink/renderer/core/html/parser/html_document_parser.cc b/third_party/blink/renderer/core/html/parser/html_document_parser.cc
+index e7d26c887986c99100082812e3d95d2864e7abf6..d7e3b2749f2c97d6f448468a5de788d986805905 100644
+--- a/third_party/blink/renderer/core/html/parser/html_document_parser.cc
++++ b/third_party/blink/renderer/core/html/parser/html_document_parser.cc
+@@ -1964,15 +1964,6 @@ bool HTMLDocumentParser::ShouldPumpTokenizerNowForFinishAppend() const {
+     return false;
+   }
+ 
+-  // When a debugger is attached a nested message loop may be created during
+-  // commit. Processing the data now can lead to unexpected states.
+-  // TODO(https://crbug.com/1364695): see if this limitation can be removed.
+-  if (auto* sink = probe::ToCoreProbeSink(GetDocument())) {
+-    if (sink->HasAgentsGlobal(CoreProbeSink::kDevToolsSession)) {
+-      return false;
+-    }
+-  }
+-
+   if (GetDocument()->IsInOutermostMainFrame()) {
+     if (!features::kProcessHtmlDataImmediatelyMainFrame.Get()) {
+       return false;
+diff --git a/third_party/blink/renderer/core/inspector/BUILD.gn b/third_party/blink/renderer/core/inspector/BUILD.gn
+index 1efc8567317f6ad4a8b69250b99b40ba3c29f268..045c55f2b1b86f20155e17f20e2a882e0050ef3e 100644
+--- a/third_party/blink/renderer/core/inspector/BUILD.gn
++++ b/third_party/blink/renderer/core/inspector/BUILD.gn
+@@ -105,7 +105,8 @@ inspector_protocol_generate("protocol_sources") {
+ 
+ # Compiles the sources generated above.
+ source_set("generated") {
+-  sources = get_target_outputs(":protocol_sources")
++  # Nothing uses the code of the protocol types, only some of their constants.
++  sources = filter_include(get_target_outputs(":protocol_sources"), [ "*.h" ])
+ 
+   configs -= core_config_remove
+   configs += core_config_add + [
+diff --git a/third_party/blink/renderer/core/inspector/build.gni b/third_party/blink/renderer/core/inspector/build.gni
+index f10cb2bf36e8dc6b13f098cd9dae8ab1e05dc49b..bb8d29d016c2071b3d92b06ba14ba2d66426b512 100644
+--- a/third_party/blink/renderer/core/inspector/build.gni
++++ b/third_party/blink/renderer/core/inspector/build.gni
+@@ -3,7 +3,6 @@
+ # found in the LICENSE file.
+ 
+ blink_core_sources_inspector = [
+-  "ad_tagging_utils.cc",
+   "ad_tagging_utils.h",
+   "agent_registry.h",
+   "console_message.cc",
+@@ -14,130 +13,80 @@ blink_core_sources_inspector = [
+   "dev_tools_emulator.h",
+   "dev_tools_host.cc",
+   "dev_tools_host.h",
+-  "devtools_agent.cc",
+   "devtools_agent.h",
+-  "devtools_session.cc",
+   "devtools_session.h",
+-  "dom_editor.cc",
+   "dom_editor.h",
+-  "dom_patch_support.cc",
+   "dom_patch_support.h",
+-  "dom_traversal_utils.cc",
+   "dom_traversal_utils.h",
++  "devtools_none.cc",
+   "identifiers_factory.cc",
+   "identifiers_factory.h",
+-  "inspect_tools.cc",
+   "inspect_tools.h",
+   "exception_metadata.h",
+   "exception_metadata.cc",
+-  "input_visualizer.cc",
+   "input_visualizer.h",
+   "inspected_frames.cc",
+   "inspected_frames.h",
+-  "inspector_animation_agent.cc",
+   "inspector_animation_agent.h",
+-  "inspector_ads_agent.cc",
+   "inspector_ads_agent.h",
+-  "inspector_audits_agent.cc",
+   "inspector_audits_agent.h",
+-  "inspector_audits_issue.cc",
+   "inspector_audits_issue.h",
+   "inspector_base_agent.h",
+-  "inspector_css_agent.cc",
+   "inspector_css_agent.h",
+-  "inspector_css_parser_observer.cc",
+   "inspector_css_parser_observer.h",
+-  "inspector_dom_agent.cc",
+   "inspector_dom_agent.h",
+-  "inspector_dom_debugger_agent.cc",
+   "inspector_dom_debugger_agent.h",
+-  "inspector_dom_snapshot_agent.cc",
+   "inspector_dom_snapshot_agent.h",
+-  "inspector_event_breakpoints_agent.cc",
+   "inspector_event_breakpoints_agent.h",
+-  "inspector_diff.cc",
+   "inspector_diff.h",
+-  "inspector_emulation_agent.cc",
+   "inspector_emulation_agent.h",
+   "inspector_frontend_client.h",
+-  "inspector_ghost_rules.cc",
+   "inspector_ghost_rules.h",
+-  "inspector_highlight.cc",
+   "inspector_highlight.h",
+-  "inspector_history.cc",
+   "inspector_history.h",
+-  "inspector_inspector_agent.cc",
+   "inspector_inspector_agent.h",
+-  "inspector_io_agent.cc",
+   "inspector_io_agent.h",
+   "inspector_issue.cc",
+   "inspector_issue.h",
+-  "inspector_issue_conversion.cc",
+   "inspector_issue_conversion.h",
+-  "inspector_issue_reporter.cc",
+   "inspector_issue_reporter.h",
+   "inspector_issue_storage.cc",
+   "inspector_issue_storage.h",
+-  "inspector_layer_tree_agent.cc",
+   "inspector_layer_tree_agent.h",
+-  "inspector_log_agent.cc",
+   "inspector_log_agent.h",
+-  "inspector_media_agent.cc",
+   "inspector_media_agent.h",
+-  "inspector_media_context_impl.cc",
+   "inspector_media_context_impl.h",
+-  "inspector_memory_agent.cc",
+   "inspector_memory_agent.h",
+-  "inspector_network_agent.cc",
+   "inspector_network_agent.h",
+-  "inspector_preload_agent.cc",
+   "inspector_preload_agent.h",
+-  "inspector_overlay_agent.cc",
+   "inspector_overlay_agent.h",
+-  "inspector_overlay_host.cc",
+   "inspector_overlay_host.h",
+-  "inspector_injected_script_manager.cc",
+   "inspector_injected_script_manager.h",
+-  "inspector_page_agent.cc",
+   "inspector_page_agent.h",
+-  "inspector_performance_agent.cc",
+   "inspector_performance_agent.h",
+-  "inspector_performance_timeline_agent.cc",
+   "inspector_performance_timeline_agent.h",
+-  "inspector_resource_container.cc",
+   "inspector_resource_container.h",
+-  "inspector_resource_content_loader.cc",
+   "inspector_resource_content_loader.h",
+-  "inspector_session_state.cc",
+   "inspector_session_state.h",
+-  "inspector_style_resolver.cc",
+   "inspector_style_resolver.h",
+-  "inspector_contrast.cc",
+   "inspector_contrast.h",
+-  "inspector_crash_report_context_agent.cc",
+   "inspector_crash_report_context_agent.h",
+-  "inspector_style_sheet.cc",
+   "inspector_style_sheet.h",
+   "inspector_task_runner.cc",
+   "inspector_task_runner.h",
+   "inspector_trace_events.cc",
+   "inspector_trace_events.h",
+-  "inspector_web_mcp_agent.cc",
+   "inspector_web_mcp_agent.h",
+   "invalidation_set_to_selector_map.cc",
+   "invalidation_set_to_selector_map.h",
+-  "legacy_dom_snapshot_agent.cc",
+   "legacy_dom_snapshot_agent.h",
+   "locale_controller.cc",
+   "locale_controller.h",
+   "main_thread_debugger.cc",
+   "main_thread_debugger.h",
+-  "network_resources_data.cc",
+   "network_resources_data.h",
+   "node_content_visibility_state.h",
+-  "request_debug_header_scope.cc",
+   "request_debug_header_scope.h",
+-  "resolve_node.cc",
+   "resolve_node.h",
+   "style_rule_to_style_sheet_contents_map.cc",
+   "style_rule_to_style_sheet_contents_map.h",
+@@ -147,7 +96,6 @@ blink_core_sources_inspector = [
+   "v8_inspector_string.h",
+   "v8_session_holder.h",
+   "worker_devtools_params.h",
+-  "worker_inspector_controller.cc",
+   "worker_inspector_controller.h",
+   "worker_thread_debugger.cc",
+   "worker_thread_debugger.h",
+diff --git a/third_party/blink/renderer/core/inspector/devtools_agent.h b/third_party/blink/renderer/core/inspector/devtools_agent.h
+index 4f2948c9583d6e088d44075950c845cbfa65a527..a53816dcfea644f0b1fc1bd6435b74b9629cef1e 100644
+--- a/third_party/blink/renderer/core/inspector/devtools_agent.h
++++ b/third_party/blink/renderer/core/inspector/devtools_agent.h
+@@ -145,18 +145,6 @@ class CORE_EXPORT DevToolsAgent : public GarbageCollected<DevToolsAgent>,
+   void ReportChildTargetsImpl(bool report,
+                               bool wait_for_debugger,
+                               base::OnceClosure callback);
+-  Member<Client> const client_;
+-  // DevToolsAgent is not tied to ExecutionContext
+-  HeapMojoAssociatedReceiver<mojom::blink::DevToolsAgent, DevToolsAgent>
+-      associated_receiver_{this, nullptr};
+-  // DevToolsAgent is not tied to ExecutionContext
+-  HeapMojoRemote<mojom::blink::DevToolsAgentHost> host_remote_{nullptr};
+-  // DevToolsAgent is not tied to ExecutionContext
+-  HeapMojoAssociatedRemote<mojom::blink::DevToolsAgentHost>
+-      associated_host_remote_{nullptr};
+-  Member<InspectedFrames> inspected_frames_;
+-  Member<CoreProbeSink> probe_sink_;
+-  HeapHashSet<Member<DevToolsSession>> sessions_;
+   scoped_refptr<InspectorTaskRunner> inspector_task_runner_;
+   scoped_refptr<base::SingleThreadTaskRunner> io_task_runner_;
+   HashMap<WorkerThread*, std::unique_ptr<WorkerData>>
+diff --git a/third_party/blink/renderer/core/inspector/devtools_none.cc b/third_party/blink/renderer/core/inspector/devtools_none.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b4f0076cd2e291c9bbd035912dcff2f4e9e0b88
+--- /dev/null
++++ b/third_party/blink/renderer/core/inspector/devtools_none.cc
+@@ -0,0 +1,311 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++// What Blink calls in core/inspector when the inspector agents are not in the
++// build. No DevTools client can attach, so nothing listens.
++
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/unguessable_token.h"
++#include "third_party/blink/public/mojom/devtools/devtools_agent.mojom-blink.h"
++#include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-blink.h"
++#include "third_party/blink/public/platform/web_input_event_result.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_security_policy_violation_event_init.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/dom/element.h"
++#include "third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
++#include "third_party/blink/renderer/core/inspector/devtools_agent.h"
++#include "third_party/blink/renderer/core/inspector/devtools_session.h"
++#include "third_party/blink/renderer/core/inspector/inspected_frames.h"
++#include "third_party/blink/renderer/core/inspector/inspector_audits_issue.h"
++#include "third_party/blink/renderer/core/inspector/inspector_dom_debugger_agent.h"
++#include "third_party/blink/renderer/core/inspector/inspector_inspector_agent.h"
++#include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
++#include "third_party/blink/renderer/core/inspector/protocol/audits.h"
++#include "third_party/blink/renderer/core/inspector/request_debug_header_scope.h"
++#include "third_party/blink/renderer/core/inspector/worker_devtools_params.h"
++#include "third_party/blink/renderer/core/inspector/worker_inspector_controller.h"
++#include "third_party/blink/renderer/core/inspector/worker_thread_debugger.h"
++#include "third_party/blink/renderer/core/loader/document_loader.h"
++#include "third_party/blink/renderer/core/probe/core_probes.h"
++#include "third_party/blink/renderer/core/workers/worker_thread.h"
++#include "third_party/blink/renderer/platform/bindings/source_location.h"
++#include "third_party/blink/renderer/platform/graphics/graphics_context.h"
++#include "third_party/blink/renderer/platform/loader/fetch/resource_error.h"
++
++namespace blink {
++
++// Frames.
++
++WebDevToolsAgentImpl* WebDevToolsAgentImpl::CreateForFrame(
++    WebLocalFrameImpl* frame) {
++  return nullptr;
++}
++void WebDevToolsAgentImpl::Trace(Visitor* visitor) const {}
++void WebDevToolsAgentImpl::WillBeDestroyed() {}
++void WebDevToolsAgentImpl::BindReceiver(
++    mojo::PendingAssociatedRemote<mojom::blink::DevToolsAgentHost> host_remote,
++    mojo::PendingAssociatedReceiver<mojom::blink::DevToolsAgent> receiver) {}
++void WebDevToolsAgentImpl::DidCommitLoadForLocalFrame(LocalFrame* frame) {}
++void WebDevToolsAgentImpl::DidShowNewWindow() {}
++void WebDevToolsAgentImpl::WaitForDebuggerWhenShown() {}
++String WebDevToolsAgentImpl::EvaluateInOverlayForTesting(const String& script) {
++  return String();
++}
++void WebDevToolsAgentImpl::UpdateOverlaysPrePaint() {}
++void WebDevToolsAgentImpl::PaintOverlays(GraphicsContext& context) {}
++void WebDevToolsAgentImpl::DispatchBufferedTouchEvents() {}
++void WebDevToolsAgentImpl::SetPageIsScrolling(bool is_scrolling) {}
++WebInputEventResult WebDevToolsAgentImpl::HandleInputEvent(
++    const WebInputEvent& event) {
++  return WebInputEventResult::kNotHandled;
++}
++void WebDevToolsAgentImpl::ActivatePausedDebuggerWindow(
++    WebLocalFrameImpl* local_root) {}
++String WebDevToolsAgentImpl::NavigationInitiatorInfo(LocalFrame* frame) {
++  return String();
++}
++
++// Workers. The controller owns the probe sink of the worker, and the browser
++// process and the console know the worker by its token.
++
++std::unique_ptr<WorkerDevToolsParams> DevToolsAgent::WorkerThreadCreated(
++    ExecutionContext* parent_context,
++    WorkerThread* worker_thread,
++    const KURL& url,
++    const String& global_scope_name,
++    const std::optional<base::UnguessableToken>&
++        dedicated_worker_devtools_token) {
++  auto result = std::make_unique<WorkerDevToolsParams>();
++  result->devtools_worker_token = dedicated_worker_devtools_token
++                                      ? *dedicated_worker_devtools_token
++                                      : base::UnguessableToken::Create();
++  return result;
++}
++
++void DevToolsAgent::WorkerThreadTerminated(ExecutionContext* parent_context,
++                                           WorkerThread* worker_thread) {}
++
++WorkerInspectorController* WorkerInspectorController::Create(
++    WorkerThread* thread,
++    const KURL& url,
++    scoped_refptr<InspectorTaskRunner> inspector_task_runner,
++    std::unique_ptr<WorkerDevToolsParams> devtools_params) {
++  WorkerThreadDebugger* debugger =
++      WorkerThreadDebugger::From(thread->GetIsolate());
++  return debugger ? MakeGarbageCollected<WorkerInspectorController>(
++                        thread, url, debugger, std::move(inspector_task_runner),
++                        std::move(devtools_params))
++                  : nullptr;
++}
++
++WorkerInspectorController::WorkerInspectorController(
++    WorkerThread* thread,
++    const KURL& url,
++    WorkerThreadDebugger* debugger,
++    scoped_refptr<InspectorTaskRunner> inspector_task_runner,
++    std::unique_ptr<WorkerDevToolsParams> devtools_params)
++    : debugger_(debugger),
++      thread_(thread),
++      probe_sink_(MakeGarbageCollected<CoreProbeSink>()),
++      worker_thread_id_(base::PlatformThread::CurrentId()) {}
++
++WorkerInspectorController::~WorkerInspectorController() = default;
++
++void WorkerInspectorController::Trace(Visitor* visitor) const {
++  visitor->Trace(agent_);
++  visitor->Trace(inspected_frames_);
++  visitor->Trace(probe_sink_);
++  visitor->Trace(inspector_agents_);
++}
++
++void WorkerInspectorController::Dispose() {
++  thread_ = nullptr;
++}
++void WorkerInspectorController::FlushProtocolNotifications() {}
++void WorkerInspectorController::WaitForDebuggerIfNeeded() {}
++void WorkerInspectorController::WorkerScriptLoaded() {}
++void WorkerInspectorController::OnStart(
++    const perfetto::DataSourceBase::StartArgs&) {}
++void WorkerInspectorController::WillProcessTask(const base::PendingTask&,
++                                                bool) {}
++void WorkerInspectorController::DidProcessTask(const base::PendingTask&) {}
++void WorkerInspectorController::AttachSession(DevToolsSession*, bool restore) {}
++void WorkerInspectorController::DetachSession(DevToolsSession*) {}
++void WorkerInspectorController::InspectElement(const gfx::Point&) {}
++void WorkerInspectorController::DebuggerTaskStarted() {}
++void WorkerInspectorController::DebuggerTaskFinished() {}
++
++void DevToolsAgent::Trace(Visitor* visitor) const {}
++void DevToolsSession::Trace(Visitor* visitor) const {
++  v8_inspector::V8Inspector::ManagedChannel::Trace(visitor);
++}
++void InspectorInspectorAgent::Trace(Visitor* visitor) const {
++  InspectorBaseAgent::Trace(visitor);
++}
++
++// The console and service workers.
++
++void InspectorDOMDebuggerAgent::EventListenersInfoForTarget(
++    v8::Isolate* isolate,
++    v8::Local<v8::Value> value,
++    V8EventListenerInfoList* event_information) {}
++
++RequestDebugHeaderScope::RequestDebugHeaderScope(ExecutionContext* context,
++                                                 const String& header) {}
++RequestDebugHeaderScope::~RequestDebugHeaderScope() = default;
++
++// Issues.
++
++AuditsIssue::AuditsIssue(
++    std::unique_ptr<protocol::Audits::InspectorIssue> issue)
++    : issue_(std::move(issue)) {}
++AuditsIssue::AuditsIssue(AuditsIssue&&) = default;
++AuditsIssue& AuditsIssue::operator=(AuditsIssue&&) = default;
++AuditsIssue::~AuditsIssue() = default;
++
++void AuditsIssue::ReportQuirksModeIssue(ExecutionContext* execution_context,
++    bool isLimitedQuirksMode,
++    DOMNodeId document_node_id,
++    String url,
++    String frame_id,
++    String loader_id) {}
++
++void AuditsIssue::ReportDocumentCookiePerformanceIssue(
++    ExecutionContext* execution_context) {}
++
++void AuditsIssue::ReportCorsIssue(ExecutionContext* execution_context,
++    RendererCorsIssueCode code,
++    String url,
++    String initiator_origin,
++    String failedParameter,
++    std::optional<base::UnguessableToken> issue_id) {}
++
++void AuditsIssue::ReportSharedArrayBufferIssue(
++    ExecutionContext* execution_context,
++    bool shared_buffer_transfer_allowed,
++    SharedArrayBufferIssueType issue_type) {}
++
++void AuditsIssue::ReportDeprecationIssue(ExecutionContext* execution_context,
++    String type) {}
++
++void AuditsIssue::ReportClientHintIssue(LocalDOMWindow* local_dom_window,
++    ClientHintIssueReason reason) {}
++
++AuditsIssue AuditsIssue::CreateBlockedByResponseIssue(
++    network::mojom::BlockedByResponseReason reason,
++    uint64_t identifier,
++    DocumentLoader* loader,
++    const ResourceError& error,
++    const base::UnguessableToken& token) {
++  return AuditsIssue(nullptr);
++}
++
++void AuditsIssue::ReportMixedContentIssue(
++    const KURL& main_resource_url,
++    const KURL& insecure_url,
++    const mojom::blink::RequestContextType request_context,
++    LocalFrame* frame,
++    const MixedContentResolutionStatus resolution_status,
++    const String& devtools_id) {}
++
++AuditsIssue AuditsIssue::CreateContentSecurityPolicyIssue(
++    const blink::SecurityPolicyViolationEventInit& violation_data,
++    bool is_report_only,
++    ContentSecurityPolicyViolationType violation_type,
++    LocalFrame* frame_ancestor,
++    Element* element,
++    SourceLocation* source_location,
++    std::optional<base::UnguessableToken> issue_id) {
++  return AuditsIssue(nullptr);
++}
++
++void AuditsIssue::ReportGenericIssue(LocalFrame* frame,
++    mojom::blink::GenericIssueErrorType error_type,
++    int violating_node_id) {}
++
++void AuditsIssue::ReportGenericIssue(LocalFrame* frame,
++    mojom::blink::GenericIssueErrorType error_type,
++    int violating_node_id,
++    const String& violating_node_attribute) {}
++
++void AuditsIssue::ReportPartitioningBlobURLIssue(
++    LocalDOMWindow* window,
++    String blob_url,
++    mojom::blink::PartitioningBlobURLInfo info) {}
++
++void AuditsIssue::ReportStylesheetLoadingLateImportIssue(Document* document,
++    const KURL& url,
++    OrdinalNumber line,
++    OrdinalNumber column) {}
++
++void AuditsIssue::ReportPropertyRuleIssue(
++    Document* document,
++    const KURL& url,
++    OrdinalNumber line,
++    OrdinalNumber column,
++    protocol::Audits::PropertyRuleIssueReason reason,
++    const String& propertyValue) {}
++
++void AuditsIssue::ReportStylesheetLoadingRequestFailedIssue(
++    Document* document,
++    const KURL& url,
++    const String& request_id,
++    const KURL& initiator_url,
++    OrdinalNumber initiator_line,
++    OrdinalNumber initiator_column,
++    const String& failureMessage) {}
++
++void AuditsIssue::ReportElementAccessibilityIssue(
++    Document* document,
++    DOMNodeId node_id,
++    ElementAccessibilityIssueReason issue_reason,
++    bool has_disallowed_attributes) {}
++
++void AuditsIssue::ReportUserReidentificationResourceBlockedIssue(
++    LocalFrame* frame,
++    std::optional<std::string> devtools_request_id,
++    const KURL& affected_request_url) {}
++
++void AuditsIssue::ReportUserReidentificationCanvasNoisedIssue(
++    SourceLocation* source_location,
++    ExecutionContext* execution_context) {}
++
++void AuditsIssue::ReportPermissionElementIssue(
++    ExecutionContext* execution_context,
++    DOMNodeId node_id,
++    protocol::Audits::PermissionElementIssueType issue_type,
++    const String& type,
++    bool is_warning,
++    const String& permissionName,
++    const String& occluderNodeInfo,
++    const String& occluderParentNodeInfo,
++    const String& disableReason) {}
++
++void AuditsIssue::ReportSelectivePermissionsInterventionIssue(
++    ExecutionContext* execution_context,
++    const String& api_name,
++    const AdTracker::AdScriptAncestry& ad_ancestry,
++    const SourceLocation& source_location) {}
++
++void AuditsIssue::ReportLazyLoadImageIssue(ExecutionContext* execution_context,
++    Element* element,
++    const String& url) {}
++
++void AuditsIssue::ReportViewportFitCoverMissingSafeAreaInsetTopIssue(
++    LocalFrame* frame) {}
++
++void AuditsIssue::ReportBuiltInAIIssue(ExecutionContext* execution_context,
++    BuiltInAIApi api,
++    BuiltInAIIssueReason reason,
++    const String& source_language,
++    const String& target_language,
++    const SourceLocation* source_location) {}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/inspector/devtools_session.h b/third_party/blink/renderer/core/inspector/devtools_session.h
+index 71ad76e80ca2f14bafaf72b326814f067ef713c3..eea871690b4227c7e610ffe01330af6a5494b71c 100644
+--- a/third_party/blink/renderer/core/inspector/devtools_session.h
++++ b/third_party/blink/renderer/core/inspector/devtools_session.h
+@@ -112,7 +112,7 @@ class CORE_EXPORT DevToolsSession
+   }
+ 
+   InspectorInjectedScriptManager* InjectedScriptManager() const {
+-    return injected_script_manager_.Get();
++    return nullptr;
+   }
+ 
+   bool client_is_trusted() const { return client_is_trusted_; }
+@@ -178,18 +178,10 @@ class CORE_EXPORT DevToolsSession
+   }
+   void Append(InspectorAgent*);
+ 
+-  Member<DevToolsAgent> agent_;
+-  // DevToolsSession is not tied to ExecutionContext
+-  HeapMojoAssociatedReceiver<mojom::blink::DevToolsSession, DevToolsSession>
+-      receiver_{this, nullptr};
+-  // DevToolsSession is not tied to ExecutionContext
+-  HeapMojoAssociatedRemote<mojom::blink::DevToolsSessionHost> host_remote_{
+-      nullptr};
+   raw_ptr<IOSession, UnprotectedInRelease | DanglingUntriaged> io_session_;
+   V8SessionHolder v8_session_;
+   std::unique_ptr<protocol::UberDispatcher> inspector_backend_dispatcher_;
+   InspectorSessionState session_state_;
+-  HeapVector<Member<InspectorAgent>> agents_;
+   // Notifications are lazily serialized to shift the serialization overhead
+   // from performance measurements. We may want to revisit this.
+   // See https://bugs.chromium.org/p/chromium/issues/detail?id=1044989#c8
+@@ -203,7 +195,6 @@ class CORE_EXPORT DevToolsSession
+   // This is only relevant until the initial attach to v8 and is never reset
+   // once the session stops waiting.
+   const bool session_waits_for_debugger_;
+-  Member<InspectorInjectedScriptManager> injected_script_manager_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/inspector/inspector_issue_storage.cc b/third_party/blink/renderer/core/inspector/inspector_issue_storage.cc
+index 183efa8bcf748463a7804668cd058228e651082d..660e87a42547347c79c12122a689bd1794ba36a6 100644
+--- a/third_party/blink/renderer/core/inspector/inspector_issue_storage.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_issue_storage.cc
+@@ -10,31 +10,15 @@
+ 
+ namespace blink {
+ 
+-static const unsigned kMaxIssueCount = 1000;
+ 
+ InspectorIssueStorage::InspectorIssueStorage() = default;
+ InspectorIssueStorage::~InspectorIssueStorage() = default;
+ 
+-void InspectorIssueStorage::AddInspectorIssue(
+-    CoreProbeSink* sink,
+-    std::unique_ptr<protocol::Audits::InspectorIssue> issue) {
+-  DCHECK(issues_.size() <= kMaxIssueCount);
+-  probe::InspectorIssueAdded(sink, issue.get());
+-  if (issues_.size() == kMaxIssueCount) {
+-    issues_.pop_front();
+-  }
+-  issues_.push_back(std::move(issue));
+-}
+-
+ void InspectorIssueStorage::AddInspectorIssue(CoreProbeSink* sink,
+-                                              AuditsIssue issue) {
+-  AddInspectorIssue(sink, issue.TakeIssue());
+-}
++                                              AuditsIssue issue) {}
+ 
+ void InspectorIssueStorage::AddInspectorIssue(ExecutionContext* context,
+-                                              AuditsIssue issue) {
+-  AddInspectorIssue(probe::ToCoreProbeSink(context), issue.TakeIssue());
+-}
++                                              AuditsIssue issue) {}
+ 
+ void InspectorIssueStorage::Clear() {
+   issues_.clear();
+diff --git a/third_party/blink/renderer/core/inspector/inspector_issue_storage.h b/third_party/blink/renderer/core/inspector/inspector_issue_storage.h
+index 55ac04d2cc70fa00bca67b5a58a98ce5621fe375..90d59f666639c803aeb64df0a97981f954760333 100644
+--- a/third_party/blink/renderer/core/inspector/inspector_issue_storage.h
++++ b/third_party/blink/renderer/core/inspector/inspector_issue_storage.h
+@@ -37,8 +37,6 @@ class CORE_EXPORT InspectorIssueStorage {
+   virtual ~InspectorIssueStorage();
+ 
+  private:
+-  void AddInspectorIssue(CoreProbeSink*,
+-                         std::unique_ptr<protocol::Audits::InspectorIssue>);
+   Deque<std::unique_ptr<protocol::Audits::InspectorIssue>> issues_;
+ };
+ 
+diff --git a/third_party/blink/renderer/core/inspector/inspector_trace_events.cc b/third_party/blink/renderer/core/inspector/inspector_trace_events.cc
+index dfba68e2d3b864499f534c41bcff70bf69962c83..2bb86879fc14578e7508cac5a2e9aa9c20dc6d37 100644
+--- a/third_party/blink/renderer/core/inspector/inspector_trace_events.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_trace_events.cc
+@@ -795,24 +795,10 @@ String GetRenderBlockingStringFromBehavior(
+ 
+ }  // namespace
+ 
+-void SetInitiator(Document* document,
+-                  FetchInitiatorInfo initiator_info,
++void SetInitiator(FetchInitiatorInfo initiator_info,
+                   perfetto::TracedDictionary& dict) {
+-  auto initiator =
+-      InspectorNetworkAgent::BuildInitiatorObject(document, initiator_info, 0);
+   auto initiatorDict = dict.AddDictionary("initiator");
+-
+   initiatorDict.Add("fetchType", initiator_info.name);
+-  initiatorDict.Add("type", initiator->getType());
+-  if (initiator->hasColumnNumber()) {
+-    initiatorDict.Add("columnNumber", initiator->getColumnNumber(-1));
+-  }
+-  if (initiator->hasLineNumber()) {
+-    initiatorDict.Add("lineNumber", initiator->getLineNumber(-1));
+-  }
+-  if (initiator->hasUrl()) {
+-    initiatorDict.Add("url", initiator->getUrl(""));
+-  }
+ }
+ 
+ void inspector_send_request_event::Data(
+@@ -832,9 +818,6 @@ void inspector_send_request_event::Data(
+   dict.Add("requestMethod", request.HttpMethod());
+   dict.Add("isLinkPreload",
+            resource_loader_options.initiator_info.is_link_preload);
+-  String resource_type_string = InspectorPageAgent::ResourceTypeJson(
+-      InspectorPageAgent::ToResourceType(resource_type));
+-  dict.Add("resourceType", resource_type_string);
+   String render_blocking_string =
+       GetRenderBlockingStringFromBehavior(render_blocking_behavior);
+   if (!render_blocking_string.IsNull()) {
+@@ -846,8 +829,7 @@ void inspector_send_request_event::Data(
+   dict.Add("fetchPriorityHint",
+            FetchPriorityString(request.GetFetchPriorityHint()));
+   SetCallStack(execution_context->GetIsolate(), dict);
+-  SetInitiator(frame ? frame->GetDocument() : nullptr,
+-               resource_loader_options.initiator_info, dict);
++  SetInitiator(resource_loader_options.initiator_info, dict);
+ }
+ 
+ void inspector_change_render_blocking_behavior_event::Data(
+@@ -976,7 +958,7 @@ void inspector_receive_response_event::Data(perfetto::TracedValue context,
+   }
+ 
+   SetHeaders(dict.AddItem("headers"), response.HttpHeaderFields());
+-  dict.Add("protocol", InspectorNetworkAgent::GetProtocolAsString(response));
++  dict.Add("protocol", response.AlpnNegotiatedProtocol());
+ }
+ 
+ void inspector_receive_data_event::Data(perfetto::TracedValue context,
+@@ -1744,7 +1726,7 @@ void inspector_animation_event::Data(perfetto::TracedValue context,
+       V8AnimationPlayState(animation.CalculateAnimationPlayState()).AsCStr());
+   if (const AnimationEffect* effect = animation.effect()) {
+     dict.Add("displayName",
+-             InspectorAnimationAgent::AnimationDisplayName(animation));
++             animation.id());
+     dict.Add("name", animation.id());
+     if (auto* frame_effect = DynamicTo<KeyframeEffect>(effect)) {
+       if (Element* target = frame_effect->EffectTarget())
+diff --git a/third_party/blink/renderer/core/probe/core_probes.json5 b/third_party/blink/renderer/core/probe/core_probes.json5
+index a07edd1cc0014290a3fee40df5694f6b58667bb3..869b270e8d0da25cff53e3d139a639a116c2a10d 100644
+--- a/third_party/blink/renderer/core/probe/core_probes.json5
++++ b/third_party/blink/renderer/core/probe/core_probes.json5
+@@ -52,237 +52,6 @@
+         "FrameRelatedTask",
+       ]
+     },
+-    InspectorIssueReporter: {
+-      probes: [
+-        "DidFailLoading",
+-        "DomContentLoadedEventFired",
+-      ]
+-    },
+-    InspectorAnimationAgent: {
+-      probes: [
+-        "AnimationUpdated",
+-        "DidClearDocumentOfWindowObject",
+-        "DidCreateAnimation",
+-      ]
+-    },
+-    InspectorAuditsAgent: {
+-      probes: [
+-        "InspectorIssueAdded"
+-      ]
+-    },
+-    InspectorCSSAgent: {
+-      probes: [
+-        "ActiveStyleSheetsUpdated",
+-        "DidMutateStyleSheet",
+-        "DidInvalidateStyleAttr",
+-        "GetTextPosition",
+-        "DocumentDetached",
+-        "FontsUpdated",
+-        "ForcePseudoState",
+-        "ForceStartingStyle",
+-        "ForcePositionTryOption",
+-        "MediaQueryResultChanged",
+-        "WillChangeStyleElement",
+-        "LocalFontsEnabled",
+-        "DidUpdateComputedStyle",
+-        "RecalculateStyle",
+-        "DidReplaceStyleSheetText",
+-      ]
+-    },
+-    InspectorDOMAgent: {
+-      probes: [
+-        "CharacterDataModified",
+-        "DidCommitLoad",
+-        "DidRestoreFromBackForwardCache",
+-        "DidInsertDOMNode",
+-        "DidInvalidateStyleAttr",
+-        "DidModifyAdoptedStyleSheets",
+-        "DidModifyDOMAttr",
+-        "DidPerformSlotDistribution",
+-        "DidPushShadowRoot",
+-        "DidRemoveDOMAttr",
+-        "DomContentLoadedEventFired",
+-        "FrameDocumentUpdated",
+-        "FrameOwnerContentUpdated",
+-        "NodeCreated",
+-        "UpdateScrollableFlag",
+-        "UpdateAdRelatedState",
+-        "UpdateAffectedByStartingStylesFlag",
+-        "PseudoElementCreated",
+-        "TopLayerElementsChanged",
+-        "PseudoElementDestroyed",
+-        "WillHidePopover",
+-        "WillLoseInterest",
+-        "WillModifyDOMAttr",
+-        "WillPopShadowRoot",
+-        "WillRemoveDOMNode",
+-      ]
+-    },
+-    InspectorDOMDebuggerAgent: {
+-      probes: [
+-        "CharacterDataModified",
+-        "DidInsertDOMNode",
+-        "DidInvalidateStyleAttr",
+-        "UserCallback",
+-        "WillInsertDOMNode",
+-        "WillModifyDOMAttr",
+-        "WillSendXMLHttpOrFetchNetworkRequest",
+-        "OnContentSecurityPolicyViolation",
+-      ]
+-    },
+-    InspectorEventBreakpointsAgent: {
+-      probes: [
+-        "BreakableLocation",
+-        "DidCreateOffscreenCanvasContext",
+-        "DidCreateCanvasContext",
+-        "DidCreateOffscreenCanvasContext",
+-        "DidFireWebGLError",
+-        "DidFireWebGLErrorOrWarning",
+-        "DidFireWebGLWarning",
+-        "DidCreateAudioContext",
+-        "DidCloseAudioContext",
+-        "DidResumeAudioContext",
+-        "DidSuspendAudioContext",
+-        "ExecuteScript",
+-        "ScriptExecutionBlockedByCSP",
+-        "UserCallback",
+-      ]
+-    },
+-    InspectorDOMSnapshotAgent: {
+-      probes: [
+-        "CharacterDataModified",
+-        "DidInsertDOMNode",
+-     ]
+-    },
+-    InspectorEmulationAgent: {
+-      probes: [
+-        "ApplyAcceptLanguageOverride",
+-        "ApplyCPUPerformanceOverride",
+-        "ApplyDataSaverOverride",
+-        "ApplyHardwareConcurrencyOverride",
+-        "ApplyUserAgentOverride",
+-        "ApplyUserAgentMetadataOverride",
+-        "PrepareRequest",
+-        "ShouldUpgradeResourceRequestForLoader",
+-        "GetDisabledImageTypes",
+-        "WillCommitLoad",
+-        "WillCreateDocumentParser",
+-        "ApplyAutomationOverride",
+-      ]
+-    },
+-    InspectorOverlayAgent: {
+-      probes: [
+-        "DidInitializeFrameWidget",
+-      ]
+-    },
+-    InspectorLayerTreeAgent: {
+-      probes: [
+-        "LayerTreeDidChange",
+-        "LayerTreePainted",
+-      ]
+-    },
+-    InspectorLogAgent: {
+-      probes: [
+-        "ConsoleMessageAdded",
+-      ]
+-    },
+-    InspectorMediaAgent: {
+-      probes: [
+-        "PlayerCreated",
+-        "PlayerErrorsRaised",
+-        "PlayerEventsAdded",
+-        "PlayerMessagesLogged",
+-        "PlayerPropertiesChanged",
+-      ]
+-    },
+-    InspectorNetworkAgent: {
+-      probes: [
+-        "DidBlockRequest",
+-        "DidChangeResourcePriority",
+-        "DidCloseWebSocket",
+-        "DidCommitLoad",
+-        "DidFailLoading",
+-        "DidFinishLoading",
+-        "DidFinishXHR",
+-        "DidReceiveCorsRedirectResponse",
+-        "DidReceiveData",
+-        "DidReceiveBlob",
+-        "DidReceiveEncodedDataLength",
+-        "DidReceiveResourceResponse",
+-        "DidReceiveScriptResponse",
+-        "DidReceiveWebSocketMessage",
+-        "DidReceiveWebSocketMessageError",
+-        "DidReceiveWebSocketHandshakeResponse",
+-        "DidSendWebSocketMessage",
+-        "FrameClearedScheduledNavigation",
+-        "FrameScheduledNavigation",
+-        "MarkResourceAsCached",
+-        "PrepareRequest",
+-        "ScriptImported",
+-        "ShouldBlockRequest",
+-        "ShouldBypassServiceWorker",
+-        "ShouldForceCorsPreflight",
+-        "WebTransportCreated",
+-        "WebTransportConnectionEstablished",
+-        "WebTransportClosed",
+-        "DirectTCPSocketCreated",
+-        "DirectTCPSocketOpened",
+-        "DirectTCPSocketAborted",
+-        "DirectTCPSocketClosed",
+-        "DirectTCPSocketChunkSent",
+-        "DirectTCPSocketChunkReceived",
+-        "DirectUDPSocketCreated",
+-        "DirectUDPSocketOpened",
+-        "DirectUDPSocketAborted",
+-        "DirectUDPSocketClosed",
+-        "DirectUDPSocketChunkSent",
+-        "DirectUDPSocketChunkReceived",
+-        "DirectUDPSocketJoinedMulticastGroup",
+-        "DirectUDPSocketLeftMulticastGroup",
+-        "WillCreateWebSocket",
+-        "WillDispatchEventSourceEvent",
+-        "WillLoadXHR",
+-        "WillSendEventSourceRequest",
+-        "WillSendRequest",
+-        "WillSendNavigationRequest",
+-        "WillSendWorkerMainRequest",
+-        "WillSendWebSocketHandshakeRequest",
+-        "SetDevToolsIds",
+-        "IsCacheDisabled",
+-        "ShouldUpgradeResourceRequestForLoader",
+-        "ShouldApplyDevtoolsCookieSettingOverrides",
+-      ]
+-    },
+-    InspectorPageAgent: {
+-      probes: [
+-        "ApplyCompilationModeOverride",
+-        "DidChangeViewport",
+-        "DidCreateMainWorldContext",
+-        "DidNavigateWithinDocument",
+-        "WillCommitLoad",
+-        "DidRestoreFromBackForwardCache",
+-        "DidResizeMainFrame",
+-        "DidRunJavaScriptDialog",
+-        "DomContentLoadedEventFired",
+-        "DidOpenDocument",
+-        "FileChooserOpened",
+-        "FrameAttachedToParent",
+-        "FrameClearedScheduledNavigation",
+-        "FrameDetachedFromParent",
+-        "FrameSubtreeWillBeDetached",
+-        "FrameRequestedNavigation",
+-        "FrameScheduledNavigation",
+-        "FrameStoppedLoading",
+-        "LifecycleEvent",
+-        "LoadEventFired",
+-        "PaintTiming",
+-        "DidProduceCompilationCache",
+-        "RecalculateStyle",
+-        "UpdateLayout",
+-        "WillRunJavaScriptDialog",
+-        "WindowOpen",
+-      ]
+-    },
+     PerformanceMonitor: {
+       include_path: "third_party/blink/renderer/core/frame",
+       probes: [
+@@ -295,63 +64,5 @@
+         "DocumentWriteFetchScript",
+       ]
+     },
+-    InspectorPerformanceAgent: {
+-      probes: [
+-        "ConsoleTimeStamp",
+-        "CallFunction",
+-        "ExecuteScript",
+-        "RecalculateStyle",
+-        "UpdateLayout",
+-        "V8Compile",
+-        "WillStartDebuggerTask",
+-        "DidFinishDebuggerTask",
+-      ]
+-    },
+-    InspectorPerformanceTimelineAgent: {
+-      probes: [
+-        "PerformanceEntryAdded",
+-      ]
+-    },
+-    InspectorPreloadAgent: {
+-      probes: [
+-        "DidAddSpeculationRuleSet",
+-        "DidRemoveSpeculationRuleSet",
+-        "SpeculationCandidatesUpdated",
+-      ]
+-    },
+-    InspectorWebMCPAgent: {
+-      probes: [
+-        "WebMCPToolAdded",
+-        "WebMCPToolRemoved",
+-        "WebMCPToolExecuted",
+-        "WebMCPToolResponded",
+-        "WebMCPToolFailed",
+-      ]
+-    },
+-    InspectorTraceEvents: {
+-      probes: [
+-        "CallFunction",
+-        "ParseHTML",
+-        "DidFailLoading",
+-        "DidFinishLoading",
+-        "DidReceiveData",
+-        "DidReceiveResourceResponse",
+-        "FrameStartedLoading",
+-        "MarkResourceAsCached",
+-        "PaintTiming",
+-        "WillSendRequest",
+-        "WillSendNavigationRequest",
+-      ]
+-    },
+-    DevToolsSession: {
+-      class: "DevToolsSession",
+-      probes: [
+-        "DidStartProvisionalLoad",
+-        "DidFailProvisionalLoad",
+-        "DidCommitLoad",
+-        "PaintTiming",
+-        "DomContentLoadedEventFired",
+-      ]
+-    },
+   }
+ }
+diff --git a/third_party/blink/renderer/modules/accessibility/BUILD.gn b/third_party/blink/renderer/modules/accessibility/BUILD.gn
+index 026159dbd2cc275d5ddef64a3958b98c0202e86f..5b6c6318e9c539ea19bb68895a403e598416fa7e 100644
+--- a/third_party/blink/renderer/modules/accessibility/BUILD.gn
++++ b/third_party/blink/renderer/modules/accessibility/BUILD.gn
+@@ -47,9 +47,7 @@ blink_modules_sources("accessibility") {
+     "ax_validation_message.h",
+     "blink_ax_tree_source.cc",
+     "blink_ax_tree_source.h",
+-    "inspector_accessibility_agent.cc",
+     "inspector_accessibility_agent.h",
+-    "inspector_type_builder_helper.cc",
+     "inspector_type_builder_helper.h",
+   ]
+ 
+diff --git a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
+index 5da51e2fc61dc525c5f1d7bc648d057a4d8a33ff..55656e53014690f44b27e95728807b35b0da1990 100644
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
+@@ -996,15 +996,6 @@ void AXObjectCacheImpl::Dispose() {
+   lifecycle_.AdvanceTo(AXObjectCacheLifecycle::kDisposed);
+ }
+ 
+-void AXObjectCacheImpl::AddInspectorAgent(InspectorAccessibilityAgent* agent) {
+-  agents_.insert(agent);
+-}
+-
+-void AXObjectCacheImpl::RemoveInspectorAgent(
+-    InspectorAccessibilityAgent* agent) {
+-  agents_.erase(agent);
+-}
+-
+ void AXObjectCacheImpl::EnsureRelationCacheAndInitialTree() {
+   if (!relation_cache_) {
+     relation_cache_ = std::make_unique<AXRelationCache>(this);
+@@ -4036,19 +4027,6 @@ void AXObjectCacheImpl::SerializeAXUpdatesIfNeeded(Document& document) {
+       SerializeLocationChanges();
+     }
+ 
+-    // ***** Update Inspector Views *****
+-    // Accessibility is now clean for both documents: AXObjects can be safely
+-    // traversed and AXObject's properties can be safely fetched.
+-    // TODO(accessibility) Now that both documents are always processed at the
+-    // same time, consider modifying the InspectorAccessibilityAgent so that
+-    // only the callback for the main document is needed.
+-    for (auto agent : agents_) {
+-      agent->AXReadyCallback(document);
+-      if (GetPopupDocumentIfShowing()) {
+-        agent->AXReadyCallback(*GetPopupDocumentIfShowing());
+-      }
+-    }
+-
+     Vector<base::OnceClosure> callbacks;
+     ready_callbacks_.swap(callbacks);
+     for (auto& callback : callbacks) {
+@@ -6245,8 +6223,6 @@ void AXObjectCacheImpl::PostPlatformNotification(
+   std::ranges::transform(
+       event_intents, event.event_intents.begin(),
+       [](const auto& intent) { return intent.key.intent(); });
+-  for (auto agent : agents_)
+-    agent->AXEventFired(obj, event_type);
+ 
+   // Since we're in the middle of processing deferred events anyways, we know
+   // this will be immediately serialized.
+@@ -6306,9 +6282,6 @@ void AXObjectCacheImpl::MarkAXObjectDirtyWithCleanLayout(AXObject* obj) {
+   if (!obj->IsIncludedInTree()) {
+     obj = obj->ParentObjectIncludedInTree();
+   }
+-  for (auto agent : agents_) {
+-    agent->AXObjectModified(obj, /*subtree*/ false);
+-  }
+ }
+ 
+ void AXObjectCacheImpl::MarkAXObjectDirty(AXObject* obj) {
+@@ -6331,9 +6304,6 @@ void AXObjectCacheImpl::NotifySubtreeDirty(AXObject* obj) {
+   if (ax_tree_serializer_) {
+     ax_tree_serializer_->MarkSubtreeDirty(obj->AXObjectID());
+   }
+-  for (auto agent : agents_) {
+-    agent->AXObjectModified(obj, /*subtree*/ true);
+-  }
+ }
+ 
+ void AXObjectCacheImpl::MarkAXSubtreeDirtyWithCleanLayout(AXObject* obj) {
+@@ -7617,7 +7587,6 @@ std::optional<ui::AXTreeID> AXObjectCacheImpl::GetAXObjectChildAXTreeID(
+ }
+ 
+ void AXObjectCacheImpl::Trace(Visitor* visitor) const {
+-  visitor->Trace(agents_);
+   visitor->Trace(document_);
+   visitor->Trace(popup_document_);
+   visitor->Trace(last_selected_from_active_descendant_);
+diff --git a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
+index 79b4123820c854d89a783d331f4a30829d818393..0683dc4ec0ef5c8a55171ddb2c554db7b1b285fa 100644
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
+@@ -52,7 +52,6 @@
+ #include "third_party/blink/renderer/modules/accessibility/ax_object.h"
+ #include "third_party/blink/renderer/modules/accessibility/ax_object_cache_lifecycle.h"
+ #include "third_party/blink/renderer/modules/accessibility/blink_ax_tree_source.h"
+-#include "third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h"
+ #include "third_party/blink/renderer/modules/modules_export.h"
+ #include "third_party/blink/renderer/platform/allow_discouraged_type.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_deque.h"
+@@ -174,8 +173,6 @@ class MODULES_EXPORT AXObjectCacheImpl : public AXObjectCacheBase {
+   // When the accessibility tree view is open in DevTools, we listen for changes
+   // to the tree by registering an InspectorAccessibilityAgent here and notify
+   // the agent when AXEvents are fired or nodes are marked dirty.
+-  void AddInspectorAgent(InspectorAccessibilityAgent*);
+-  void RemoveInspectorAgent(InspectorAccessibilityAgent*);
+ 
+   // Ensure that a full document lifecycle will occur, which in turn ensures
+   // that a call to CommitAXUpdates() will occur soon.
+@@ -1049,7 +1046,6 @@ class MODULES_EXPORT AXObjectCacheImpl : public AXObjectCacheBase {
+   bool MarkOnScreenNodes(AXObject* obj,
+                          const HitTestResult::NodeSet* on_screen_nodes);
+ 
+-  HeapHashSet<WeakMember<InspectorAccessibilityAgent>> agents_;
+ 
+   struct AXEventParams final : public GarbageCollected<AXEventParams> {
+     AXEventParams(AXObject* target,
+diff --git a/third_party/blink/renderer/modules/cache_storage/BUILD.gn b/third_party/blink/renderer/modules/cache_storage/BUILD.gn
+index 02e7d994beed3a2ef6722d2ec300e2dfcc7f5fe7..64b664ddce586f695034470afa836d4c2c7e3d9f 100644
+--- a/third_party/blink/renderer/modules/cache_storage/BUILD.gn
++++ b/third_party/blink/renderer/modules/cache_storage/BUILD.gn
+@@ -20,7 +20,6 @@ blink_modules_sources("cache_storage") {
+     "cache_utils.h",
+     "global_cache_storage.cc",
+     "global_cache_storage.h",
+-    "inspector_cache_storage_agent.cc",
+     "inspector_cache_storage_agent.h",
+   ]
+ 
+diff --git a/third_party/blink/renderer/modules/device_orientation/BUILD.gn b/third_party/blink/renderer/modules/device_orientation/BUILD.gn
+index 6df0e56c236870a6929bfbc79ee75c588443917e..d0396e8f40835968c5783b61d9e775f2c3a7c22c 100644
+--- a/third_party/blink/renderer/modules/device_orientation/BUILD.gn
++++ b/third_party/blink/renderer/modules/device_orientation/BUILD.gn
+@@ -28,7 +28,6 @@ blink_modules_sources("device_orientation") {
+     "device_orientation_event.h",
+     "device_orientation_event_pump.cc",
+     "device_orientation_event_pump.h",
+-    "device_orientation_inspector_agent.cc",
+     "device_orientation_inspector_agent.h",
+     "device_sensor_entry.cc",
+     "device_sensor_entry.h",
+diff --git a/third_party/blink/renderer/modules/file_system_access/BUILD.gn b/third_party/blink/renderer/modules/file_system_access/BUILD.gn
+index dd9e1ecadd73922f372dbcb7fcc7ee604c6a5f30..cdd5ca953c2f71f61ba4b3bcc6e5af1ee175fe79 100644
+--- a/third_party/blink/renderer/modules/file_system_access/BUILD.gn
++++ b/third_party/blink/renderer/modules/file_system_access/BUILD.gn
+@@ -6,9 +6,7 @@ import("//third_party/blink/renderer/modules/modules.gni")
+ 
+ blink_modules_sources("file_system_access") {
+   sources = [
+-    "bucket_file_system_agent.cc",
+     "bucket_file_system_agent.h",
+-    "bucket_file_system_builder.cc",
+     "bucket_file_system_builder.h",
+     "data_transfer_item_file_system_access.cc",
+     "data_transfer_item_file_system_access.h",
+diff --git a/third_party/blink/renderer/modules/indexeddb/BUILD.gn b/third_party/blink/renderer/modules/indexeddb/BUILD.gn
+index 16f571af8abbf9e0c4cdc9c6b57f95397a6142da..582ab5a92f08290828d9040269398b365df1d5fd 100644
+--- a/third_party/blink/renderer/modules/indexeddb/BUILD.gn
++++ b/third_party/blink/renderer/modules/indexeddb/BUILD.gn
+@@ -60,7 +60,6 @@ blink_modules_sources("indexeddb") {
+     "indexed_db.h",
+     "indexed_db_blink_mojom_traits.cc",
+     "indexed_db_blink_mojom_traits.h",
+-    "inspector_indexed_db_agent.cc",
+     "inspector_indexed_db_agent.h",
+     "shared_idb_database_connection.cc",
+     "shared_idb_database_connection.h",
+diff --git a/third_party/blink/renderer/modules/modules_initializer.cc b/third_party/blink/renderer/modules/modules_initializer.cc
+index c6cb0f72f054021bb856cdc61af19defd0e156da..4e42d8306e7004de707bc7ffa7748dfa47a0a4d9 100644
+--- a/third_party/blink/renderer/modules/modules_initializer.cc
++++ b/third_party/blink/renderer/modules/modules_initializer.cc
+@@ -245,12 +245,11 @@ std::unique_ptr<WebMediaPlayer> ModulesInitializer::CreateWebMediaPlayer(
+       HTMLMediaElementEncryptedMedia::From(html_media_element);
+   WebString sink_id(
+       HTMLMediaElementAudioOutputDevice::sinkId(html_media_element));
+-  MediaInspectorContextImpl* context_impl = MediaInspectorContextImpl::From(
+-      *To<LocalDOMWindow>(html_media_element.GetExecutionContextForPlayer()));
+   FrameWidget* frame_widget =
+       html_media_element.GetDocument().GetFrame()->GetWidgetForLocalRoot();
+   return web_frame_client->CreateMediaPlayer(
+-      source, media_player_client, context_impl, &encrypted_media,
++      source, media_player_client, /*inspector_context=*/nullptr,
++      &encrypted_media,
+       encrypted_media.ContentDecryptionModule(), sink_id,
+       frame_widget->GetLayerTreeSettings(),
+       base::ThreadPool::CreateTaskRunner(base::TaskTraits{
+diff --git a/third_party/blink/renderer/modules/storage/BUILD.gn b/third_party/blink/renderer/modules/storage/BUILD.gn
+index c2499019022ada6d03c626abb3bf8fb2a2a385b8..1c37811d034a33b44d8a0f08aa81321f4756957f 100644
+--- a/third_party/blink/renderer/modules/storage/BUILD.gn
++++ b/third_party/blink/renderer/modules/storage/BUILD.gn
+@@ -12,7 +12,6 @@ blink_modules_sources("storage") {
+     "dom_window_storage.h",
+     "dom_window_storage_controller.cc",
+     "dom_window_storage_controller.h",
+-    "inspector_dom_storage_agent.cc",
+     "inspector_dom_storage_agent.h",
+     "storage_area.cc",
+     "storage_area.h",
+diff --git a/third_party/blink/renderer/modules/storage/storage_controller.cc b/third_party/blink/renderer/modules/storage/storage_controller.cc
+index 94137decab1be594872ccd8760cfc990e1b265c5..30e2d72407601019ec8ab2ce20c98785db866d13 100644
+--- a/third_party/blink/renderer/modules/storage/storage_controller.cc
++++ b/third_party/blink/renderer/modules/storage/storage_controller.cc
+@@ -121,20 +121,6 @@ scoped_refptr<CachedStorageArea> StorageController::GetLocalStorageArea(
+       local_dom_window, std::move(local_storage_area), context);
+ }
+ 
+-void StorageController::AddLocalStorageInspectorStorageAgent(
+-    InspectorDOMStorageAgent* agent) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  EnsureLocalStorageNamespaceCreated();
+-  local_storage_namespace_->AddInspectorStorageAgent(agent);
+-}
+-
+-void StorageController::RemoveLocalStorageInspectorStorageAgent(
+-    InspectorDOMStorageAgent* agent) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  EnsureLocalStorageNamespaceCreated();
+-  local_storage_namespace_->RemoveInspectorStorageAgent(agent);
+-}
+-
+ void StorageController::EnsureLocalStorageNamespaceCreated() {
+   if (local_storage_namespace_)
+     return;
+diff --git a/third_party/blink/renderer/modules/storage/storage_controller.h b/third_party/blink/renderer/modules/storage/storage_controller.h
+index 8c5761e73d94aaf38fdca7cc6a21ee57af672fd6..373dea6482ee4e0ab50b4dd4f25963212eee72ea 100644
+--- a/third_party/blink/renderer/modules/storage/storage_controller.h
++++ b/third_party/blink/renderer/modules/storage/storage_controller.h
+@@ -75,8 +75,6 @@ class MODULES_EXPORT StorageController : public mojom::blink::DomStorageClient {
+       mojo::PendingRemote<mojom::blink::StorageArea> local_storage_area = {},
+       StorageNamespace::StorageContext context =
+           StorageNamespace::StorageContext::kStandard);
+-  void AddLocalStorageInspectorStorageAgent(InspectorDOMStorageAgent* agent);
+-  void RemoveLocalStorageInspectorStorageAgent(InspectorDOMStorageAgent* agent);
+ 
+   mojom::blink::DomStorage* dom_storage() const {
+     return dom_storage_remote_.get();
+diff --git a/third_party/blink/renderer/modules/storage/storage_namespace.cc b/third_party/blink/renderer/modules/storage/storage_namespace.cc
+index f097dc84915910c8b9b2e1646f631c70ed4977a1..27e592a64b2d7f88f777b9d71f08e2d7ef0b0f9a 100644
+--- a/third_party/blink/renderer/modules/storage/storage_namespace.cc
++++ b/third_party/blink/renderer/modules/storage/storage_namespace.cc
+@@ -37,7 +37,6 @@
+ #include "third_party/blink/public/platform/web_security_origin.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/modules/storage/cached_storage_area.h"
+-#include "third_party/blink/renderer/modules/storage/inspector_dom_storage_agent.h"
+ #include "third_party/blink/renderer/modules/storage/storage_area.h"
+ #include "third_party/blink/renderer/modules/storage/storage_controller.h"
+ #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
+@@ -196,17 +195,7 @@ void StorageNamespace::CleanUpUnusedAreas() {
+   cached_areas_.RemoveAll(to_remove);
+ }
+ 
+-void StorageNamespace::AddInspectorStorageAgent(
+-    InspectorDOMStorageAgent* agent) {
+-  inspector_agents_.insert(agent);
+-}
+-void StorageNamespace::RemoveInspectorStorageAgent(
+-    InspectorDOMStorageAgent* agent) {
+-  inspector_agents_.erase(agent);
+-}
+-
+ void StorageNamespace::Trace(Visitor* visitor) const {
+-  visitor->Trace(inspector_agents_);
+   visitor->Trace(namespace_);
+   Supplement<Page>::Trace(visitor);
+ }
+@@ -216,13 +205,6 @@ void StorageNamespace::DidDispatchStorageEvent(
+     const String& key,
+     const String& old_value,
+     const String& new_value) {
+-  for (InspectorDOMStorageAgent* agent : inspector_agents_) {
+-    agent->DidDispatchDOMStorageEvent(
+-        key, old_value, new_value,
+-        IsSessionStorage() ? StorageArea::StorageType::kSessionStorage
+-                           : StorageArea::StorageType::kLocalStorage,
+-        storage_key);
+-  }
+ }
+ 
+ void StorageNamespace::BindStorageArea(
+diff --git a/third_party/blink/renderer/modules/storage/storage_namespace.h b/third_party/blink/renderer/modules/storage/storage_namespace.h
+index 470fc8aa85bcfca7baae667a8628f73fa8911414..ae665740f5630cbdd3a41f4b09e49cee9b7d76d7 100644
+--- a/third_party/blink/renderer/modules/storage/storage_namespace.h
++++ b/third_party/blink/renderer/modules/storage/storage_namespace.h
+@@ -104,8 +104,6 @@ class MODULES_EXPORT StorageNamespace final
+ 
+   bool IsSessionStorage() const { return !namespace_id_.empty(); }
+ 
+-  void AddInspectorStorageAgent(InspectorDOMStorageAgent* agent);
+-  void RemoveInspectorStorageAgent(InspectorDOMStorageAgent* agent);
+ 
+   void Trace(Visitor* visitor) const override;
+ 
+@@ -131,7 +129,6 @@ class MODULES_EXPORT StorageNamespace final
+  private:
+   void EnsureConnected();
+ 
+-  HeapHashSet<WeakMember<InspectorDOMStorageAgent>> inspector_agents_;
+ 
+   // Lives globally.
+   raw_ptr<StorageController> controller_;
+diff --git a/third_party/blink/renderer/modules/webcodecs/codec_logger.h b/third_party/blink/renderer/modules/webcodecs/codec_logger.h
+index ad467287ecef4da08456e0a4e42513cd625cdd5a..9d8ea57bf2e3c25546be8377129175bd4df78a04 100644
+--- a/third_party/blink/renderer/modules/webcodecs/codec_logger.h
++++ b/third_party/blink/renderer/modules/webcodecs/codec_logger.h
+@@ -64,7 +64,7 @@ class MODULES_EXPORT CodecLogger final {
+     // garbage collected before |parent_media_log_| is destroyed.
+     if (!context->IsContextDestroyed()) {
+       parent_media_log_ = Platform::Current()->GetMediaLog(
+-          MediaInspectorContextImpl::From(*context), task_runner,
++          /*inspector_context=*/nullptr, task_runner,
+           /*is_on_worker=*/!IsMainThread());
+     }
+ 

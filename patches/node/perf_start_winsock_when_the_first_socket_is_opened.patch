@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: start winsock when the first socket is opened
+
+libuv started winsock and opened two sockets in every process with Node, so a
+process that never touches the network paid for the provider catalog and
+mswsock.dll. Every entry point that needs winsock now starts it once.
+
+A native module that opens sockets itself has to call WSAStartup(), as winsock
+requires.
+
+diff --git a/deps/uv/src/win/getaddrinfo.c b/deps/uv/src/win/getaddrinfo.c
+index 9404ccf70fabdc3b552bc11303fa329fc4d79783..5b7bf897fd0c4316946c1d8c44c010ad6f6d10d1 100644
+--- a/deps/uv/src/win/getaddrinfo.c
++++ b/deps/uv/src/win/getaddrinfo.c
+@@ -259,6 +259,7 @@ int uv_getaddrinfo(uv_loop_t* loop,
+     return UV_EINVAL;
+ 
+   uv__once_init();
++  uv__winsock_start();
+ 
+   UV_REQ_INIT(req, UV_GETADDRINFO);
+   req->getaddrinfo_cb = cb;
+diff --git a/deps/uv/src/win/getnameinfo.c b/deps/uv/src/win/getnameinfo.c
+index 695549580d2d8113bcc2d6000050be672e7b2ce9..807dfe12b1025dca0146dd62fda2c92965305314 100644
+--- a/deps/uv/src/win/getnameinfo.c
++++ b/deps/uv/src/win/getnameinfo.c
+@@ -111,6 +111,8 @@ int uv_getnameinfo(uv_loop_t* loop,
+   if (req == NULL || addr == NULL)
+     return UV_EINVAL;
+ 
++  uv__winsock_start();
++
+   if (addr->sa_family == AF_INET) {
+     memcpy(&req->storage,
+            addr,
+diff --git a/deps/uv/src/win/internal.h b/deps/uv/src/win/internal.h
+index db488be77d91669f6114598efbe08ec4fdcd832b..234be7965bc65be9c6e46044a2491e01e50040c1 100644
+--- a/deps/uv/src/win/internal.h
++++ b/deps/uv/src/win/internal.h
+@@ -295,6 +295,7 @@ void uv__winapi_init(void);
+  * Winsock utility functions
+  */
+ void uv__winsock_init(void);
++void uv__winsock_start(void);
+ 
+ int uv__ntstatus_to_winsock_error(NTSTATUS status);
+ 
+diff --git a/deps/uv/src/win/poll.c b/deps/uv/src/win/poll.c
+index a20867a99809f36b78c6e855c5500c089b9e2803..7cf6f4edcbf6709ce1323dcb0ad7bca6ba2a537f 100644
+--- a/deps/uv/src/win/poll.c
++++ b/deps/uv/src/win/poll.c
+@@ -416,6 +416,8 @@ int uv_poll_init_socket(uv_loop_t* loop, uv_poll_t* handle,
+   DWORD bytes;
+   DWORD yes = 1;
+ 
++  uv__winsock_start();
++
+   /* Set the socket to nonblocking mode */
+   if (ioctlsocket(socket, FIONBIO, &yes) == SOCKET_ERROR)
+     return uv_translate_sys_error(WSAGetLastError());
+diff --git a/deps/uv/src/win/tcp.c b/deps/uv/src/win/tcp.c
+index 8d6d5bef17fce047a44f8e4d615b10cd5af4c648..92b52cd97a10fd0df1eb00460f1f345f67aaacb7 100644
+--- a/deps/uv/src/win/tcp.c
++++ b/deps/uv/src/win/tcp.c
+@@ -232,6 +232,7 @@ int uv_tcp_init_ex(uv_loop_t* loop, uv_tcp_t* handle, unsigned int flags) {
+   if (flags & ~0xFF)
+     return UV_EINVAL;
+ 
++  uv__winsock_start();
+   uv__stream_init(loop, (uv_stream_t*) handle, UV_TCP);
+   handle->tcp.serv.accept_reqs = NULL;
+   handle->tcp.serv.pending_accepts = NULL;
+@@ -1645,6 +1646,7 @@ int uv_socketpair(int type, int protocol, uv_os_sock_t fds[2], int flags0, int f
+   DWORD client0_flags = WSA_FLAG_NO_HANDLE_INHERIT;
+   DWORD client1_flags = WSA_FLAG_NO_HANDLE_INHERIT;
+ 
++  uv__winsock_start();
+   if (flags0 & UV_NONBLOCK_PIPE)
+       client0_flags |= WSA_FLAG_OVERLAPPED;
+   if (flags1 & UV_NONBLOCK_PIPE)
+diff --git a/deps/uv/src/win/udp.c b/deps/uv/src/win/udp.c
+index 08e358a2cf1092f864f81450bc3d874be7e45a26..b692593f8c900a267bff337bad49b777e48f9875 100644
+--- a/deps/uv/src/win/udp.c
++++ b/deps/uv/src/win/udp.c
+@@ -124,6 +124,7 @@ int uv__udp_init_ex(uv_loop_t* loop,
+                     uv_udp_t* handle,
+                     unsigned flags,
+                     int domain) {
++  uv__winsock_start();
+   uv__handle_init(loop, (uv_handle_t*) handle, UV_UDP);
+   handle->socket = INVALID_SOCKET;
+   handle->reqs_pending = 0;
+diff --git a/deps/uv/src/win/util.c b/deps/uv/src/win/util.c
+index 650d6edde3a6ea653ca209a5cd015dcc7f556ef0..552cc7185f97bfa57f60f8086d1e5197953cbf14 100644
+--- a/deps/uv/src/win/util.c
++++ b/deps/uv/src/win/util.c
+@@ -1407,7 +1407,8 @@ int uv_os_gethostname(char* buffer, size_t* size) {
+   if (buffer == NULL || size == NULL || *size == 0)
+     return UV_EINVAL;
+ 
+-  uv__once_init(); /* Initialize winsock */
++  uv__once_init();
++  uv__winsock_start();
+ 
+   if (pGetHostNameW == NULL)
+     return UV_ENOSYS;
+diff --git a/deps/uv/src/win/winsock.c b/deps/uv/src/win/winsock.c
+index a68b095366a78e78675b49a078749f45dbad6015..c07702fbdf05709fcae3f3af12831208b253e633 100644
+--- a/deps/uv/src/win/winsock.c
++++ b/deps/uv/src/win/winsock.c
+@@ -76,12 +76,6 @@ BOOL uv__get_connectex_function(SOCKET socket, LPFN_CONNECTEX* target) {
+ 
+ 
+ void uv__winsock_init(void) {
+-  WSADATA wsa_data;
+-  int errorno;
+-  SOCKET dummy;
+-  WSAPROTOCOL_INFOW protocol_info;
+-  int opt_len;
+-
+   /* Set implicit binding address used by connectEx */
+   if (uv_ip4_addr("0.0.0.0", 0, &uv_addr_ip4_any_)) {
+     abort();
+@@ -91,6 +85,19 @@ void uv__winsock_init(void) {
+     abort();
+   }
+ 
++}
++
++
++static uv_once_t uv__winsock_guard = UV_ONCE_INIT;
++
++
++static void uv__winsock_start_once(void) {
++  WSADATA wsa_data;
++  int errorno;
++  SOCKET dummy;
++  WSAPROTOCOL_INFOW protocol_info;
++  int opt_len;
++
+   /* Skip initialization in safe mode without network support */
+   if (1 == GetSystemMetrics(SM_CLEANBOOT)) return;
+ 
+@@ -134,6 +141,12 @@ void uv__winsock_init(void) {
+ }
+ 
+ 
++/* Called by everything that opens a socket or asks for names. */
++void uv__winsock_start(void) {
++  uv_once(&uv__winsock_guard, uv__winsock_start_once);
++}
++
++
+ int uv__ntstatus_to_winsock_error(NTSTATUS status) {
+   switch (status) {
+     case STATUS_SUCCESS:
+diff --git a/src/cares_wrap.cc b/src/cares_wrap.cc
+index 801ada532c70eddd4e644066aa8ad13221a91345..15897b8d73404da174550388564b5ddd7c5dcd57 100644
+--- a/src/cares_wrap.cc
++++ b/src/cares_wrap.cc
+@@ -57,6 +57,10 @@
+ #endif
+ 
+ 
++#ifdef _WIN32
++extern "C" void uv__winsock_start(void);
++#endif
++
+ namespace node {
+ namespace cares_wrap {
+ 
+@@ -917,6 +921,10 @@ void ChannelWrap::Setup() {
+     Mutex::ScopedLock lock(ares_library_mutex);
+     // Multiple calls to ares_library_init() increase a reference counter,
+     // so this is a no-op except for the first call to it.
++#ifdef _WIN32
++    // c-ares opens its own sockets and expects winsock to be started.
++    uv__winsock_start();
++#endif
+     r = ares_library_init(ARES_LIB_INIT_ALL);
+     if (r != ARES_SUCCESS)
+       return env()->ThrowError(ToErrorCodeString(r));

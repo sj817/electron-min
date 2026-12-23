@@ -1,0 +1,827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: leave the DevTools protocol out of the browser process
+
+The runtime has no DevTools window, no remote debugging port and no
+webContents.debugger, so no client can attach to an agent host. The agent hosts,
+sessions, protocol handlers and generated protocol code were linked all the same.
+With content_devtools_transport=false they are not compiled, and devtools_none.cc
+has what the rest of content still calls. Cost: that file has to follow upstream.
+
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 0d3eaac15d9b08060f03e0acfb4b68e0a1006f33..3cadf6b043566ed0412281d559ea41349ff81612 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3615,6 +3615,18 @@ source_set("browser") {
+       "devtools/devtools_pipe_handler.cc",
+       "devtools/devtools_pipe_handler.h",
+     ]
++
++    # Without a transport no client can attach to an agent host.
++    sources -= filter_include(sources,
++                              [
++                                "devtools/*.cc",
++                                "*/content/browser/devtools/protocol/*.cc",
++                              ])
++    sources += [
++      "devtools/devtools_none.cc",
++      "devtools/devtools_preload_storage.cc",
++      "devtools/devtools_throttle_handle.cc",
++    ]
+   }
+ 
+   if (!content_internal_pages) {
+diff --git a/content/browser/devtools/devtools_none.cc b/content/browser/devtools/devtools_none.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..03d2991a2d58c0b25e95b3403e7cfa3b1a5cf587
+--- /dev/null
++++ b/content/browser/devtools/devtools_none.cc
+@@ -0,0 +1,765 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++// What content calls in content/browser/devtools when the DevTools protocol is
++// not in the build. There are no agent hosts, so nothing listens.
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/no_destructor.h"
++#include "components/download/public/common/download_create_info.h"
++#include "components/download/public/common/download_item.h"
++#include "components/download/public/common/download_url_parameters.h"
++#include "content/browser/back_forward_cache/back_forward_cache_can_store_document_result.h"
++#include "content/browser/devtools/dedicated_worker_devtools_agent_host.h"
++#include "content/browser/devtools/devtools_agent_host_impl.h"
++#include "content/browser/devtools/devtools_instrumentation.h"
++#include "content/browser/devtools/devtools_url_loader_interceptor.h"
++#include "content/browser/devtools/network_service_devtools_observer.h"
++#include "content/browser/devtools/protocol/audits.h"
++#include "content/browser/devtools/protocol/page_handler.h"
++#include "content/browser/devtools/render_frame_devtools_agent_host.h"
++#include "content/browser/devtools/service_worker_devtools_agent_host.h"
++#include "content/browser/devtools/service_worker_devtools_manager.h"
++#include "content/browser/devtools/shared_worker_devtools_agent_host.h"
++#include "content/browser/devtools/shared_worker_devtools_manager.h"
++#include "content/browser/devtools/worker_devtools_manager.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/browser/service_worker/service_worker_context_wrapper.h"
++#include "content/browser/web_package/signed_exchange_envelope.h"
++#include "content/browser/web_package/signed_exchange_error.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/file_select_listener.h"
++#include "net/base/auth.h"
++#include "net/cert/x509_certificate.h"
++#include "net/cookies/site_for_cookies.h"
++#include "net/http/http_response_headers.h"
++#include "net/quic/web_transport_error.h"
++#include "net/ssl/ssl_info.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/client_security_state.mojom.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "services/network/public/mojom/cross_origin_embedder_policy.mojom.h"
++#include "services/network/public/mojom/devtools_observer.mojom.h"
++#include "services/network/public/mojom/document_isolation_policy.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++#include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
++#include "third_party/blink/public/mojom/devtools/devtools_agent.mojom.h"
++#include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
++#include "third_party/blink/public/mojom/drag/drag.mojom.h"
++#include "third_party/blink/public/mojom/navigation/navigation_params.mojom.h"
++#include "third_party/blink/public/mojom/speculation_rules/speculation_rules.mojom.h"
++
++namespace content {
++
++const char DevToolsAgentHost::kTypePage[] = "page";
++const char DevToolsAgentHost::kTypeFrame[] = "iframe";
++const char DevToolsAgentHost::kTypeSharedWorker[] = "shared_worker";
++const char DevToolsAgentHost::kTypeServiceWorker[] = "service_worker";
++
++// static
++scoped_refptr<DevToolsAgentHost> DevToolsAgentHost::GetForId(
++    const std::string& id) {
++  return nullptr;
++}
++
++// static
++scoped_refptr<DevToolsAgentHost> DevToolsAgentHost::GetOrCreateFor(
++    WebContents* web_contents) {
++  return nullptr;
++}
++
++// static
++DevToolsAgentHost::List DevToolsAgentHost::GetOrCreateAll() {
++  return {};
++}
++
++// static
++bool DevToolsAgentHost::IsDebuggerAttached(WebContents* web_contents) {
++  return false;
++}
++
++// static
++void DevToolsAgentHost::AddObserver(DevToolsAgentHostObserver* observer) {}
++
++// static
++void DevToolsAgentHost::RemoveObserver(DevToolsAgentHostObserver* observer) {}
++
++// static
++DevToolsAgentHostImpl* RenderFrameDevToolsAgentHost::GetFor(
++    FrameTreeNode* frame_tree_node) {
++  return nullptr;
++}
++
++// static
++DevToolsAgentHostImpl* RenderFrameDevToolsAgentHost::GetFor(
++    RenderFrameHostImpl* rfh) {
++  return nullptr;
++}
++
++// static
++bool RenderFrameDevToolsAgentHost::WasEverAttachedToAnyFrame() {
++  return false;
++}
++
++// static
++void RenderFrameDevToolsAgentHost::AttachToWebContents(
++    WebContents* web_contents) {}
++
++// static
++DedicatedWorkerDevToolsAgentHost* DedicatedWorkerDevToolsAgentHost::GetFor(
++    const DedicatedWorkerHost* host) {
++  return nullptr;
++}
++
++// static
++mojo::PendingRemote<network::mojom::DevToolsObserver>
++NetworkServiceDevToolsObserver::MakeSelfOwned(const std::string& id) {
++  return mojo::NullRemote();
++}
++
++// static
++mojo::PendingRemote<network::mojom::DevToolsObserver>
++NetworkServiceDevToolsObserver::MakeSelfOwned(FrameTreeNode* frame_tree_node) {
++  return mojo::NullRemote();
++}
++
++// static
++void DevToolsURLLoaderInterceptor::HandleAuthRequest(
++    GlobalRequestID req_id,
++    const net::AuthChallengeInfo& auth_info,
++    HandleAuthRequestCallback callback) {
++  std::move(callback).Run(/*use_fallback=*/true, std::nullopt);
++}
++
++namespace protocol {
++
++// static
++std::vector<PageHandler*> PageHandler::EnabledForWebContents(
++    WebContentsImpl* contents) {
++  return {};
++}
++
++void PageHandler::DidRunJavaScriptDialog(const GURL& url,
++                                         const base::UnguessableToken& frame_id,
++                                         const std::u16string& message,
++                                         const std::u16string& default_prompt,
++                                         JavaScriptDialogType dialog_type,
++                                         bool has_non_devtools_handlers,
++                                         JavaScriptDialogCallback callback) {}
++
++void PageHandler::DidRunBeforeUnloadConfirm(
++    const GURL& url,
++    const base::UnguessableToken& frame_id,
++    bool has_non_devtools_handlers,
++    JavaScriptDialogCallback callback) {}
++
++void PageHandler::DidCloseJavaScriptDialog(
++    const base::UnguessableToken& frame_id,
++    bool success,
++    const std::u16string& user_input) {}
++
++}  // namespace protocol
++
++// The tokens of workers come from the managers, so the managers stay.
++
++ServiceWorkerDevToolsManager::ServiceWorkerDevToolsManager()
++    : debug_service_worker_on_start_(false) {}
++
++// static
++ServiceWorkerDevToolsManager* ServiceWorkerDevToolsManager::GetInstance() {
++  static base::NoDestructor<ServiceWorkerDevToolsManager> instance;
++  return instance.get();
++}
++
++void ServiceWorkerDevToolsManager::WorkerMainScriptFetchingStarting(
++    scoped_refptr<ServiceWorkerContextWrapper> context_wrapper,
++    int64_t version_id,
++    const GURL& url,
++    const GURL& scope,
++    const GlobalRenderFrameHostId& requesting_frame_id,
++    scoped_refptr<DevToolsThrottleHandle> throttle_handle) {}
++
++void ServiceWorkerDevToolsManager::WorkerMainScriptFetchingFailed(
++    scoped_refptr<ServiceWorkerContextWrapper> context_wrapper,
++    int64_t version_id) {}
++
++void ServiceWorkerDevToolsManager::WorkerStarting(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    scoped_refptr<ServiceWorkerContextWrapper> context_wrapper,
++    int64_t version_id,
++    const GURL& url,
++    const GURL& scope,
++    bool is_installed_version,
++    network::mojom::ClientSecurityStatePtr client_security_state,
++    mojo::PendingRemote<network::mojom::CrossOriginEmbedderPolicyReporter>
++        coep_reporter,
++    mojo::PendingRemote<network::mojom::DocumentIsolationPolicyReporter>
++        dip_reporter,
++    base::UnguessableToken* devtools_worker_token,
++    bool* pause_on_start) {
++  *devtools_worker_token = base::UnguessableToken::Create();
++  *pause_on_start = false;
++}
++
++void ServiceWorkerDevToolsManager::WorkerReadyForInspection(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    mojo::PendingRemote<blink::mojom::DevToolsAgent> agent_remote,
++    mojo::PendingReceiver<blink::mojom::DevToolsAgentHost> host_receiver) {}
++
++void ServiceWorkerDevToolsManager::WorkerVersionInstalled(
++    ChildProcessId worker_process_id,
++    int worker_route_id) {}
++
++void ServiceWorkerDevToolsManager::WorkerVersionDoomed(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    scoped_refptr<ServiceWorkerContextWrapper> context_wrapper,
++    int64_t version_id) {}
++
++void ServiceWorkerDevToolsManager::WorkerStopped(
++    ChildProcessId worker_process_id,
++    int worker_route_id) {}
++
++void ServiceWorkerDevToolsManager::StorageWiped(
++    const ServiceWorkerContextWrapper* context_wrapper) {}
++
++void ServiceWorkerDevToolsManager::NavigationPreloadRequestSent(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    const std::string& request_id,
++    const network::ResourceRequest& request) {}
++
++void ServiceWorkerDevToolsManager::NavigationPreloadResponseReceived(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    const std::string& request_id,
++    const GURL& url,
++    const network::mojom::URLResponseHead& head) {}
++
++void ServiceWorkerDevToolsManager::NavigationPreloadCompleted(
++    ChildProcessId worker_process_id,
++    int worker_route_id,
++    const std::string& request_id,
++    const network::URLLoaderCompletionStatus& status) {}
++
++SharedWorkerDevToolsManager::SharedWorkerDevToolsManager() = default;
++
++// static
++SharedWorkerDevToolsManager* SharedWorkerDevToolsManager::GetInstance() {
++  static SharedWorkerDevToolsManager* const instance =
++      base::DefaultSingletonTraits<SharedWorkerDevToolsManager>::New();
++  return instance;
++}
++
++void SharedWorkerDevToolsManager::WorkerCreated(
++    SharedWorkerHost* worker_host,
++    bool* pause_on_start,
++    base::UnguessableToken* devtools_worker_token) {
++  *devtools_worker_token = base::UnguessableToken::Create();
++  *pause_on_start = false;
++}
++
++void SharedWorkerDevToolsManager::WorkerReadyForInspection(
++    SharedWorkerHost* worker_host,
++    mojo::PendingRemote<blink::mojom::DevToolsAgent> agent_remote,
++    mojo::PendingReceiver<blink::mojom::DevToolsAgentHost>
++        agent_host_receiver) {}
++
++void SharedWorkerDevToolsManager::WorkerDestroyed(
++    SharedWorkerHost* worker_host) {}
++
++WorkerDevToolsManager::WorkerDevToolsManager() = default;
++
++// static
++WorkerDevToolsManager& WorkerDevToolsManager::GetInstance() {
++  static WorkerDevToolsManager* const instance =
++      base::DefaultSingletonTraits<WorkerDevToolsManager>::New();
++  return *instance;
++}
++
++void WorkerDevToolsManager::WorkerCreated(
++    const DedicatedWorkerHost* host,
++    int process_id,
++    const GlobalRenderFrameHostId& ancestor_render_frame_host_id,
++    const DedicatedWorkerHost* parent_worker_host,
++    scoped_refptr<DevToolsThrottleHandle> throttle_handle) {}
++
++void WorkerDevToolsManager::WorkerDestroyed(const DedicatedWorkerHost* host) {}
++
++namespace devtools_instrumentation {
++
++WillCreateURLLoaderFactoryParams::WillCreateURLLoaderFactoryParams(
++    DevToolsAgentHostImpl* agent_host,
++    const base::UnguessableToken& devtools_token,
++    int process_id,
++    StoragePartition* storage_partition)
++    : agent_host_(agent_host),
++      devtools_token_(devtools_token),
++      process_id_(process_id),
++      storage_partition_(storage_partition) {}
++
++// static
++WillCreateURLLoaderFactoryParams WillCreateURLLoaderFactoryParams::ForFrame(
++    RenderFrameHostImpl* rfh) {
++  return WillCreateURLLoaderFactoryParams(nullptr, base::UnguessableToken(), 0,
++                                          nullptr);
++}
++
++// static
++WillCreateURLLoaderFactoryParams
++WillCreateURLLoaderFactoryParams::ForServiceWorker(RenderProcessHost& rph,
++                                                   int routing_id) {
++  return WillCreateURLLoaderFactoryParams(nullptr, base::UnguessableToken(), 0,
++                                          nullptr);
++}
++
++// static
++std::optional<WillCreateURLLoaderFactoryParams>
++WillCreateURLLoaderFactoryParams::ForServiceWorkerMainScript(
++    const ServiceWorkerContextWrapper* context_wrapper,
++    std::optional<int64_t> version_id) {
++  return std::nullopt;
++}
++
++// static
++std::optional<WillCreateURLLoaderFactoryParams>
++WillCreateURLLoaderFactoryParams::ForSharedWorker(SharedWorkerHost* host) {
++  return std::nullopt;
++}
++
++// static
++WillCreateURLLoaderFactoryParams
++WillCreateURLLoaderFactoryParams::ForWorkerMainScript(
++    network::mojom::RequestDestination request_destination,
++    const DedicatedWorkerHost* creator_worker,
++    const base::UnguessableToken& worker_token,
++    RenderFrameHostImpl& ancestor_render_frame_host) {
++  return WillCreateURLLoaderFactoryParams(nullptr, base::UnguessableToken(), 0,
++                                          nullptr);
++}
++
++bool WillCreateURLLoaderFactoryParams::Run(
++    bool is_navigation,
++    bool is_download,
++    network::URLLoaderFactoryBuilder& factory_builder,
++    network::mojom::URLLoaderFactoryOverridePtr* factory_override,
++    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
++        header_client) {
++  static_cast<void>(process_id_);
++  return false;
++}
++
++DevtoolsOverriddenOutputParams ApplyNetworkRequestOverrides(
++    FrameTreeNode* frame_tree_node,
++    const GURL& url,
++    blink::mojom::BeginNavigationParams* begin_params,
++    bool* report_raw_headers,
++    GURL* referrer_override) {
++  return {};
++}
++
++bool RevertDisallowedNetworkOverridesOnRedirect(
++    FrameTreeNode* frame_tree_node,
++    const GURL& redirect_url,
++    const net::HttpRequestHeaders& original_headers,
++    net::HttpRequestHeaders* headers,
++    network::HttpRequestHeadersUpdateParams* headers_update_params,
++    bool* devtools_user_agent_override,
++    bool* devtools_accept_language_override,
++    bool* headers_reverted) {
++  return false;
++}
++
++DevtoolsOverriddenOutputParams ApplyEmulationOverrides(
++    DevToolsAgentHostImpl* agent_host,
++    net::HttpRequestHeaders* headers,
++    const GURL& url) {
++  return {};
++}
++
++void ApplyExtraHeadersForWebSocket(
++    const GlobalRenderFrameHostId& frame_id,
++    const std::optional<base::UnguessableToken>& devtools_worker_token,
++    const GURL& url,
++    net::HttpRequestHeaders* headers) {}
++
++bool ApplyUserAgentMetadataOverrides(
++    FrameTreeNode* frame_tree_node,
++    std::optional<blink::UserAgentMetadata>* override_out,
++    const GURL& url) {
++  return false;
++}
++
++void OnResetNavigationRequest(NavigationRequest* navigation_request) {}
++
++void MaybeAssignResourceRequestId(FrameTreeNode* ftn,
++                                  const std::string& id,
++                                  network::ResourceRequest& request) {}
++
++void MaybeAssignResourceRequestId(FrameTreeNodeId frame_node_id,
++                                  const std::string& id,
++                                  network::ResourceRequest& request) {}
++
++void OnNavigationRequestWillBeSent(const NavigationRequest& navigation_request) {}
++
++void OnNavigationResponseReceived(
++    const NavigationRequest& nav_request,
++    const network::mojom::URLResponseHead& response) {}
++
++void OnNavigationRequestFailed(
++    const NavigationRequest& nav_request,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void OnConnectionAllowlistEmbeddedEnforcementIssue(
++    const NavigationRequest& nav_request,
++    ConnectionAllowlistEmbeddedEnforcementIssue issue) {}
++
++void OnNavigationEntryMarkedSkippable(const GURL& url,
++                                      RenderFrameHostImpl* rfh) {}
++
++void OnBackUINavigationWouldSkipAd(RenderFrameHostImpl* rfh) {}
++
++void OnFetchKeepAliveRequestWillBeSent(
++    FrameTreeNode* frame_tree_node,
++    const std::string& request_id,
++    const network::ResourceRequest& request,
++    std::optional<std::pair<const GURL&,
++                            const network::mojom::URLResponseHeadDevToolsInfo&>>
++        redirect_info) {}
++
++void OnFetchKeepAliveResponseReceived(
++    FrameTreeNode* frame_tree_node,
++    const std::string& request_id,
++    const GURL& url,
++    const network::mojom::URLResponseHead& head) {}
++
++void OnFetchKeepAliveRequestComplete(
++    FrameTreeNode* frame_tree_node,
++    const std::string& request_id,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void OnPrefetchActivationBeaconWillBeSent(
++    FrameTreeNodeId frame_tree_node_id,
++    const std::string& request_id,
++    const network::ResourceRequest& request,
++    std::optional<std::pair<const GURL&,
++                            const network::mojom::URLResponseHeadDevToolsInfo&>>
++        redirect_info) {}
++
++void OnPrefetchActivationBeaconResponseReceived(
++    FrameTreeNodeId frame_tree_node_id,
++    const std::string& request_id,
++    const GURL& url,
++    const network::mojom::URLResponseHead& head) {}
++
++void OnPrefetchActivationBeaconRequestComplete(
++    FrameTreeNodeId frame_tree_node_id,
++    const std::string& request_id,
++    const network::URLLoaderCompletionStatus& status) {}
++
++bool ShouldBypassCSP(const NavigationRequest& nav_request) {
++  return false;
++}
++
++bool ShouldBypassCertificateErrors() {
++  return false;
++}
++
++void ApplyNetworkOverridesForDownload(
++    RenderFrameHostImpl* rfh,
++    download::DownloadUrlParameters* parameters) {}
++
++void WillBeginDownload(download::DownloadCreateInfo* info,
++                       download::DownloadItem* item) {}
++
++void BackForwardCacheNotUsed(
++    const NavigationRequest* nav_request,
++    const BackForwardCacheCanStoreDocumentResult* result,
++    const BackForwardCacheCanStoreTreeResult* tree_result) {}
++
++void WillSwapFrameTreeNode(FrameTreeNode& old_node, FrameTreeNode& new_node) {}
++
++void OnFrameTreeNodeDestroyed(FrameTreeNode& frame_tree_node) {}
++
++void DidUpdatePolicyContainerHost(FrameTreeNode* ftn) {}
++
++void DidUpdateSpeculationCandidates(
++    RenderFrameHost& rfh,
++    const std::vector<blink::mojom::SpeculationCandidatePtr>& candidates) {}
++
++void DidUpdatePrefetchStatus(
++    FrameTreeNode* ftn,
++    const base::UnguessableToken& initiator_devtools_navigation_token,
++    const GURL& prefetch_url,
++    const base::UnguessableToken& preload_pipeline_id,
++    PreloadingTriggeringOutcome status,
++    PrefetchStatus prefetch_status,
++    const std::string& request_id) {}
++
++void OnPrefetchRequestWillBeSent(
++    FrameTreeNode& ftn,
++    const std::string& request_id,
++    const GURL& initiator,
++    const network::ResourceRequest& request,
++    std::optional<std::pair<const GURL&,
++                            const network::mojom::URLResponseHeadDevToolsInfo&>>
++        redirect_info) {}
++
++void OnPrefetchResponseReceived(FrameTreeNode* frame_tree_node,
++                                const std::string& request_id,
++                                const GURL& url,
++                                const network::mojom::URLResponseHead& head) {}
++
++void OnPrefetchRequestComplete(
++    FrameTreeNode* frame_tree_node,
++    const std::string& request_id,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void OnPrefetchBodyDataReceived(FrameTreeNode* frame_tree_node,
++                                const std::string& request_id,
++                                const std::string& body,
++                                bool is_base64_encoded) {}
++
++bool IsPrerenderAllowed(FrameTree& frame_tree) {
++  return true;
++}
++
++void WillInitiatePrerender(FrameTree& frame_tree) {}
++
++void DidActivatePrerender(const NavigationRequest& nav_request,
++                          WebContents* initiator_web_contents) {}
++
++void DidUpdatePrerenderStatus(
++    FrameTreeNodeId initiator_frame_tree_node_id,
++    const base::UnguessableToken& initiator_devtools_navigation_token,
++    blink::mojom::SpeculationAction action,
++    std::optional<blink::mojom::SpeculationAction> effective_action,
++    const GURL& prerender_url,
++    bool form_submission,
++    std::optional<blink::mojom::SpeculationTargetHint> target_hint,
++    const base::UnguessableToken& preload_pipeline_id,
++    PreloadingTriggeringOutcome status,
++    std::optional<PrerenderFinalStatus> prerender_status,
++    std::optional<std::string> disallowed_mojo_interface,
++    const std::vector<network::MismatchedHttpRequestHeader>*
++        mismatched_headers) {}
++
++void OnSignedExchangeReceived(
++    FrameTreeNode* frame_tree_node,
++    std::optional<const base::UnguessableToken> devtools_navigation_token,
++    const GURL& outer_request_url,
++    const network::mojom::URLResponseHead& outer_response,
++    const std::optional<SignedExchangeEnvelope>& header,
++    const scoped_refptr<net::X509Certificate>& certificate,
++    const std::optional<net::SSLInfo>& ssl_info,
++    const std::vector<SignedExchangeError>& errors) {}
++
++void OnSignedExchangeCertificateRequestSent(
++    FrameTreeNode* frame_tree_node,
++    const base::UnguessableToken& request_id,
++    const base::UnguessableToken& loader_id,
++    const network::ResourceRequest& request,
++    const GURL& signed_exchange_url) {}
++
++void OnSignedExchangeCertificateResponseReceived(
++    FrameTreeNode* frame_tree_node,
++    const base::UnguessableToken& request_id,
++    const base::UnguessableToken& loader_id,
++    const GURL& url,
++    const network::mojom::URLResponseHead& head) {}
++
++void OnSignedExchangeCertificateRequestCompleted(
++    FrameTreeNode* frame_tree_node,
++    const base::UnguessableToken& request_id,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void CreateAndAddNavigationThrottles(NavigationThrottleRegistry& registry) {}
++
++void ThrottleServiceWorkerMainScriptFetch(
++    ServiceWorkerContextWrapper* wrapper,
++    int64_t version_id,
++    const GlobalRenderFrameHostId& requesting_frame_id,
++    scoped_refptr<DevToolsThrottleHandle> throttle_handle) {}
++
++void ThrottleWorkerMainScriptFetch(
++    DedicatedWorkerDevToolsAgentHost* agent_host,
++    DedicatedWorkerDevToolsAgentHost* parent_worker_agent_host,
++    const GlobalRenderFrameHostId& ancestor_render_frame_host_id,
++    scoped_refptr<DevToolsThrottleHandle> throttle_handle) {}
++
++bool ShouldWaitForDebuggerInWindowOpen() {
++  return false;
++}
++
++void WillStartDragging(FrameTreeNode* main_frame_tree_node,
++                       const DropData& drop_data,
++                       const blink::mojom::DragDataPtr drag_data,
++                       blink::DragOperationsMask drag_operations_mask,
++                       bool* intercepted) {}
++
++void DragEnded(FrameTreeNode& node) {}
++
++bool HandleCertificateError(WebContents* web_contents,
++                            int cert_error,
++                            const GURL& request_url,
++                            CertErrorCallback callback) {
++  return false;
++}
++
++void ReportCookieIssue(
++    RenderFrameHostImpl* render_frame_host_impl,
++    const network::mojom::CookieOrLineWithAccessResultPtr& excluded_cookie,
++    const GURL& url,
++    const net::SiteForCookies& site_for_cookies,
++    blink::mojom::CookieOperation operation,
++    const std::optional<std::string>& devtools_request_id,
++    const std::optional<std::string>& devtools_issue_id) {}
++
++void ReportBrowserInitiatedIssue(
++    RenderFrameHostImpl* frame,
++    std::unique_ptr<protocol::Audits::InspectorIssue> issue) {}
++
++void BuildAndReportBrowserInitiatedIssue(
++    RenderFrameHostImpl* frame,
++    blink::mojom::InspectorIssueInfoPtr info) {}
++
++void OnWebTransportHandshakeFailed(
++    RenderFrameHostImpl* frame_host,
++    const GURL& url,
++    const std::optional<net::WebTransportError>& error) {}
++
++void OnServiceWorkerMainScriptFetchingFailed(
++    const GlobalRenderFrameHostId& requesting_frame_id,
++    const ServiceWorkerContextWrapper* context_wrapper,
++    int64_t version_id,
++    const std::string& error,
++    const network::URLLoaderCompletionStatus& status,
++    const network::mojom::URLResponseHead* response_head,
++    const GURL& url) {}
++
++void OnServiceWorkerMainScriptRequestWillBeSent(
++    const GlobalRenderFrameHostId& requesting_frame_id,
++    const ServiceWorkerContextWrapper* context_wrapper,
++    int64_t version_id,
++    network::ResourceRequest& request) {}
++
++void OnWorkerMainScriptRequestWillBeSent(
++    RenderFrameHostImpl& ancestor_frame_host,
++    DedicatedWorkerHost* creator_worker,
++    const base::UnguessableToken& worker_token,
++    network::ResourceRequest& request) {}
++
++void OnWorkerMainScriptLoadingFailed(
++    const GURL& url,
++    const base::UnguessableToken& worker_token,
++    FrameTreeNode* ftn,
++    RenderFrameHostImpl* ancestor_rfh,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void ApplyNetworkContextParamsOverrides(
++    BrowserContext* browser_context,
++    network::mojom::NetworkContextParams* network_context_params) {}
++
++void DidRejectCrossOriginPortalMessage(
++    RenderFrameHostImpl* render_frame_host_impl) {}
++
++void UpdateDeviceRequestPrompt(RenderFrameHost* render_frame_host,
++                               DevtoolsDeviceRequestPromptInfo* prompt_info) {}
++
++void CleanUpDeviceRequestPrompt(RenderFrameHost* render_frame_host,
++                                DevtoolsDeviceRequestPromptInfo* prompt_info) {}
++
++std::optional<base::OnceClosure> MaybeInterceptFileChooser(
++    RenderFrameHost& render_frame_host,
++    ui::SelectFileDialog::Type type,
++    base::OnceCallback<void(std::optional<std::vector<base::FilePath>>)>
++        callback) {
++  return std::nullopt;
++}
++
++std::optional<base::OnceClosure> MaybeInterceptFileChooser(
++    RenderFrameHost& render_frame_host,
++    const blink::mojom::FileChooserParams& params,
++    scoped_refptr<FileSelectListener> listener) {
++  return std::nullopt;
++}
++
++void WillSendFedCmRequest(RenderFrameHost& render_frame_host,
++                          bool* intercept,
++                          bool* disable_delay) {}
++
++void WillShowFedCmDialog(RenderFrameHost& render_frame_host, bool* intercept) {}
++
++void DidShowFedCmDialog(RenderFrameHost& render_frame_host) {}
++
++void DidCloseFedCmDialog(RenderFrameHost& render_frame_host) {}
++
++void WillSendWebIdNetworkRequest(
++    FrameTreeNodeId frame_tree_node_id,
++    const network::ResourceRequest& request,
++    const std::optional<std::string>& request_body) {}
++
++void DidReceiveWebIdNetworkResponse(
++    FrameTreeNodeId frame_tree_node_id,
++    const std::string& devtools_request_id,
++    network::mojom::RequestDestination destination,
++    const GURL& url,
++    const network::mojom::URLResponseHead* response_head,
++    const std::string& response_body,
++    const network::URLLoaderCompletionStatus& status) {}
++
++void OnFencedFrameReportRequestSent(
++    FrameTreeNodeId initiator_frame_tree_node_id,
++    const std::string& devtools_request_id,
++    network::ResourceRequest& request,
++    const std::string& event_data) {}
++
++void OnFencedFrameReportResponseReceived(
++    FrameTreeNodeId initiator_frame_tree_node_id,
++    const std::string& devtools_request_id,
++    const GURL& final_url,
++    scoped_refptr<net::HttpResponseHeaders> headers) {}
++
++void DidChangeFrameLoadingState(FrameTreeNode& ftn) {}
++
++void DidStartNavigating(FrameTreeNode& ftn,
++                        const GURL& url,
++                        const base::UnguessableToken& loader_id,
++                        const blink::mojom::NavigationType& navigation_type) {}
++
++bool ApplyNetworkCookieControlsOverrides(
++    RenderFrameHostImpl& rfh,
++    net::CookieSettingOverrides& overrides) {
++  return false;
++}
++
++bool ApplyNetworkCookieControlsOverrides(
++    DevToolsAgentHostImpl* params,
++    net::CookieSettingOverrides& overrides) {
++  return false;
++}
++
++base::UnguessableToken GetDevToolsFrameToken(RenderFrameHostImpl& rfh) {
++  RenderFrameHostImpl* local_root = &rfh;
++  while (!local_root->is_local_root()) {
++    local_root = local_root->GetParent();
++    CHECK(local_root);
++  }
++  return local_root->GetDevToolsFrameToken();
++}
++
++}  // namespace devtools_instrumentation
++
++}  // namespace content
+diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
+index b38e97231d8b107d9a6b3d31214cd8f726cfb5e8..073153bfd6838fa031840c4d21e29dbaf447096b 100644
+--- a/content/browser/worker_host/dedicated_worker_host.cc
++++ b/content/browser/worker_host/dedicated_worker_host.cc
+@@ -841,17 +841,6 @@ void DedicatedWorkerHost::DidStartScriptLoad(
+ 
+ void DedicatedWorkerHost::ScriptLoadStartFailed(
+     const network::URLLoaderCompletionStatus& status) {
+-  auto* ancestor_render_frame_host = GetAncestorRenderFrameHost();
+-  if (ancestor_render_frame_host) {
+-    // Notify that the loading failed to DevTools. It fires
+-    // `Network.onLoadingFailed` event.
+-    devtools_instrumentation::OnWorkerMainScriptLoadingFailed(
+-        script_request_url_,
+-        DedicatedWorkerDevToolsAgentHost::GetFor(this)->devtools_worker_token(),
+-        FrameTreeNode::From(ancestor_render_frame_host),
+-        ancestor_render_frame_host, status);
+-  }
+-
+   client_->OnScriptLoadStartFailed();
+ }
+ 

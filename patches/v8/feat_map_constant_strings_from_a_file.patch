@@ -1,0 +1,1468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: feat: map constant strings from a file
+
+Most strings of an application are the same in every run: names, literals, the
+values of its JSON. They are recorded once, in one file per kind of process, and
+later mapped at the end of the contiguous read-only space, so that the garbage
+collector, builtins and compilers treat them as read-only without changes.
+Internalization and the creation of longer strings look them up by content, so a
+file of another version of the application is less useful but never wrong. A file
+of another V8, hash seed or snapshot is ignored.
+
+The raw strings of untagged template literals are not created anymore, nothing
+can read them.
+
+Cost: a lookup in the file for each string that is not found, up to 10 MB of
+mapped file per process, and a recording run with a fresh profile to package the
+files: they contain every internalized string of that run.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 22de05a52d5a14763f78015c32b15ceced952459..87cc8a642970f7bccb081ea5ac33e3e3b0cc8def 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4077,6 +4077,7 @@ v8_header_set("v8_headers") {
+   sources = [
+     "include/v8-array-buffer.h",
+     "include/v8-callbacks.h",
++    "include/v8-constant-strings.h",
+     "include/v8-container.h",
+     "include/v8-context.h",
+     "include/v8-cpp-heap-external.h",
+@@ -4892,6 +4893,8 @@ v8_header_set("v8_internal_headers") {
+     "src/objects/compilation-cache-table.h",
+     "src/objects/compressed-slots-inl.h",
+     "src/objects/compressed-slots.h",
++    "src/objects/constant-strings-inl.h",
++    "src/objects/constant-strings.h",
+     "src/objects/contexts-inl.h",
+     "src/objects/contexts.h",
+     "src/objects/cpp-heap-external-object.h",
+@@ -6766,6 +6769,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/objects/code-kind.cc",
+     "src/objects/code.cc",
+     "src/objects/compilation-cache-table.cc",
++    "src/objects/constant-strings.cc",
+     "src/objects/contexts.cc",
+     "src/objects/debug-objects.cc",
+     "src/objects/deoptimization-data.cc",
+diff --git a/include/v8-constant-strings.h b/include/v8-constant-strings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c87adfb05e3add5be65e7e0ed1035ceaaf84ac1c
+--- /dev/null
++++ b/include/v8-constant-strings.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_CONSTANT_STRINGS_H_
++#define V8_CONSTANT_STRINGS_H_
++
++#include <stddef.h>
++
++#include "v8config.h"  // NOLINT(build/include_directory)
++
++namespace v8 {
++
++class Isolate;
++
++/**
++ * An application that always runs the same scripts creates the same strings
++ * every time it runs: the text of its scripts, the literals and names in them,
++ * and what it parses out of JSON in them. They never change, so they can be
++ * recorded once, in a file that is mapped into the read-only space of the heap
++ * from then on. V8 then takes a string from there instead of making a copy in
++ * private memory. Windows x64 only.
++ *
++ * Strings are found by their content, never by where they came from. A file
++ * from another version of the application is therefore not wrong, only less
++ * useful. One from another version of V8, or from a process that started from a
++ * different snapshot, is ignored.
++ */
++
++/**
++ * `section` is the HANDLE of a file mapping object for the whole file, with (at
++ * least) read access, and stays owned by the caller. Must be called before the
++ * first isolate is created. The file must not change while any process uses it,
++ * which Windows ensures if it was opened without write sharing.
++ */
++V8_EXPORT void SetConstantStrings(void* section, size_t size);
++
++/**
++ * Makes V8 remember which strings are constant, for WriteConstantStrings(). It
++ * also keeps the strings it finds in constant JSON unique, which costs some
++ * time. Must be called before the scripts run.
++ */
++V8_EXPORT void RecordConstantStrings();
++
++/**
++ * Writes the constant strings that `isolate` has at this moment, together with
++ * those of the current file, to `file`, the HANDLE of an empty file. The first
++ * bytes of the file are only written when the rest is complete. Must be called
++ * on the thread of the isolate. Returns whether it worked.
++ */
++V8_EXPORT bool WriteConstantStrings(Isolate* isolate, void* file);
++
++}  // namespace v8
++
++#endif  // V8_CONSTANT_STRINGS_H_
+diff --git a/src/codegen/compiler.cc b/src/codegen/compiler.cc
+index 9e1d9daa74fbff65f9b95b34fbf147763155b882..642a69025982c58c8bc5cece80f00cd79d52dce3 100644
+--- a/src/codegen/compiler.cc
++++ b/src/codegen/compiler.cc
+@@ -48,6 +48,7 @@
+ #include "src/logging/log-inl.h"
+ #include "src/logging/runtime-call-stats-scope.h"
+ #include "src/objects/abstract-code-inl.h"
++#include "src/objects/constant-strings.h"
+ #include "src/objects/feedback-cell-inl.h"
+ #include "src/objects/js-function-inl.h"
+ #include "src/objects/literal-objects-inl.h"
+@@ -4300,6 +4301,8 @@ MaybeDirectHandle<SharedFunctionInfo> GetSharedFunctionInfoForScriptImpl(
+       deserialize_task ? deserialize_task->background_time_in_microseconds()
+                        : 0;
+ 
++  source = ConstantStrings::Share(isolate, source);
++
+   LanguageMode language_mode = construct_language_mode(v8_flags.use_strict);
+   CompilationCache* compilation_cache = isolate->compilation_cache();
+ 
+diff --git a/src/heap/factory-base.cc b/src/heap/factory-base.cc
+index 36224a3b205a1ba044ca1bba3eae6de587c7c5a9..46ea15758e72123e0a76770d065f4bf027865f36 100644
+--- a/src/heap/factory-base.cc
++++ b/src/heap/factory-base.cc
+@@ -22,6 +22,7 @@
+ #include "src/objects/arguments-inl.h"
+ #include "src/objects/bytecode-array-inl.h"
+ #include "src/objects/code-inl.h"
++#include "src/objects/constant-strings-inl.h"
+ #include "src/objects/instance-type.h"
+ #include "src/objects/js-regexp-inl.h"
+ #include "src/objects/literal-objects-inl.h"
+@@ -963,6 +964,10 @@ MaybeHandle<String> FactoryBase<Impl>::NewStringFromOneByte(
+   if (length > String::kMaxLength) {
+     THROW_NEW_ERROR(isolate(), NewInvalidStringLengthError());
+   }
++  Handle<String> constant;
++  if (ConstantStrings::Find(isolate(), string).ToHandle(&constant)) {
++    return constant;
++  }
+   uint32_t length_uint32 = static_cast<uint32_t>(length);
+   Handle<SeqOneByteString> result;
+   ASSIGN_RETURN_ON_EXCEPTION(isolate(), result,
+diff --git a/src/heap/factory.cc b/src/heap/factory.cc
+index 28457a34de23e895385542d8f25ebc6b8c07d3ec..f3772b24d1e4bb0c01dcd2d2b326b6c64972079f 100644
+--- a/src/heap/factory.cc
++++ b/src/heap/factory.cc
+@@ -49,6 +49,7 @@
+ #include "src/objects/bigint.h"
+ #include "src/objects/call-site-info-inl.h"
+ #include "src/objects/cell-inl.h"
++#include "src/objects/constant-strings-inl.h"
+ #include "src/objects/cpp-heap-object-wrapper-inl.h"
+ #include "src/objects/debug-objects-inl.h"
+ #include "src/objects/descriptor-array-inl.h"
+@@ -777,6 +778,21 @@ struct SharedStringPolicy {
+   }
+ };
+ 
++// Returns the constant string that equals `string`, if there is one.
++template <typename SeqString>
++Handle<String> Deduplicate(Isolate* isolate, Handle<SeqString> string) {
++  if (!ConstantStrings::is_available()) return string;
++  DisallowGarbageCollection no_gc;
++  Handle<String> constant;
++  if (ConstantStrings::Find(
++          isolate, base::Vector<const typename SeqString::Char>(
++                       string->GetChars(no_gc), string->length()))
++          .ToHandle(&constant)) {
++    return constant;
++  }
++  return string;
++}
++
+ template <typename Decoder, typename PeekBytes, typename StringPolicy>
+ MaybeHandle<String> NewStringFromBytes(Isolate* isolate, PeekBytes peek_bytes,
+                                        AllocationType allocation,
+@@ -809,10 +825,13 @@ MaybeHandle<String> NewStringFromBytes(Isolate* isolate, PeekBytes peek_bytes,
+         StringPolicy::AllocateOneByteString(isolate, decoder.utf16_length(),
+                                             allocation));
+ 
+-    DisallowGarbageCollection no_gc;
+-    SharedObjectConditionalSafePublishGuard publish_guard(*result, allocation);
+-    decoder.Decode(result->GetChars(no_gc), peek_bytes());
+-    return result;
++    {
++      DisallowGarbageCollection no_gc;
++      SharedObjectConditionalSafePublishGuard publish_guard(*result,
++                                                            allocation);
++      decoder.Decode(result->GetChars(no_gc), peek_bytes());
++    }
++    return Deduplicate(isolate, result);
+   }
+ 
+   // Allocate string.
+@@ -821,10 +840,12 @@ MaybeHandle<String> NewStringFromBytes(Isolate* isolate, PeekBytes peek_bytes,
+                              StringPolicy::AllocateTwoByteString(
+                                  isolate, decoder.utf16_length(), allocation));
+ 
+-  DisallowGarbageCollection no_gc;
+-  SharedObjectConditionalSafePublishGuard publish_guard(*result, allocation);
+-  decoder.Decode(result->GetChars(no_gc), peek_bytes());
+-  return result;
++  {
++    DisallowGarbageCollection no_gc;
++    SharedObjectConditionalSafePublishGuard publish_guard(*result, allocation);
++    decoder.Decode(result->GetChars(no_gc), peek_bytes());
++  }
++  return Deduplicate(isolate, result);
+ }
+ 
+ struct StringBuilder {
+@@ -1090,6 +1111,12 @@ MaybeHandle<String> Factory::NewStringFromTwoByte(const base::uc16* string,
+                                                   AllocationType allocation) {
+   DCHECK_NE(allocation, AllocationType::kReadOnly);
+   if (length == 0) return empty_string();
++  Handle<String> constant;
++  if (ConstantStrings::Find(isolate(),
++                            base::Vector<const base::uc16>(string, length))
++          .ToHandle(&constant)) {
++    return constant;
++  }
+   if (String::IsOneByte(string, length)) {
+     if (length == 1) return LookupSingleCharacterStringFromCode(string[0]);
+     Handle<SeqOneByteString> result;
+diff --git a/src/heap/mark-compact.cc b/src/heap/mark-compact.cc
+index 32f704a386c1f633f479c80c983393d84bb4634a..dfe8a02d2fc1d30f01e13726d11f4cdc19d39e4c 100644
+--- a/src/heap/mark-compact.cc
++++ b/src/heap/mark-compact.cc
+@@ -73,6 +73,7 @@
+ #include "src/heap/zapping.h"
+ #include "src/init/v8.h"
+ #include "src/logging/tracing-flags.h"
++#include "src/objects/constant-strings.h"
+ #include "src/objects/foreign.h"
+ #include "src/objects/hash-table-inl.h"
+ #include "src/objects/heap-object-field-inl.h"
+@@ -2027,6 +2028,10 @@ void MarkCompactCollector::MarkRoots(RootVisitor* root_visitor) {
+   }
+   heap_->IterateRoots(root_visitor, skip_roots);
+ 
++  if (V8_UNLIKELY(ConstantStrings::is_recording())) {
++    ConstantStrings::VisitRecordedRoots(isolate, root_visitor);
++  }
++
+ #if !V8_STATIC_DISPATCH_HANDLES_BOOL
+   JSDispatchTable& jdt = heap_->isolate()->js_dispatch_table();
+   // Builtin dispatch handles are custom roots which are handled here.
+diff --git a/src/heap/read-only-heap-image.cc b/src/heap/read-only-heap-image.cc
+index 2402cc94e385253b0e0db0dd5218d5638556b4ac..535c70f080c9e680352f76e2ed3c943e119249a3 100644
+--- a/src/heap/read-only-heap-image.cc
++++ b/src/heap/read-only-heap-image.cc
+@@ -93,6 +93,14 @@ void ForEachRun(uintptr_t start, size_t size, Callback callback) {
+ bool PageEquals(uintptr_t page, const char* image, size_t size) {
+   bool equal = true;
+   ForEachRun(page, size, [&](size_t offset, size_t run, bool accessible) {
++#ifndef V8_ENABLE_SANDBOX
++    if (offset == 0) {
++      constexpr size_t kMetadataEnd =
++          ReadOnlyHeapImage::kMetadataOffset + sizeof(uintptr_t);
++      offset = kMetadataEnd;
++      run -= kMetadataEnd;
++    }
++#endif
+     if (accessible && equal) {
+       equal = memcmp(reinterpret_cast<const char*>(page) + offset,
+                      image + offset, run) == 0;
+@@ -153,6 +161,13 @@ void Dump(uintptr_t cage_base, const std::vector<Page>& pages,
+   fclose(file);
+ }
+ 
++void ReservePlaceholder(void* address, size_t size) {
++  CHECK_EQ(address, GetKernelFunction<VirtualAlloc2Function>("VirtualAlloc2")(
++                        GetCurrentProcess(), address, size,
++                        MEM_RESERVE | kReplacePlaceholder, PAGE_NOACCESS,
++                        nullptr, 0));
++}
++
+ }  // namespace
+ 
+ // static
+@@ -209,6 +224,10 @@ std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
+                  if (!accessible) inaccessible.emplace_back(offset, run);
+                });
+ 
++#ifndef V8_ENABLE_SANDBOX
++    const uintptr_t metadata =
++        *reinterpret_cast<const uintptr_t*>(pages[i].address + kMetadataOffset);
++#endif
+     // Only memory that came from a placeholder can become one again.
+     if (!VirtualFree(start, size, MEM_RELEASE | kPreservePlaceholder)) {
+       equal[i] = false;
+@@ -221,6 +240,9 @@ std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
+       // process rather than run without it.
+       FATAL("Cannot map the read-only heap: %lu", GetLastError());
+     }
++#ifndef V8_ENABLE_SANDBOX
++    SetMetadata(pages[i].address, metadata);
++#endif
+     for (const auto& [offset, run] : inaccessible) {
+       DWORD old;
+       CHECK(VirtualProtect(static_cast<char*>(start) + offset, run,
+@@ -231,14 +253,46 @@ std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
+   return equal;
+ }
+ 
++#ifndef V8_ENABLE_SANDBOX
++// static
++void ReadOnlyHeapImage::SetMetadata(uintptr_t page, uintptr_t metadata) {
++  uintptr_t* const field = reinterpret_cast<uintptr_t*>(page + kMetadataOffset);
++  DWORD old;
++  CHECK(VirtualProtect(field, sizeof(*field), PAGE_WRITECOPY, &old));
++  *field = metadata;
++  CHECK(VirtualProtect(field, sizeof(*field), PAGE_READONLY, &old));
++}
++#endif
++
++// static
++const void* ReadOnlyHeapImage::MapFile(void* section) {
++  return MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
++}
++
++// static
++bool ReadOnlyHeapImage::MapAt(void* section, size_t file_offset, void* address,
++                              size_t size) {
++  const auto map_view_of_file_3 =
++      GetKernelFunction<MapViewOfFile3Function>("MapViewOfFile3");
++  if (!map_view_of_file_3) return false;
++  // Only memory that came from a placeholder can become one again.
++  if (!VirtualFree(address, size, MEM_RELEASE | kPreservePlaceholder)) {
++    return false;
++  }
++  if (map_view_of_file_3(section, GetCurrentProcess(), address, file_offset,
++                         size, kReplacePlaceholder, PAGE_READONLY, nullptr,
++                         0)) {
++    return true;
++  }
++  ReservePlaceholder(address, size);
++  return false;
++}
++
+ // static
+ void ReadOnlyHeapImage::UnmapPage(void* address, size_t allocation_size) {
+   CHECK(GetKernelFunction<UnmapViewOfFile2Function>("UnmapViewOfFile2")(
+       GetCurrentProcess(), address, kPreservePlaceholder));
+-  CHECK_EQ(address, GetKernelFunction<VirtualAlloc2Function>("VirtualAlloc2")(
+-                      GetCurrentProcess(), address, allocation_size,
+-                      MEM_RESERVE | kReplacePlaceholder, PAGE_NOACCESS,
+-                      nullptr, 0));
++  ReservePlaceholder(address, allocation_size);
+ }
+ 
+ }  // namespace internal
+@@ -263,6 +317,15 @@ std::vector<bool> ReadOnlyHeapImage::MapPages(uintptr_t cage_base,
+   return {};
+ }
+ 
++// static
++const void* ReadOnlyHeapImage::MapFile(void* section) { return nullptr; }
++
++// static
++bool ReadOnlyHeapImage::MapAt(void* section, size_t file_offset, void* address,
++                              size_t size) {
++  return false;
++}
++
+ // static
+ void ReadOnlyHeapImage::UnmapPage(void* address, size_t allocation_size) {
+   UNREACHABLE();
+diff --git a/src/heap/read-only-heap-image.h b/src/heap/read-only-heap-image.h
+index f417b28321ed1c312cdc1e7023c96d722ce457bf..77804fcb73aadf24266490e6cd62f19efd03b90c 100644
+--- a/src/heap/read-only-heap-image.h
++++ b/src/heap/read-only-heap-image.h
+@@ -33,6 +33,19 @@ class ReadOnlyHeapImage final {
+   static std::vector<bool> MapPages(uintptr_t cage_base,
+                                     const std::vector<Page>& pages,
+                                     size_t granularity);
++  // Without the sandbox, pages contain the address of their metadata, which is
++  // not part of the image. This changes it in a page that is mapped, and makes
++  // the first 4 KiB of that page private.
++#ifndef V8_ENABLE_SANDBOX
++  static constexpr size_t kMetadataOffset = sizeof(uintptr_t);
++  static void SetMetadata(uintptr_t page, uintptr_t metadata);
++#endif
++  // Maps the whole file for reading, anywhere. Returns null if that fails.
++  static const void* MapFile(void* section);
++  // Replaces reserved memory at `address`, which must not be in use, with a
++  // read-only view. If that fails the memory stays reserved.
++  static bool MapAt(void* section, size_t file_offset, void* address,
++                    size_t size);
+   // Turns a view back into reserved memory, as page allocators expect it.
+   static void UnmapPage(void* address, size_t allocation_size);
+ };
+diff --git a/src/heap/read-only-heap.cc b/src/heap/read-only-heap.cc
+index 84a1d70f10d2aef6a0ee1b94fbb19a09423dfe66..1870d0c7402ad6598127a9d9c24f3e246a4f9f32 100644
+--- a/src/heap/read-only-heap.cc
++++ b/src/heap/read-only-heap.cc
+@@ -19,6 +19,7 @@
+ #include "src/trap-handler/trap-handler.h"
+ #include "src/wasm/wasm-objects-inl.h"
+ #endif  // V8_ENABLE_WEBASSEMBLY
++#include "src/objects/constant-strings.h"
+ #include "src/objects/heap-object-inl.h"
+ #include "src/objects/objects-inl.h"
+ #include "src/objects/smi.h"
+@@ -57,6 +58,7 @@ void ReadOnlyHeap::SetUp(Isolate* isolate,
+           isolate, read_only_snapshot_data, can_rehash);
+       artifacts->read_only_heap()->DecommitGuardRegions(isolate);
+       artifacts->MapPagesFromImage(isolate);
++      ConstantStrings::SetUp(isolate);
+       artifacts->set_initial_next_unique_sfi_id(isolate->next_unique_sfi_id());
+       read_only_heap_created = true;
+     } else {
+diff --git a/src/heap/read-only-spaces.cc b/src/heap/read-only-spaces.cc
+index 5760ee69ba00670f6beb328593014f0c80884f05..e5ed06fbb946086a5622632db24092964ea13b98 100644
+--- a/src/heap/read-only-spaces.cc
++++ b/src/heap/read-only-spaces.cc
+@@ -25,6 +25,7 @@
+ #include "src/heap/memory-allocator.h"
+ #include "src/heap/read-only-heap-image.h"
+ #include "src/heap/read-only-heap.h"
++#include "src/objects/constant-strings.h"
+ #include "src/objects/heap-object.h"
+ #include "src/objects/objects-inl.h"
+ #include "src/snapshot/snapshot-data.h"
+@@ -34,6 +35,8 @@ namespace v8 {
+ namespace internal {
+ 
+ ReadOnlyArtifacts::~ReadOnlyArtifacts() {
++  ConstantStrings::TearDown(page_allocator_);
++
+ #if V8_HEAP_PACKING_SUPPORTED
+   packed_memory_.reset();
+ #endif  // V8_HEAP_PACKING_SUPPORTED
+diff --git a/src/json/json-parser.cc b/src/json/json-parser.cc
+index 1df5db5c4a976b7be1275a962418ce14cbb53635..91b7b7b786d54c290ad405087db71648c22e2c9d 100644
+--- a/src/json/json-parser.cc
++++ b/src/json/json-parser.cc
+@@ -23,6 +23,7 @@
+ #include "src/json/json-common-inl.h"
+ #include "src/numbers/conversions.h"
+ #include "src/numbers/hash-seed-inl.h"
++#include "src/objects/constant-strings-inl.h"
+ #include "src/objects/elements-kind.h"
+ #include "src/objects/field-type.h"
+ #include "src/objects/hash-table-inl.h"
+@@ -409,6 +410,7 @@ JsonParser<Char>::JsonParser(Isolate* isolate, Handle<String> source,
+     : isolate_(isolate),
+       object_constructor_(isolate_->object_function()),
+       original_source_(source),
++      constant_source_(ConstantStrings::IsConstantSource(*source)),
+       script_details_(script_details),
+       parsed_val_node_(),
+       remaining_heuristic_internalizations_(
+@@ -2185,9 +2187,16 @@ Handle<String> JsonParser<Char>::DecodeString(
+     }
+     DecodeString(dest, string.start(), string.length());
+ 
+-    if (!string.internalize()) return intermediate;
+-
+     base::Vector<const SinkChar> data(dest, string.length());
++    if (!string.internalize() && !ShouldRecordConstants()) {
++      if (constant_source_) {
++        SequentialStringKey<SinkChar> key(data, HashSeed(isolate_));
++        auto existing = isolate_->string_table()->TryLookupKey(isolate_, &key);
++        if (existing) return handle(*existing.value(), isolate_);
++      }
++      return intermediate;
++    }
++
+     if (!hint.is_null() && Matches(data, hint)) return hint;
+   }
+ 
+@@ -2210,23 +2219,24 @@ Handle<String> JsonParser<Char>::MakeString(const JsonString& string,
+   }
+ 
+   if (!string.has_escape()) {
+-    bool should_internalize = string.internalize();
++    bool should_internalize = string.internalize() || ShouldRecordConstants();
+     // For non-escaped strings, try to internalize the following candidates:
+     // 1. Property keys (string.internalize() is true in that case).
+     // 2. Short one-byte strings. If we have a budget for heuristic,
+     //    we can consider inserting them. Otherwise, at least try to reuse
+     //    existing internalized strings without inserting new ones.
++    // 3. Everything in a constant source, if it is a constant string.
+     constexpr int kMaxInternalizedStringValueLength = 10;
+-    if (!should_internalize && sizeof(Char) == 1 &&
+-        string.length() < kMaxInternalizedStringValueLength) {
+-      if (remaining_heuristic_internalizations_ > 0) {
++    const bool is_short = sizeof(Char) == 1 &&
++                          string.length() < kMaxInternalizedStringValueLength;
++    if (!should_internalize && (is_short || constant_source_)) {
++      if (is_short && remaining_heuristic_internalizations_ > 0) {
+         --remaining_heuristic_internalizations_;
+         should_internalize = true;
+       } else {
+         if (chars_may_relocate_) {
+-          SeqSubStringKey<SeqOneByteString> key(
+-              isolate_, Cast<SeqOneByteString>(source_), string.start(),
+-              string.length());
++          SeqSubStringKey<SeqString> key(isolate_, Cast<SeqString>(source_),
++                                         string.start(), string.length());
+           auto existing =
+               isolate_->string_table()->TryLookupKey(isolate_, &key);
+           if (existing) return handle(*existing.value(), isolate_);
+diff --git a/src/json/json-parser.h b/src/json/json-parser.h
+index cf5b21541db2d069eb6a2ee98f29eb93b0ef60b6..2dfe069b65fb7b8feb0f62ac1f4766918fffc451 100644
+--- a/src/json/json-parser.h
++++ b/src/json/json-parser.h
+@@ -16,6 +16,7 @@
+ #include "src/common/high-allocation-throughput-scope.h"
+ #include "src/execution/isolate.h"
+ #include "src/heap/factory.h"
++#include "src/objects/constant-strings.h"
+ #include "src/objects/descriptor-array.h"
+ #include "src/objects/objects.h"
+ #include "src/objects/string.h"
+@@ -749,6 +750,11 @@ class JsonParser final {
+ 
+   size_t remaining_chars() const { return end_ - cursor_; }
+ 
++  // Constant strings are recorded by keeping them in the string table.
++  bool ShouldRecordConstants() const {
++    return constant_source_ && ConstantStrings::is_recording();
++  }
++
+   uint32_t position() const { return static_cast<uint32_t>(cursor_ - chars_); }
+ 
+   Isolate* isolate_;
+@@ -757,6 +763,8 @@ class JsonParser final {
+   bool chars_may_relocate_;
+   Handle<JSFunction> object_constructor_;
+   const Handle<String> original_source_;
++  // Whether the strings in the source may be in the constant strings.
++  const bool constant_source_;
+   Handle<String> source_;
+   // Script details for error reporting. When provided, error Script
+   // objects will use this information instead of inferring from the
+diff --git a/src/objects/constant-strings-inl.h b/src/objects/constant-strings-inl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52f6602ff0dd5259ee6d897d07b55f809d76be2c
+--- /dev/null
++++ b/src/objects/constant-strings-inl.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_OBJECTS_CONSTANT_STRINGS_INL_H_
++#define V8_OBJECTS_CONSTANT_STRINGS_INL_H_
++
++#include "src/objects/constant-strings.h"
++// Include the non-inl header before the rest of the headers.
++
++#include "src/handles/handles-inl.h"
++#include "src/numbers/hash-seed-inl.h"
++#include "src/objects/name-inl.h"
++#include "src/objects/string-inl.h"
++#include "src/objects/string-table-inl.h"
++
++namespace v8 {
++namespace internal {
++
++// static
++bool ConstantStrings::Contains(Tagged<HeapObject> object) {
++  return object.address() - start_ < size_;
++}
++
++// static
++bool ConstantStrings::IsConstantSource(Tagged<String> source) {
++  // A literal, or found in the file. What an application reads, receives or
++  // puts together is not internalized, unless it is used as a name.
++  return (is_available() || is_recording()) && IsInternalizedString(source);
++}
++
++// static
++template <typename StringTableKey, typename IsolateT>
++Tagged<String> ConstantStrings::Find(IsolateT* isolate, StringTableKey* key) {
++  if (!is_available()) return {};
++  const uint32_t hash = key->hash();
++  for (uint32_t i = hash & table_mask_;; i = (i + 1) & table_mask_) {
++    const TableEntry& entry = table_[i];
++    if (entry.cage_offset == 0) return {};
++    if (Name::Hash::HashBits::decode(entry.raw_hash_field) != hash) continue;
++    Tagged<String> string = Cast<String>(
++        HeapObject::FromAddress(cage_base_ + entry.cage_offset));
++    if (string->length() == key->length() && key->IsMatch(isolate, string)) {
++      return string;
++    }
++  }
++}
++
++// static
++template <typename IsolateT, typename Char>
++MaybeHandle<String> ConstantStrings::Find(IsolateT* isolate,
++                                          base::Vector<const Char> chars) {
++  if (!is_available() || chars.size() < kMinLength) return {};
++  SequentialStringKey<Char> key(chars, HashSeed(isolate));
++  Tagged<String> string = Find(isolate, &key);
++  if (string.is_null()) return {};
++  return handle(string, isolate);
++}
++
++}  // namespace internal
++}  // namespace v8
++
++#endif  // V8_OBJECTS_CONSTANT_STRINGS_INL_H_
+diff --git a/src/objects/constant-strings.cc b/src/objects/constant-strings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ccedb0975a264460f0ce1478554be6604441349
+--- /dev/null
++++ b/src/objects/constant-strings.cc
+@@ -0,0 +1,561 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/objects/constant-strings.h"
++
++#include <algorithm>
++#include <bit>
++#include <cstring>
++#include <unordered_map>
++
++#include "include/v8-constant-strings.h"
++#include "include/v8-platform.h"
++#include "src/api/api-inl.h"
++#include "src/base/bits.h"
++#include "src/execution/isolate.h"
++#include "src/heap/heap-inl.h"
++#include "src/heap/memory-chunk-constants.h"
++#include "src/heap/memory-chunk-layout.h"
++#include "src/heap/read-only-heap-image.h"
++#include "src/heap/read-only-heap.h"
++#include "src/heap/read-only-spaces.h"
++#include "src/heap/safepoint.h"
++#include "src/init/isolate-group.h"
++#include "src/objects/constant-strings-inl.h"
++#include "src/objects/script-inl.h"
++#include "src/objects/visitors.h"
++#include "src/roots/roots-inl.h"
++#include "src/utils/version.h"
++
++#if V8_OS_WIN
++#include <windows.h>
++
++// This has to come after windows.h.
++#include "src/base/win32-headers.h"
++#endif
++
++// The strings are addressed with compressed pointers and recognized as
++// read-only by their address.
++#if V8_OS_WIN && V8_TARGET_ARCH_X64 && V8_STATIC_ROOTS_BOOL &&   \
++    CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL &&                \
++    defined(V8_COMPRESS_POINTERS_IN_SHARED_CAGE)
++#define V8_CONSTANT_STRINGS_SUPPORTED 1
++#else
++#define V8_CONSTANT_STRINGS_SUPPORTED 0
++#endif
++
++namespace v8 {
++namespace internal {
++
++// static
++std::atomic<bool> ConstantStrings::recording_ = false;
++void* ConstantStrings::section_ = nullptr;
++size_t ConstantStrings::file_size_ = 0;
++const void* ConstantStrings::file_ = nullptr;
++const ConstantStrings::TableEntry* ConstantStrings::table_ = nullptr;
++uint32_t ConstantStrings::table_mask_ = 0;
++Address ConstantStrings::cage_base_ = kNullAddress;
++Address ConstantStrings::start_ = kNullAddress;
++size_t ConstantStrings::size_ = 0;
++std::vector<ReadOnlyPage*>* ConstantStrings::pages_ = nullptr;
++
++// static
++void ConstantStrings::SetFile(void* section, size_t size) {
++  section_ = section;
++  file_size_ = size;
++}
++
++#if V8_CONSTANT_STRINGS_SUPPORTED
++
++namespace {
++
++constexpr uint64_t kMagic = 0x3130525453435356;  // "VSCSTR01"
++// Views have to start at multiples of this in the file.
++constexpr size_t kFileAlignment = 64 * KB;
++constexpr size_t kMaxPages =
++    kContiguousReadOnlyReservationSize / kRegularPageSize;
++constexpr size_t kObjectStart =
++    MemoryChunkLayout::ObjectStartOffsetInMemoryChunk(RO_SPACE);
++
++struct StringHeader {
++  Tagged_t map;
++  uint32_t raw_hash_field;
++  uint32_t length;
++};
++
++uint32_t SizeOf(uint32_t length, bool one_byte) {
++  return one_byte ? SeqOneByteString::SizeFor(length)
++                  : SeqTwoByteString::SizeFor(length);
++}
++
++}  // namespace
++
++// The file: this header, the pages, the table.
++struct ConstantStrings::Header {
++  uint64_t magic;
++  uint64_t file_size;
++  // The strings contain the maps' addresses and hashes that depend on the seed.
++  uint32_t version_hash;
++  uint32_t one_byte_map;
++  uint32_t two_byte_map;
++  uint32_t string_count;
++  // What the space was too small for, for whoever looks at the file.
++  uint32_t dropped_size;
++  uint32_t padding;
++  uint64_t hash_seed;
++  uint64_t hash_secret;
++  uint32_t cage_offset;
++  uint32_t pages_size;
++  uint32_t table_offset;
++  uint32_t table_capacity;
++  // The offset in each page where its objects end, or zero if a string that
++  // started on an earlier page covers its beginning. No object starts there.
++  uint32_t area_ends[kMaxPages];
++
++  void SetKey(Isolate* isolate) {
++    const ReadOnlyRoots roots(isolate);
++    const HashSeed seed(isolate);
++    magic = kMagic;
++    version_hash = Version::Hash();
++    one_byte_map = V8HeapCompressionScheme::CompressObject(
++        roots.internalized_one_byte_string_map().ptr());
++    two_byte_map = V8HeapCompressionScheme::CompressObject(
++        roots.internalized_two_byte_string_map().ptr());
++    hash_seed = seed.seed();
++    hash_secret = seed.secret()[0];
++  }
++  bool HasSameKey(const Header& other) const {
++    return magic == other.magic && version_hash == other.version_hash &&
++           one_byte_map == other.one_byte_map &&
++           two_byte_map == other.two_byte_map && hash_seed == other.hash_seed &&
++           hash_secret == other.hash_secret;
++  }
++};
++
++// static
++void ConstantStrings::SetUp(Isolate* isolate) {
++  if (section_ == nullptr || is_available()) return;
++  static_assert(sizeof(Header) <= kFileAlignment);
++  if (file_size_ < kFileAlignment) return;
++  if (file_ == nullptr) {
++    file_ = ReadOnlyHeapImage::MapFile(section_);
++    if (file_ == nullptr) return;
++  }
++
++  const Header& header = *static_cast<const Header*>(file_);
++  Header expected;
++  expected.SetKey(isolate);
++  const uint64_t table_size =
++      uint64_t{header.table_capacity} * sizeof(TableEntry);
++  if (!header.HasSameKey(expected) || header.file_size != file_size_ ||
++      header.pages_size == 0 || header.pages_size % kRegularPageSize != 0 ||
++      header.pages_size > kContiguousReadOnlyReservationSize ||
++      header.cage_offset !=
++          kContiguousReadOnlyReservationSize - header.pages_size ||
++      header.table_offset != kFileAlignment + header.pages_size ||
++      !base::bits::IsPowerOfTwo(header.table_capacity) ||
++      header.string_count >= header.table_capacity ||
++      header.table_offset + table_size > file_size_) {
++    return;
++  }
++
++  v8::PageAllocator* page_allocator =
++      isolate->isolate_group()->read_only_page_allocator();
++  void* const start =
++      reinterpret_cast<void*>(isolate->cage_base() + header.cage_offset);
++  void* const reserved =
++      page_allocator->AllocatePages(start, header.pages_size, kRegularPageSize,
++                                    v8::PageAllocator::kNoAccess);
++  if (reserved == nullptr) return;
++  if (reserved != start ||
++      !ReadOnlyHeapImage::MapAt(section_, kFileAlignment, start,
++                                header.pages_size)) {
++    CHECK(page_allocator->FreePages(reserved, header.pages_size));
++    return;
++  }
++
++  start_ = reinterpret_cast<Address>(start);
++  size_ = header.pages_size;
++  cage_base_ = isolate->cage_base();
++  pages_ = new std::vector<ReadOnlyPage*>();
++  // The headers of the pages refer to these.
++  for (size_t i = 0; i < header.pages_size / kRegularPageSize; i++) {
++    const uint32_t area_end = header.area_ends[i];
++    if (area_end == 0) continue;
++    const Address address = start_ + i * kRegularPageSize;
++    CHECK_LE(area_end, kRegularPageSize);
++    ReadOnlyPage* page = new ReadOnlyPage(
++        isolate->heap(), isolate->heap()->read_only_space(), kRegularPageSize,
++        address + kObjectStart, address + area_end, VirtualMemory());
++    page->MakeHeaderRelocatableAndMarkAsSealed();
++#ifdef V8_ENABLE_SANDBOX
++    isolate->isolate_group()
++        ->metadata_pointer_table()[MemoryChunkConstants::
++                                       kMainCageMetadataOffset +
++                                   header.cage_offset / kRegularPageSize + i]
++        .SetMetadata(page, nullptr);
++#else
++    ReadOnlyHeapImage::SetMetadata(address, reinterpret_cast<Address>(page));
++#endif  // V8_ENABLE_SANDBOX
++    pages_->push_back(page);
++  }
++  table_mask_ = header.table_capacity - 1;
++  table_ = reinterpret_cast<const TableEntry*>(static_cast<const char*>(file_) +
++                                               header.table_offset);
++}
++
++// static
++void ConstantStrings::TearDown(v8::PageAllocator* page_allocator) {
++  if (!is_available()) return;
++  table_ = nullptr;
++  for (ReadOnlyPage* page : *pages_) delete page;
++  delete pages_;
++  pages_ = nullptr;
++  void* const start = reinterpret_cast<void*>(start_);
++  ReadOnlyHeapImage::UnmapPage(start, size_);
++  CHECK(page_allocator->FreePages(start, size_));
++  start_ = kNullAddress;
++  size_ = 0;
++}
++
++class ConstantStrings::Writer final : public RootVisitor {
++ public:
++  explicit Writer(Isolate* isolate) : isolate_(isolate) {}
++
++  bool Write(void* file) {
++    IsolateSafepointScope safepoint_scope(isolate_->heap());
++    DisallowGarbageCollection no_gc;
++
++    if (is_available()) {
++      for (uint32_t i = 0; i <= table_mask_; i++) {
++        if (table_[i].cage_offset == 0) continue;
++        Add(Cast<String>(
++            HeapObject::FromAddress(cage_base_ + table_[i].cage_offset)));
++      }
++    }
++    isolate_->string_table()->IterateElements(this);
++    Script::Iterator scripts(isolate_);
++    for (Tagged<Script> script = scripts.Next(); !script.is_null();
++         script = scripts.Next()) {
++      if (!IsString(script->source())) continue;
++      Tagged<String> source = Cast<String>(script->source());
++      if (IsThinString(source)) source = Cast<ThinString>(source)->actual();
++      // The embedder keeps a copy of these for itself, or has them in a file.
++      if (IsExternalString(source)) continue;
++      if (source->IsFlat() && !IsSlicedString(source)) Add(source);
++    }
++
++    Place();
++    return !strings_.empty() && WriteTo(file);
++  }
++
++  void VisitRootPointers(Root root, const char* description,
++                         FullObjectSlot start, FullObjectSlot end) override {
++    UNREACHABLE();
++  }
++
++  void VisitCompressedRootPointers(Root root, const char* description,
++                                   OffHeapObjectSlot start,
++                                   OffHeapObjectSlot end) override {
++    for (OffHeapObjectSlot slot = start; slot < end; ++slot) {
++      Tagged<Object> element = slot.load(isolate_);
++      if (IsHeapObject(element)) Add(Cast<String>(element));
++    }
++  }
++
++ private:
++  struct Entry {
++    Tagged<String> string;
++    uint32_t raw_hash_field;
++    uint32_t length;
++    bool one_byte;
++    uint32_t size;
++    uint32_t offset = 0;  // From the first page.
++  };
++
++  // The part of a page after the objects in it, up to `end`.
++  struct Gap {
++    uint32_t page;
++    uint32_t offset;
++    uint32_t end;
++  };
++
++  void Add(Tagged<String> string) {
++    // The ones of the snapshot are in the string table of every process.
++    if (HeapLayout::InReadOnlySpace(string) && !Contains(string)) return;
++    if (string->length() < 2 || !string->IsFlat()) return;
++    const uint32_t raw_hash_field = string->EnsureRawHash();
++    if (!Name::IsHashFieldComputed(raw_hash_field)) return;
++    auto [begin, end] = by_hash_.equal_range(raw_hash_field);
++    for (auto it = begin; it != end; ++it) {
++      if (strings_[it->second].string->Equals(string)) return;
++    }
++
++    bool one_byte = string->IsOneByteRepresentation();
++    if (!one_byte) {
++      DisallowGarbageCollection no_gc;
++      String::FlatContent content = string->GetFlatContent(no_gc);
++      one_byte = String::IsOneByte(content.ToUC16Vector().begin(),
++                                   string->length());
++    }
++    by_hash_.emplace(raw_hash_field, strings_.size());
++    strings_.push_back({string, raw_hash_field, string->length(), one_byte,
++                        SizeOf(string->length(), one_byte)});
++  }
++
++  // Assigns an address to every string. The largest ones go first, because
++  // there may be more strings than space.
++  void Place() {
++    std::stable_sort(
++        strings_.begin(), strings_.end(),
++        [](const Entry& a, const Entry& b) { return a.size > b.size; });
++
++    // The read-only heap is at the start of the space and may grow a bit.
++    uint32_t used_pages = 1;
++    for (const ReadOnlyPage* page :
++         isolate_->heap()->read_only_space()->pages()) {
++      used_pages = std::max<uint32_t>(
++          used_pages,
++          static_cast<uint32_t>((page->ChunkAddress() - isolate_->cage_base()) /
++                                kRegularPageSize) +
++              2);
++    }
++    const uint32_t max_pages = static_cast<uint32_t>(kMaxPages) - used_pages;
++
++    std::vector<Gap> gaps;
++    std::vector<Entry> placed;
++    placed.reserve(strings_.size());
++    size_t first_gap = 0;
++    for (Entry& entry : strings_) {
++      if (entry.size > kRegularPageSize - kObjectStart) {
++        // Ends at the end of its last page and starts on its first. Smaller
++        // ones may go before it.
++        const uint32_t pages =
++            static_cast<uint32_t>((kObjectStart + entry.size +
++                                   kRegularPageSize - 1) /
++                                  kRegularPageSize);
++        if (page_count_ + pages > max_pages) {
++          dropped_size_ += entry.size;
++          continue;
++        }
++        const uint32_t start = std::min(
++            static_cast<uint32_t>(size_t{pages} * kRegularPageSize -
++                                  entry.size),
++            static_cast<uint32_t>(kRegularPageSize - kObjectAlignment));
++        gaps.push_back({page_count_, kObjectStart, start});
++        area_ends_[page_count_] = kRegularPageSize;
++        entry.offset = page_count_ * kRegularPageSize + start;
++        page_count_ += pages;
++      } else {
++        // First fit.
++        while (first_gap < gaps.size() &&
++               gaps[first_gap].end - gaps[first_gap].offset <
++                   SizeOf(2, true)) {
++          first_gap++;
++        }
++        size_t i = first_gap;
++        while (i < gaps.size() && gaps[i].end - gaps[i].offset < entry.size) {
++          i++;
++        }
++        if (i == gaps.size()) {
++          if (page_count_ == max_pages) {
++            dropped_size_ += entry.size;
++            continue;
++          }
++          gaps.push_back({page_count_, kObjectStart, kRegularPageSize});
++          area_ends_[page_count_] = kRegularPageSize;
++          page_count_++;
++        }
++        entry.offset = gaps[i].page * kRegularPageSize + gaps[i].offset;
++        gaps[i].offset += entry.size;
++      }
++      placed.push_back(entry);
++    }
++    strings_ = std::move(placed);
++  }
++
++  bool WriteTo(void* file) {
++    const uint32_t pages_size =
++        static_cast<uint32_t>(page_count_ * kRegularPageSize);
++    const uint32_t capacity = std::bit_ceil(
++        static_cast<uint32_t>(strings_.size() + strings_.size() / 3 + 1));
++    const size_t table_offset = kFileAlignment + pages_size;
++    std::vector<char> data(table_offset + capacity * sizeof(TableEntry));
++
++    Header header = {};
++    header.SetKey(isolate_);
++    header.file_size = data.size();
++    header.string_count = static_cast<uint32_t>(strings_.size());
++    header.dropped_size = dropped_size_;
++    header.cage_offset =
++        static_cast<uint32_t>(kContiguousReadOnlyReservationSize) - pages_size;
++    header.pages_size = pages_size;
++    header.table_offset = static_cast<uint32_t>(table_offset);
++    header.table_capacity = capacity;
++    std::copy(std::begin(area_ends_), std::end(area_ends_), header.area_ends);
++    char* const pages = data.data() + kFileAlignment;
++#ifdef V8_ENABLE_SANDBOX
++    // What the constructor of MemoryChunk writes: the flags of read-only pages,
++    // which are none, and the index of the metadata.
++    static_assert(kObjectStart >= 3 * sizeof(uint32_t));
++    static_assert(sizeof(MemoryChunk::MainThreadFlags) == 2 * sizeof(uint32_t));
++    for (uint32_t i = 0; i < page_count_; i++) {
++      if (area_ends_[i] == 0) continue;
++      const uint32_t index = static_cast<uint32_t>(
++          MemoryChunkConstants::kMainCageMetadataOffset +
++          header.cage_offset / kRegularPageSize + i);
++      memcpy(pages + i * kRegularPageSize + 2 * sizeof(uint32_t), &index,
++             sizeof(index));
++    }
++#endif  // V8_ENABLE_SANDBOX
++
++    static_assert(sizeof(StringHeader) ==
++                  OFFSET_OF_DATA_START(SeqOneByteString));
++    static_assert(sizeof(StringHeader) ==
++                  OFFSET_OF_DATA_START(SeqTwoByteString));
++    TableEntry* const table =
++        reinterpret_cast<TableEntry*>(data.data() + table_offset);
++    for (const Entry& entry : strings_) {
++      const StringHeader string_header = {
++          entry.one_byte ? header.one_byte_map : header.two_byte_map,
++          entry.raw_hash_field, entry.length};
++      CHECK(IsAligned(entry.offset, kObjectAlignment));
++      char* const object = pages + entry.offset;
++      memcpy(object, &string_header, sizeof(string_header));
++      char* const chars = object + sizeof(string_header);
++      if (entry.one_byte) {
++        String::WriteToFlat(entry.string, reinterpret_cast<uint8_t*>(chars), 0,
++                            entry.length);
++      } else {
++        String::WriteToFlat(entry.string, reinterpret_cast<base::uc16*>(chars),
++                            0, entry.length);
++      }
++      uint32_t i = Name::Hash::HashBits::decode(entry.raw_hash_field);
++      while (table[i & (capacity - 1)].cage_offset != 0) i++;
++      table[i & (capacity - 1)] = {entry.raw_hash_field,
++                                   header.cage_offset + entry.offset};
++    }
++
++    if (!WriteAt(file, 0, data.data(), data.size())) return false;
++    memcpy(data.data(), &header, sizeof(header));
++    return WriteAt(file, 0, data.data(), kFileAlignment);
++  }
++
++  static bool WriteAt(void* file, uint32_t offset, const char* data,
++                      size_t size) {
++    OVERLAPPED position = {};
++    position.Offset = offset;
++    DWORD written;
++    return WriteFile(file, data, static_cast<DWORD>(size), &written,
++                     &position) &&
++           written == size;
++  }
++
++  Isolate* const isolate_;
++  std::vector<Entry> strings_;
++  std::unordered_multimap<uint32_t, size_t> by_hash_;
++  uint32_t page_count_ = 0;
++  uint32_t dropped_size_ = 0;
++  uint32_t area_ends_[kMaxPages] = {};
++};
++
++// static
++bool ConstantStrings::Write(Isolate* isolate, void* file) {
++  const bool written = Writer(isolate).Write(file);
++  // Whatever is not used can go now.
++  recording_.store(false, std::memory_order_relaxed);
++  return written;
++}
++
++// static
++Handle<String> ConstantStrings::Share(Isolate* isolate, Handle<String> string) {
++  if (!is_available() || string->length() < kMinLength ||
++      IsExternalString(*string) || HeapLayout::InReadOnlySpace(*string)) {
++    return string;
++  }
++  DirectHandle<String> flat = String::Flatten(isolate, string);
++  DisallowGarbageCollection no_gc;
++  const String::FlatContent content = flat->GetFlatContent(no_gc);
++  Handle<String> constant;
++  if (content.IsOneByte() ? Find(isolate, content.ToOneByteVector())
++                                .ToHandle(&constant)
++                          : Find(isolate, content.ToUC16Vector())
++                                .ToHandle(&constant)) {
++    return constant;
++  }
++  return string;
++}
++
++// static
++void ConstantStrings::VisitRecordedRoots(Isolate* isolate,
++                                         RootVisitor* root_visitor) {
++  class StringTableVisitor final : public RootVisitor {
++   public:
++    StringTableVisitor(Isolate* isolate, RootVisitor* root_visitor)
++        : isolate_(isolate), root_visitor_(root_visitor) {}
++    void VisitRootPointers(Root root, const char* description,
++                           FullObjectSlot start, FullObjectSlot end) override {
++      UNREACHABLE();
++    }
++    void VisitCompressedRootPointers(Root root, const char* description,
++                                     OffHeapObjectSlot start,
++                                     OffHeapObjectSlot end) override {
++      for (OffHeapObjectSlot slot = start; slot < end; ++slot) {
++        Tagged<Object> element = slot.load(isolate_);
++        if (!IsHeapObject(element)) continue;
++        root_visitor_->VisitRootPointer(root, description,
++                                        FullObjectSlot(&element));
++      }
++    }
++
++   private:
++    Isolate* const isolate_;
++    RootVisitor* const root_visitor_;
++  };
++  StringTableVisitor visitor(isolate, root_visitor);
++  isolate->string_table()->IterateElements(&visitor);
++
++  Script::Iterator scripts(isolate);
++  for (Tagged<Script> script = scripts.Next(); !script.is_null();
++       script = scripts.Next()) {
++    Tagged<Object> object = script;
++    root_visitor->VisitRootPointer(Root::kStringTable, nullptr,
++                                   FullObjectSlot(&object));
++  }
++}
++
++#else  // V8_CONSTANT_STRINGS_SUPPORTED
++
++// static
++void ConstantStrings::SetUp(Isolate* isolate) {}
++// static
++void ConstantStrings::TearDown(v8::PageAllocator* page_allocator) {}
++// static
++bool ConstantStrings::Write(Isolate* isolate, void* file) {
++  return false;
++}
++// static
++Handle<String> ConstantStrings::Share(Isolate* isolate, Handle<String> string) {
++  return string;
++}
++// static
++void ConstantStrings::VisitRecordedRoots(Isolate* isolate,
++                                         RootVisitor* root_visitor) {}
++
++#endif  // V8_CONSTANT_STRINGS_SUPPORTED
++
++}  // namespace internal
++
++void SetConstantStrings(void* section, size_t size) {
++  internal::ConstantStrings::SetFile(section, size);
++}
++
++void RecordConstantStrings() { internal::ConstantStrings::Record(); }
++
++bool WriteConstantStrings(Isolate* isolate, void* file) {
++  return internal::ConstantStrings::Write(
++      reinterpret_cast<internal::Isolate*>(isolate), file);
++}
++
++}  // namespace v8
+diff --git a/src/objects/constant-strings.h b/src/objects/constant-strings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb8d767d755a8b6c640f8caf5a6002cb9ed15618
+--- /dev/null
++++ b/src/objects/constant-strings.h
+@@ -0,0 +1,102 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_OBJECTS_CONSTANT_STRINGS_H_
++#define V8_OBJECTS_CONSTANT_STRINGS_H_
++
++#include <atomic>
++#include <vector>
++
++#include "src/base/vector.h"
++#include "src/common/globals.h"
++#include "src/handles/maybe-handles.h"
++#include "src/objects/tagged.h"
++#include "src/utils/allocation.h"
++
++namespace v8 {
++
++class PageAllocator;
++
++namespace internal {
++
++class HeapObject;
++class Isolate;
++class ReadOnlyPage;
++class RootVisitor;
++class String;
++
++// Internalized strings in a mapped file, see include/v8-constant-strings.h.
++//
++// They are ordinary sequential strings at the end of the contiguous read-only
++// space, so nothing but the lookup has to know about them. Together with a hash
++// table over them, also in the file, they extend the string table: a string
++// that is in neither is created and goes into the string table. The string
++// table is always asked first. That keeps internalized strings unique, because
++// the ones from the startup snapshot are in there before the first lookup.
++//
++// They are not part of ReadOnlySpace::pages(). A code cache therefore contains
++// them like any other string, and does not depend on the file.
++class ConstantStrings final : public AllStatic {
++ public:
++  // Shorter strings are only looked up when they are internalized.
++  static constexpr size_t kMinLength = 32;
++
++  static void SetFile(void* section, size_t size);
++  static void Record() {
++    recording_.store(true, std::memory_order_relaxed);
++  }
++  static bool Write(Isolate* isolate, void* file);
++
++  // Both hold the mutex of the isolate group.
++  static void SetUp(Isolate* isolate);
++  static void TearDown(v8::PageAllocator* page_allocator);
++
++  // Keeps the strings and scripts that are to be recorded alive until then. The
++  // garbage collector drops many as soon as the application is idle, although
++  // it creates and uses them after every start. Only in the atomic pause.
++  static void VisitRecordedRoots(Isolate* isolate, RootVisitor* root_visitor);
++
++  static bool is_available() { return table_ != nullptr; }
++  static bool is_recording() {
++    return recording_.load(std::memory_order_relaxed);
++  }
++  static inline bool Contains(Tagged<HeapObject> object);
++
++  // Whether what is derived from `source` is constant, too.
++  static inline bool IsConstantSource(Tagged<String> source);
++
++  // Returns an empty Tagged<String>() if there is no such string.
++  template <typename StringTableKey, typename IsolateT>
++  static inline Tagged<String> Find(IsolateT* isolate, StringTableKey* key);
++  template <typename IsolateT, typename Char>
++  static inline MaybeHandle<String> Find(IsolateT* isolate,
++                                         base::Vector<const Char> chars);
++  // The same string from the file, or else `string`. For those that were put
++  // together from parts.
++  static Handle<String> Share(Isolate* isolate, Handle<String> string);
++
++ private:
++  struct Header;
++  struct TableEntry {
++    uint32_t raw_hash_field;
++    uint32_t cage_offset;  // Zero: empty.
++  };
++  class Writer;
++
++  static std::atomic<bool> recording_;
++  static void* section_;
++  static size_t file_size_;
++  static const void* file_;
++  static const TableEntry* table_;
++  static uint32_t table_mask_;
++  static Address cage_base_;
++  static Address start_;
++  static size_t size_;
++  static std::vector<ReadOnlyPage*>* pages_;
++};
++
++}  // namespace internal
++}  // namespace v8
++
++#endif  // V8_OBJECTS_CONSTANT_STRINGS_H_
+diff --git a/src/objects/string-table.cc b/src/objects/string-table.cc
+index f053e4f332864a32b6ec9a65917fd885c022c8b8..1f260fd36a317ab034fa9d097b162a3a94c3c843 100644
+--- a/src/objects/string-table.cc
++++ b/src/objects/string-table.cc
+@@ -20,6 +20,7 @@
+ #include "src/heap/heap-layout-inl.h"
+ #include "src/heap/read-only-heap-inl.h"
+ #include "src/heap/safepoint.h"
++#include "src/objects/constant-strings-inl.h"
+ #include "src/objects/heap-object-set-map-inl.h"
+ #include "src/objects/internal-index.h"
+ #include "src/objects/object-list-macros.h"
+@@ -453,7 +454,11 @@ std::optional<DirectHandle<InternalizedString>> StringTable::TryLookupKey(
+   Data* const current_data = data_.load(std::memory_order_acquire);
+   OffHeapStringHashSet& current_table = current_data->table();
+   InternalIndex entry = current_table.FindEntry(isolate, key, key->hash());
+-  if (entry.is_not_found()) return std::nullopt;
++  if (entry.is_not_found()) {
++    Tagged<String> constant = ConstantStrings::Find(isolate, key);
++    if (constant.is_null()) return std::nullopt;
++    return direct_handle(Cast<InternalizedString>(constant), isolate);
++  }
+   return direct_handle(
+       Cast<InternalizedString>(current_table.GetKey(isolate, entry)), isolate);
+ }
+@@ -462,6 +467,10 @@ template std::optional<DirectHandle<InternalizedString>>
+ StringTable::TryLookupKey(Isolate* isolate, OneByteStringKey* key);
+ template std::optional<DirectHandle<InternalizedString>>
+ StringTable::TryLookupKey(Isolate* isolate, SeqOneByteSubStringKey* key);
++template std::optional<DirectHandle<InternalizedString>>
++StringTable::TryLookupKey(Isolate* isolate, TwoByteStringKey* key);
++template std::optional<DirectHandle<InternalizedString>>
++StringTable::TryLookupKey(Isolate* isolate, SeqTwoByteSubStringKey* key);
+ 
+ template <typename StringTableKey, typename IsolateT>
+ DirectHandle<InternalizedString> StringTable::LookupKey(IsolateT* isolate,
+@@ -735,14 +744,19 @@ Address StringTable::Data::TryStringToIndexOrLookupExisting(
+ 
+   InternalIndex entry =
+       string_table_data->table().FindEntry(isolate, &key, key.hash());
+-  if (entry.is_not_found()) {
+-    // A string that's not an array index, and not in the string table,
+-    // cannot have been used as a property name before.
+-    return Smi::FromInt(ResultSentinel::kNotFound).ptr();
++  Tagged<InternalizedString> internalized;
++  if (entry.is_found()) {
++    internalized = Cast<InternalizedString>(
++        string_table_data->table().GetKey(isolate, entry));
++  } else {
++    Tagged<String> constant = ConstantStrings::Find(isolate, &key);
++    if (constant.is_null()) {
++      // A string that's not an array index, and not in the string table,
++      // cannot have been used as a property name before.
++      return Smi::FromInt(ResultSentinel::kNotFound).ptr();
++    }
++    internalized = Cast<InternalizedString>(constant);
+   }
+-
+-  Tagged<InternalizedString> internalized = Cast<InternalizedString>(
+-      string_table_data->table().GetKey(isolate, entry));
+   // string can be internalized here, if another thread internalized it.
+   // If we found and entry in the string table and string is not internalized,
+   // there is no way that it can transition to internalized later on. So a last
+diff --git a/src/parsing/parser-base.h b/src/parsing/parser-base.h
+index 0c911c24b84d18960beae6d87d57b15a64583de8..6c9320a193de9191bd42a9682262c1974d76877e 100644
+--- a/src/parsing/parser-base.h
++++ b/src/parsing/parser-base.h
+@@ -5616,7 +5616,7 @@ typename ParserBase<Impl>::ExpressionT ParserBase<Impl>::ParseTemplateLiteral(
+     int pos = position();
+     typename Impl::TemplateLiteralState ts = impl()->OpenTemplateLiteral(pos);
+     bool is_valid = CheckTemplateEscapes(forbid_illegal_escapes);
+-    impl()->AddTemplateSpan(&ts, is_valid, true);
++    impl()->AddTemplateSpan(&ts, is_valid, true, tagged);
+     return impl()->CloseTemplateLiteral(&ts, start, tag);
+   }
+ 
+@@ -5624,7 +5624,7 @@ typename ParserBase<Impl>::ExpressionT ParserBase<Impl>::ParseTemplateLiteral(
+   int pos = position();
+   typename Impl::TemplateLiteralState ts = impl()->OpenTemplateLiteral(pos);
+   bool is_valid = CheckTemplateEscapes(forbid_illegal_escapes);
+-  impl()->AddTemplateSpan(&ts, is_valid, false);
++  impl()->AddTemplateSpan(&ts, is_valid, false, tagged);
+   Token::Value next;
+ 
+   // If we open with a kTemplateSpan, we must scan the subsequent expression,
+@@ -5660,7 +5660,8 @@ typename ParserBase<Impl>::ExpressionT ParserBase<Impl>::ParseTemplateLiteral(
+     pos = position();
+ 
+     is_valid = CheckTemplateEscapes(forbid_illegal_escapes);
+-    impl()->AddTemplateSpan(&ts, is_valid, next == Token::kTemplateTail);
++    impl()->AddTemplateSpan(&ts, is_valid, next == Token::kTemplateTail,
++                            tagged);
+   } while (next == Token::kTemplateSpan);
+ 
+   DCHECK_IMPLIES(!has_error(), next == Token::kTemplateTail);
+diff --git a/src/parsing/parser.cc b/src/parsing/parser.cc
+index 44e9e244bf774252b60e97fce92aa8539cdfc004..f543d38490da2d6bd5c0084e2042f4a93e477a1a 100644
+--- a/src/parsing/parser.cc
++++ b/src/parsing/parser.cc
+@@ -3775,9 +3775,11 @@ Parser::TemplateLiteralState Parser::OpenTemplateLiteral(int pos) {
+ }
+ 
+ void Parser::AddTemplateSpan(TemplateLiteralState* state, bool should_cook,
+-                             bool tail) {
++                             bool tail, bool tagged) {
+   int end = scanner()->location().end_pos - (tail ? 1 : 2);
+-  const AstRawString* raw = scanner()->CurrentRawSymbol(ast_value_factory());
++  const AstRawString* raw =
++      tagged ? scanner()->CurrentRawSymbol(ast_value_factory())
++             : ast_value_factory()->empty_string();
+   if (should_cook) {
+     const AstRawString* cooked = scanner()->CurrentSymbol(ast_value_factory());
+     (*state)->AddTemplateSpan(cooked, raw, end, zone());
+diff --git a/src/parsing/parser.h b/src/parsing/parser.h
+index 5fd30d6c654335db587462a08e301c81cbfe8f34..c8c3095e0d98ca73acb232b736ca73a5dac95bcf 100644
+--- a/src/parsing/parser.h
++++ b/src/parsing/parser.h
+@@ -543,8 +543,10 @@ class V8_EXPORT_PRIVATE Parser : public NON_EXPORTED_BASE(ParserBase<Parser>) {
+   // interpreted values). Invalid escape sequences cause the cooked span
+   // to be represented by undefined, instead of being a syntax error.
+   // "tail" indicates that this span is the last in the literal.
+-  void AddTemplateSpan(TemplateLiteralState* state, bool should_cook,
+-                       bool tail);
++  // The raw representation is only kept if the literal is "tagged". Otherwise
++  // nobody can see it, but every string here ends up in the heap.
++  void AddTemplateSpan(TemplateLiteralState* state, bool should_cook, bool tail,
++                       bool tagged);
+   void AddTemplateExpression(TemplateLiteralState* state,
+                              Expression* expression);
+   Expression* CloseTemplateLiteral(TemplateLiteralState* state, int start,
+diff --git a/src/parsing/preparser.h b/src/parsing/preparser.h
+index 61efcc42c289116b8afa7dbea158c0fb09f98b81..5e81efa2778e072454be810574b3f92f9260a46e 100644
+--- a/src/parsing/preparser.h
++++ b/src/parsing/preparser.h
+@@ -1030,7 +1030,7 @@ class PreParser : public ParserBase<PreParser> {
+   V8_INLINE void AddTemplateExpression(TemplateLiteralState* state,
+                                        const PreParserExpression& expression) {}
+   V8_INLINE void AddTemplateSpan(TemplateLiteralState* state, bool should_cook,
+-                                 bool tail) {}
++                                 bool tail, bool tagged) {}
+   V8_INLINE PreParserExpression CloseTemplateLiteral(
+       TemplateLiteralState* state, int start, const PreParserExpression& tag) {
+     return PreParserExpression::Default();
+diff --git a/src/snapshot/serializer.cc b/src/snapshot/serializer.cc
+index 5d81f9cd25577726c432281b50e8220af170f43a..7a2ba03ab7d05306c01301a725d43830513b9a8e 100644
+--- a/src/snapshot/serializer.cc
++++ b/src/snapshot/serializer.cc
+@@ -20,6 +20,7 @@
+ #include "src/heap/visit-object.h"
+ #include "src/objects/allocation-site.h"
+ #include "src/objects/code.h"
++#include "src/objects/constant-strings-inl.h"
+ #include "src/objects/descriptor-array.h"
+ #include "src/objects/instance-type-checker.h"
+ #include "src/objects/instance-type.h"
+@@ -1042,7 +1043,9 @@ void Serializer::ObjectSerializer::Serialize(SlotType slot_type) {
+ 
+ namespace {
+ SnapshotSpace GetSnapshotSpace(Isolate* isolate, Tagged<HeapObject> object) {
+-  if (ReadOnlyHeap::Contains(object)) {
++  if (ConstantStrings::Contains(object)) {
++    return SnapshotSpace::kOld;
++  } else if (ReadOnlyHeap::Contains(object)) {
+     return SnapshotSpace::kReadOnlyHeap;
+   } else {
+     AllocationSpace heap_space =
+@@ -1716,6 +1719,8 @@ DirectHandle<FixedArray> ObjectCacheIndexMap::Values(Isolate* isolate) {
+ bool Serializer::SerializeReadOnlyObjectReference(Tagged<HeapObject> obj,
+                                                   SnapshotByteSink* sink) {
+   if (!HeapLayout::InReadOnlySpace(obj)) return false;
++  // Whoever deserializes this may not have them.
++  if (ConstantStrings::Contains(obj)) return false;
+ 
+   // For objects on the read-only heap, never serialize the object, but instead
+   // create a back reference that encodes the page number as the chunk_index and

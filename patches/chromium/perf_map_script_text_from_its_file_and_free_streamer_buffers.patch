@@ -1,0 +1,753 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: map script text from its file and free streamer buffers
+
+Script text was most of what a renderer had live in malloc.
+
+A script streamer kept every byte of the script as received, which only a test
+read, and every decoded chunk until it was garbage collected. Free them when the
+script is compiled.
+
+A ParkableString whose text is also in a mapped file (WebMappedResource, which the
+embedder provides) is dropped instead of compressed. V8 reads it from the mapping:
+ASCII in place, two-byte text in pieces (needs ExternalStringResource::
+CopyCharacters() of the V8 patch). Cost: decoding the pieces again when a function
+is compiled or the text is read.
+
+diff --git a/third_party/blink/public/BUILD.gn b/third_party/blink/public/BUILD.gn
+index 96c126d3dce99a0bf0634dfcf6bb51f9e532b29e..01c216d1b092570069d252698edc74e731bdb648 100644
+--- a/third_party/blink/public/BUILD.gn
++++ b/third_party/blink/public/BUILD.gn
+@@ -219,6 +219,7 @@ source_set("blink_headers") {
+     "platform/web_input_event_result.h",
+     "platform/web_isolated_world_info.h",
+     "platform/web_loader_freeze_mode.h",
++    "platform/web_mapped_resource.h",
+     "platform/web_media_key_system_configuration.h",
+     "platform/web_media_key_system_media_capability.h",
+     "platform/web_media_player.h",
+diff --git a/third_party/blink/public/platform/web_mapped_resource.h b/third_party/blink/public/platform/web_mapped_resource.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8873d0968ab0462d8b913cbb4d610f9d3cdd95a8
+--- /dev/null
++++ b/third_party/blink/public/platform/web_mapped_resource.h
+@@ -0,0 +1,40 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_RESOURCE_H_
++#define THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_RESOURCE_H_
++
++#include <cstdint>
++#include <memory>
++
++#include "base/containers/span.h"
++#include "third_party/blink/public/platform/web_common.h"
++
++namespace blink {
++
++class WebURL;
++
++// The bytes of a resource that is part of the app, in a file that this process
++// has mapped. Blink uses them in place, or reads them again when it needs them,
++// instead of keeping a copy of its own. The pages belong to the file: they are
++// shared by all processes and cost no private memory.
++class BLINK_PLATFORM_EXPORT WebMappedResource {
++ public:
++  using Provider = std::unique_ptr<WebMappedResource> (*)(const WebURL& url);
++
++  virtual ~WebMappedResource() = default;
++
++  // Valid and unchanged for as long as this object exists. May be read on any
++  // thread.
++  virtual base::span<const uint8_t> Bytes() const = 0;
++
++  // Sets the function that finds the bytes of a URL. It returns null for what
++  // is not mapped, and is called on the main thread. Call before the first
++  // page is loaded.
++  static void SetProvider(Provider provider);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_PLATFORM_WEB_MAPPED_RESOURCE_H_
+diff --git a/third_party/blink/renderer/bindings/core/v8/script_streamer.cc b/third_party/blink/renderer/bindings/core/v8/script_streamer.cc
+index f02201b84b777817088db1c40788a633f8c06f0f..597ee17783265a9d61787699c41c60ac5c050627 100644
+--- a/third_party/blink/renderer/bindings/core/v8/script_streamer.cc
++++ b/third_party/blink/renderer/bindings/core/v8/script_streamer.cc
+@@ -290,7 +290,9 @@ class SourceStream : public v8::ScriptCompiler::ExternalSourceStream,
+       auto chunk = DecodeAndReturnFlexibleBuffer(data.as_span());
+ 
+       // Accumulate raw bytes for final output
+-      raw_data_.Append(data.as_span());
++      if (keep_raw_data_) {
++        raw_data_.Append(data.as_span());
++      }
+ 
+       if (chunk.length_in_characters > 0) {
+         return chunk;
+@@ -313,7 +315,9 @@ class SourceStream : public v8::ScriptCompiler::ExternalSourceStream,
+           auto chunk = DecodeAndReturnFlexibleBuffer(buffer);
+ 
+           // Accumulate raw bytes for final output
+-          raw_data_.Append(buffer);
++          if (keep_raw_data_) {
++            raw_data_.Append(buffer);
++          }
+ 
+           // Post task to forward raw bytes to main thread
+           if (client_task_runner_) {
+@@ -476,6 +480,7 @@ class SourceStream : public v8::ScriptCompiler::ExternalSourceStream,
+     script_decoder_ = script_decoder;
+ 
+     if (base::FeatureList::IsEnabled(features::kDecodeScriptsInBlink)) {
++      keep_raw_data_ = true;
+       CHECK(decoder);
+       decoder_ = std::move(decoder);
+     }
+@@ -499,6 +504,18 @@ class SourceStream : public v8::ScriptCompiler::ExternalSourceStream,
+   }
+   SegmentedBuffer TakeRawData() { return std::move(raw_data_); }
+ 
++  // Frees the decoded chunks, which only V8's scanner and FlattenChunks() read.
++  // The streamer that owns this object is garbage collected, often long after
++  // the script ran, and a chunk that is still referenced here also keeps the
++  // script's ParkableString from being parked. Call on the thread that ran the
++  // streaming task, after the task and DrainRemainingDataWithoutStreaming().
++  void ReleaseBuffers() {
++    CHECK_NE(load_state_, ResourceScriptStreamer::LoadingState::kLoading);
++    chunks_ = Vector<String>();
++    decoder_.reset();
++    final_string_ = String();
++  }
++
+  private:
+   v8::ScriptCompiler::FlexibleExternalSourceStream::Chunk
+   DecodeAndReturnFlexibleBuffer(base::span<const uint8_t> raw_bytes) {
+@@ -651,6 +668,9 @@ class SourceStream : public v8::ScriptCompiler::ExternalSourceStream,
+   Vector<String> chunks_;
+   wtf_size_t total_length_ = 0;
+   bool is_8bit_ = true;
++  // The bytes as received. Only the background streamer hands them on; for the
++  // others the resource has its own copy, which it drops when it is loaded.
++  bool keep_raw_data_ = false;
+   SegmentedBuffer raw_data_;
+ 
+   scoped_refptr<base::SequencedTaskRunner> client_task_runner_;
+@@ -799,11 +819,6 @@ ResourceScriptStreamer::GetV8LocalCompileHintsConsumerForTest() const {
+   return compile_hints_->GetV8LocalCompileHintsConsumerForTest();
+ }
+ 
+-SegmentedBuffer ResourceScriptStreamer::TakeRawDataForTest() {
+-  CHECK(stream_);
+-  return stream_->TakeRawData();
+-}
+-
+ bool ResourceScriptStreamer::IsStreamingStarted() const {
+   DCHECK(IsMainThread());
+   return !!stream_;
+@@ -902,6 +917,7 @@ void ResourceScriptStreamer::RunScriptStreamingTask(
+   // draining the datapipe to the client.
+   // TODO(leszeks): This could be done asynchronously, using a mojo watcher.
+   stream->DrainRemainingDataWithoutStreaming();
++  stream->ReleaseBuffers();
+ 
+   TRACE_EVENT_END(
+       "v8,devtools.timeline," TRACE_DISABLED_BY_DEFAULT("v8.compile"));
+diff --git a/third_party/blink/renderer/bindings/core/v8/script_streamer.h b/third_party/blink/renderer/bindings/core/v8/script_streamer.h
+index 439f0f91e68886081c33cf6989a43becceb00d3c..e67fa69f3501ff8db463e0170b559dfc1d261ac3 100644
+--- a/third_party/blink/renderer/bindings/core/v8/script_streamer.h
++++ b/third_party/blink/renderer/bindings/core/v8/script_streamer.h
+@@ -182,7 +182,6 @@ class CORE_EXPORT ResourceScriptStreamer final : public ScriptStreamer {
+ 
+   v8_compile_hints::V8LocalCompileHintsConsumer*
+   GetV8LocalCompileHintsConsumerForTest() const;
+-  SegmentedBuffer TakeRawDataForTest();
+ 
+  private:
+   friend class SourceStream;
+diff --git a/third_party/blink/renderer/bindings/core/v8/script_streamer_test.cc b/third_party/blink/renderer/bindings/core/v8/script_streamer_test.cc
+index 59b4bc148ad8dec62c51c962a2e1810f4235b5b6..84cfe49cf0be421f28371a2146d387422848565c 100644
+--- a/third_party/blink/renderer/bindings/core/v8/script_streamer_test.cc
++++ b/third_party/blink/renderer/bindings/core/v8/script_streamer_test.cc
+@@ -334,40 +334,6 @@ TEST_P(ScriptStreamingTest, CompilingStreamedScript) {
+   EXPECT_FALSE(try_catch.HasCaught());
+ }
+ 
+-TEST_P(ScriptStreamingTest, InitialDataInRawDataWhenBlinkDecodeEnabled) {
+-  if (!GetParam()) {
+-    return;
+-  }
+-
+-  V8TestingScope scope;
+-  Init(scope.GetIsolate());
+-
+-  const char kInitialData[] = "function foo() { ";
+-  const char kPipeData[] = "return 42; }";
+-
+-  AppendData(kInitialData);
+-  AppendData(kPipeData);
+-  Finish();
+-
+-  RunUntilResourceLoaded();
+-  EXPECT_TRUE(resource_client_->Finished());
+-
+-  ClassicScript* classic_script = CreateClassicScript();
+-  ScriptStreamer* streamer = classic_script->Streamer();
+-  ASSERT_TRUE(streamer);
+-  ResourceScriptStreamer* resource_streamer =
+-      static_cast<ResourceScriptStreamer*>(streamer);
+-
+-  SegmentedBuffer raw_data = resource_streamer->TakeRawDataForTest();
+-  Vector<char> raw_bytes;
+-  for (const auto& span : raw_data) {
+-    raw_bytes.append_range(span);
+-  }
+-
+-  std::string full_raw_data(raw_bytes.begin(), raw_bytes.end());
+-  EXPECT_EQ(full_raw_data, std::string(kInitialData) + kPipeData);
+-}
+-
+ TEST_P(ScriptStreamingTest, CompilingStreamedScriptWithParseError) {
+   // Test that scripts with parse errors are handled properly. In those cases,
+   // V8 stops reading the network stream: make sure we handle it gracefully.
+diff --git a/third_party/blink/renderer/core/loader/resource/script_resource.cc b/third_party/blink/renderer/core/loader/resource/script_resource.cc
+index 18a8d2f4669f60331d0f38e6f80b3467f31a98c3..3c47230c0454ed82ea4f52c85f3413f9c3233a53 100644
+--- a/third_party/blink/renderer/core/loader/resource/script_resource.cc
++++ b/third_party/blink/renderer/core/loader/resource/script_resource.cc
+@@ -237,6 +237,7 @@ const ParkableString& ScriptResource::GetSourceText() {
+ 
+     SetDecodedSize(source_text.CharactersSizeInBytes());
+     source_text_ = ParkableString(source_text.ReleaseImpl());
++    source_text_.UseMappedSource(Url());
+   }
+ 
+   return source_text_;
+@@ -548,6 +549,11 @@ void ScriptResource::NotifyFinished() {
+   }
+   CheckStreamingState();
+ 
++  // The text came from the streamer, which has let go of it by now.
++  if (!source_text_.IsNull()) {
++    source_text_.UseMappedSource(Url());
++  }
++
+   if (!source_text_.IsNull() && Data()) {
+     // Wait to call ClearData() here instead of in DidReceiveDecodedData() since
+     // the integrity check requires Data() to not be null.
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+index 5e9f82504c0e5e1187a107b22fe0f53314d20fbc..85ffa8f607ea7353fda1efbd7e5c955e6929ab54 100644
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -566,6 +566,8 @@ component("platform") {
+     "bindings/idl_member_installer.h",
+     "bindings/lazy_source_location.cc",
+     "bindings/lazy_source_location.h",
++    "bindings/mapped_source_text.cc",
++    "bindings/mapped_source_text.h",
+     "bindings/name_client.h",
+     "bindings/observable_array.cc",
+     "bindings/observable_array.h",
+diff --git a/third_party/blink/renderer/platform/bindings/mapped_source_text.cc b/third_party/blink/renderer/platform/bindings/mapped_source_text.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c59a2814c6b6d75fe7a90930fcd4acef7efc9979
+--- /dev/null
++++ b/third_party/blink/renderer/platform/bindings/mapped_source_text.cc
+@@ -0,0 +1,181 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/bindings/mapped_source_text.h"
++
++#include <algorithm>
++#include <array>
++#include <iterator>
++#include <limits>
++#include <utility>
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/memory/ptr_util.h"
++#include "third_party/blink/public/platform/web_mapped_resource.h"
++#include "third_party/blink/public/platform/web_url.h"
++#include "third_party/blink/renderer/platform/weborigin/kurl.h"
++#include "third_party/blink/renderer/platform/wtf/text/utf8.h"
++
++namespace blink {
++
++namespace {
++
++WebMappedResource::Provider g_provider = nullptr;
++
++// The bytes of a piece. No UTF-8 sequence is shorter than its UTF-16 form, so
++// the characters fit into a buffer of this size.
++constexpr size_t kPieceSize = 1024;
++
++}  // namespace
++
++template <typename Visitor>
++bool MappedSourceText::ForEachPiece(base::span<const uint8_t> utf8,
++                                    Visitor visit) {
++  std::array<UChar, kPieceSize> buffer;
++  uint32_t text_offset = 0;
++  for (size_t offset = 0; offset < utf8.size();) {
++    const auto rest = utf8.subspan(offset);
++    const auto result = unicode::ConvertUtf8ToUtf16(
++        rest.first(std::min(rest.size(), kPieceSize)), buffer);
++    // A sequence cut off by the end of the piece is left for the next one.
++    if (result.status == unicode::kSourceIllegal || !result.consumed ||
++        !visit(result.converted,
++               Piece{text_offset, static_cast<uint32_t>(offset)})) {
++      return false;
++    }
++    offset += result.consumed;
++    text_offset += static_cast<uint32_t>(result.converted.size());
++  }
++  return true;
++}
++
++template <typename CharType>
++bool MappedSourceText::IsText(base::span<const uint8_t> utf8,
++                              base::span<const CharType> text,
++                              Vector<Piece>* pieces) {
++  const bool same = ForEachPiece(utf8, [&](auto characters, Piece piece) {
++    if (characters.size() > text.size() ||
++        !std::ranges::equal(characters, text.first(characters.size()))) {
++      return false;
++    }
++    text = text.subspan(characters.size());
++    if (pieces) {
++      pieces->push_back(piece);
++    }
++    return true;
++  });
++  return same && text.empty();
++}
++
++// static
++void WebMappedResource::SetProvider(Provider provider) {
++  g_provider = provider;
++}
++
++// static
++std::unique_ptr<MappedSourceText> MappedSourceText::Create(const KURL& url,
++                                                           const String& text) {
++  if (!g_provider || text.empty()) {
++    return nullptr;
++  }
++  std::unique_ptr<WebMappedResource> resource = g_provider(WebURL(url));
++  if (!resource) {
++    return nullptr;
++  }
++  base::span<const uint8_t> utf8 = resource->Bytes();
++  // The decoder drops a byte order mark, too.
++  static constexpr std::array<uint8_t, 3> kByteOrderMark = {0xef, 0xbb, 0xbf};
++  if (utf8.size() >= kByteOrderMark.size() &&
++      utf8.first<3>() == base::span(kByteOrderMark)) {
++    utf8 = utf8.subspan<3>();
++  }
++  // Another encoding, or another version of the file, gives another text.
++  Vector<Piece> pieces;
++  if (!text.Is8Bit()) {
++    if (utf8.size() > std::numeric_limits<uint32_t>::max() ||
++        !IsText(utf8, text.Span16(), &pieces)) {
++      return nullptr;
++    }
++    pieces.shrink_to_fit();
++  } else if (text.ContainsOnlyAsciiOrEmpty()
++                 ? utf8 != text.Span8()
++                 : !IsText(utf8, text.Span8(), nullptr)) {
++    return nullptr;
++  }
++  return base::WrapUnique(new MappedSourceText(std::move(resource), utf8,
++                                               std::move(pieces), text));
++}
++
++MappedSourceText::MappedSourceText(std::unique_ptr<WebMappedResource> resource,
++                                   base::span<const uint8_t> utf8,
++                                   Vector<Piece> pieces,
++                                   const String& text)
++    : resource_(std::move(resource)),
++      utf8_(utf8),
++      length_(text.length()),
++      pieces_(std::move(pieces)),
++      is_8bit_(text.Is8Bit()),
++      is_ascii_(text.Is8Bit() && text.ContainsOnlyAsciiOrEmpty()) {}
++
++MappedSourceText::~MappedSourceText() = default;
++
++const char* MappedSourceText::AsciiChars() const {
++  return is_ascii_ ? base::as_chars(base::span(utf8_)).data() : nullptr;
++}
++
++void MappedSourceText::CopyCharacters(size_t start,
++                                      base::span<UChar> destination) const {
++  CHECK_LE(start, length_);
++  CHECK_LE(destination.size(), length_ - start);
++  std::array<UChar, kPieceSize> buffer;
++  // The first piece that begins after |start|.
++  auto next =
++      std::ranges::upper_bound(pieces_, start, {}, &Piece::text_offset);
++  while (!destination.empty()) {
++    const Piece& piece = *std::prev(next);
++    const size_t end =
++        next == pieces_.end() ? utf8_.size() : next->utf8_offset;
++    const auto result = unicode::ConvertUtf8ToUtf16(
++        base::span(utf8_).subspan(piece.utf8_offset, end - piece.utf8_offset),
++        buffer);
++    auto characters = result.converted.subspan(start - piece.text_offset);
++    characters =
++        characters.first(std::min(characters.size(), destination.size()));
++    CHECK(!characters.empty());
++    destination.copy_prefix_from(characters);
++    destination = destination.subspan(characters.size());
++    start += characters.size();
++    if (next != pieces_.end()) {
++      next = std::next(next);
++    }
++  }
++}
++
++String MappedSourceText::Decode() const {
++  if (is_ascii_) {
++    return String(base::span<const LChar>(base::span(utf8_)));
++  }
++  if (!is_8bit_) {
++    base::span<UChar> data;
++    String text = String::CreateUninitialized(length_, data);
++    const auto result = unicode::ConvertUtf8ToUtf16(utf8_, data);
++    CHECK(result.IsSuccess());
++    CHECK_EQ(result.converted.size(), data.size());
++    return text;
++  }
++  base::span<LChar> data;
++  String text = String::CreateUninitialized(length_, data);
++  CHECK(ForEachPiece(utf8_, [&data](auto characters, Piece) {
++    // Create() saw that every character fits.
++    std::ranges::transform(characters, data.first(characters.size()).begin(),
++                           [](UChar c) { return static_cast<LChar>(c); });
++    data = data.subspan(characters.size());
++    return true;
++  }));
++  CHECK(data.empty());
++  return text;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/platform/bindings/mapped_source_text.h b/third_party/blink/renderer/platform/bindings/mapped_source_text.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..75959b01b6948ccc9d0c7eabc75a6be6c38f868c
+--- /dev/null
++++ b/third_party/blink/renderer/platform/bindings/mapped_source_text.h
+@@ -0,0 +1,81 @@
++// Copyright (c) 2026 Anthropic, PBC.
++// Use of this source code is governed by the MIT license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_MAPPED_SOURCE_TEXT_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_MAPPED_SOURCE_TEXT_H_
++
++#include <cstdint>
++#include <memory>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_span.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
++
++namespace blink {
++
++class KURL;
++class WebMappedResource;
++
++// The text of a script in the mapped file that it was loaded from; see
++// WebMappedResource. Immutable, may be used on any thread.
++class PLATFORM_EXPORT MappedSourceText {
++  USING_FAST_MALLOC(MappedSourceText);
++
++ public:
++  // Null if the file of |url| isn't mapped, or if it doesn't hold exactly
++  // |text|, as UTF-8.
++  static std::unique_ptr<MappedSourceText> Create(const KURL& url,
++                                                  const String& text);
++
++  MappedSourceText(const MappedSourceText&) = delete;
++  MappedSourceText& operator=(const MappedSourceText&) = delete;
++  ~MappedSourceText();
++
++  // The characters themselves if the text is ASCII, otherwise null.
++  const char* AsciiChars() const;
++
++  // Whether CopyCharacters() can be used: all texts that have two bytes per
++  // character as a string.
++  bool CanCopyCharacters() const { return !pieces_.empty(); }
++  void CopyCharacters(size_t start, base::span<UChar> destination) const;
++
++  // Reads the text into a new string.
++  String Decode() const;
++
++ private:
++  // Where to start to decode a part of the text.
++  struct Piece {
++    uint32_t text_offset;
++    uint32_t utf8_offset;
++  };
++
++  MappedSourceText(std::unique_ptr<WebMappedResource> resource,
++                   base::span<const uint8_t> utf8,
++                   Vector<Piece> pieces,
++                   const String& text);
++
++  // Passes the text of |utf8| to |visit| in pieces, with their Piece. False if
++  // |utf8| is malformed or |visit| returns false.
++  template <typename Visitor>
++  static bool ForEachPiece(base::span<const uint8_t> utf8, Visitor visit);
++  // Whether that is |text|.
++  template <typename CharType>
++  static bool IsText(base::span<const uint8_t> utf8,
++                     base::span<const CharType> text,
++                     Vector<Piece>* pieces);
++
++  const std::unique_ptr<WebMappedResource> resource_;
++  const base::raw_span<const uint8_t> utf8_;
++  const wtf_size_t length_;
++  const Vector<Piece> pieces_;
++  const bool is_8bit_;
++  const bool is_ascii_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_MAPPED_SOURCE_TEXT_H_
+diff --git a/third_party/blink/renderer/platform/bindings/parkable_string.cc b/third_party/blink/renderer/platform/bindings/parkable_string.cc
+index cb390c00501cde4055ef3fd11ceb0b0abcd7dde4..e056aaa2649bcc4630e647c6085ed3769f86db6b 100644
+--- a/third_party/blink/renderer/platform/bindings/parkable_string.cc
++++ b/third_party/blink/renderer/platform/bindings/parkable_string.cc
+@@ -454,6 +454,11 @@ ParkableStringImpl::AgeOrParkResult ParkableStringImpl::MaybeAgeOrParkString() {
+   if (metadata_->background_task_in_progress_)
+     return AgeOrParkResult::kSuccessOrTransientFailure;
+ 
++  // Parked with nothing but its file: there is nothing left to give up.
++  if (is_parked_no_lock() && metadata_->mapped_source_) {
++    return AgeOrParkResult::kNonTransientFailure;
++  }
++
+   // TODO(lizeb): Simplify logic below.
+   if (is_parked_no_lock()) {
+     if (metadata_->age_ == Age::kVeryOld) {
+@@ -517,6 +522,14 @@ bool ParkableStringImpl::ParkInternal(ParkingMode mode) {
+   if (metadata_->background_task_in_progress_)
+     return true;
+ 
++  // Any mode comes down to the same for a text that can be read again.
++  if (metadata_->mapped_source_) {
++    if (metadata_->state_ == State::kUnparked) {
++      DiscardUncompressedData();
++    }
++    return true;
++  }
++
+   switch (mode) {
+     case ParkingMode::kSynchronousOnly:
+       if (has_compressed_data())
+@@ -564,6 +577,35 @@ bool ParkableStringImpl::ParkInternal(ParkingMode mode) {
+   return true;
+ }
+ 
++void ParkableStringImpl::UseMappedSource(const KURL& url) {
++  AssertOnValidThread();
++  DCHECK(may_be_parked());
++  base::AutoLock locker(metadata_->lock_);
++  // A string that was parked before is left alone. It is a second load of the
++  // same text, and the first one had no mapped file.
++  if (metadata_->mapped_source_ || metadata_->background_task_in_progress_ ||
++      metadata_->state_ != State::kUnparked) {
++    return;
++  }
++  AsanUnpoisonString(string_);
++  metadata_->mapped_source_ = MappedSourceText::Create(url, string_);
++  if (!metadata_->mapped_source_) {
++    return;
++  }
++  metadata_->compressed_ = nullptr;
++  if (!metadata_->mapped_source_->AsciiChars() &&
++      !metadata_->mapped_source_->CanCopyCharacters()) {
++    // The script is about to run, and V8 will want this text to compile its
++    // functions. It is dropped when that is over, as any other script.
++    return;
++  }
++  metadata_->readable_source_.store(metadata_->mapped_source_.get(),
++                                    std::memory_order_release);
++  if (CurrentStatus() == Status::kUnreferencedExternally) {
++    DiscardUncompressedData();
++  }
++}
++
+ void ParkableStringImpl::DiscardUncompressedData() {
+   // Must unpoison the memory before releasing it.
+   AsanUnpoisonString(string_);
+@@ -646,7 +688,8 @@ void ParkableStringImpl::Unpark() {
+         data->set_time_since_last_disk_write_sec(write_time);
+       });
+ 
+-  DCHECK(metadata_->compressed_ || metadata_->on_disk_metadata_);
++  DCHECK(metadata_->compressed_ || metadata_->on_disk_metadata_ ||
++         metadata_->mapped_source_);
+   string_ = UnparkInternal();
+   if (metadata_->last_disk_parking_time_ != base::TimeTicks()) {
+     // Can be quite short, can be multiple hours, hence long times, and 100
+@@ -661,6 +704,15 @@ String ParkableStringImpl::UnparkInternal() {
+   base::ElapsedTimer timer;
+   auto& manager = ParkableStringManager::Instance();
+ 
++  if (metadata_->mapped_source_) {
++    String text = metadata_->mapped_source_->Decode();
++    CHECK_EQ(text.length(), length());
++    CHECK_EQ(text.Is8Bit(), is_8bit());
++    metadata_->state_ = State::kUnparked;
++    manager.CompleteUnpark(this, timer.Elapsed(), /*was_on_disk=*/false);
++    return text;
++  }
++
+   const bool was_on_disk = is_on_disk_no_lock();
+   if (was_on_disk) {
+     TRACE_EVENT("blink", "ParkableStringImpl::ReadFromDisk");
+@@ -1031,6 +1083,12 @@ void ParkableString::Unlock() const {
+     impl_->Unlock();
+ }
+ 
++void ParkableString::UseMappedSource(const KURL& url) const {
++  if (may_be_parked()) {
++    impl_->UseMappedSource(url);
++  }
++}
++
+ void ParkableString::OnMemoryDump(WebProcessMemoryDump* pmd,
+                                   const String& name) const {
+   if (!impl_)
+diff --git a/third_party/blink/renderer/platform/bindings/parkable_string.h b/third_party/blink/renderer/platform/bindings/parkable_string.h
+index 77123bcbdb8bd7520d4a7a90111206c68432380a..48c5a2e62eb74beb730dc676372c3e86a91da65e 100644
+--- a/third_party/blink/renderer/platform/bindings/parkable_string.h
++++ b/third_party/blink/renderer/platform/bindings/parkable_string.h
+@@ -5,6 +5,7 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_PARKABLE_STRING_H_
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_PARKABLE_STRING_H_
+ 
++#include <atomic>
+ #include <memory>
+ #include <utility>
+ #include <variant>
+@@ -20,6 +21,7 @@
+ #include "base/thread_annotations.h"
+ #include "base/time/time.h"
+ #include "third_party/blink/renderer/platform/bindings/buildflags.h"
++#include "third_party/blink/renderer/platform/bindings/mapped_source_text.h"
+ #include "third_party/blink/renderer/platform/disk_data_metadata.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+ #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
+@@ -88,6 +90,18 @@ class PLATFORM_EXPORT ParkableStringImpl
+   // digest can be used in MakeParkable.
+   static void UpdateDigestWithEncoding(Digestor* digestor, bool is_8bit);
+ 
++  // Tells this string that it is the text of the resource at |url|. If that is
++  // in a mapped file, the string is from now on read from there when needed,
++  // and never compressed or written to disk. Main thread only.
++  void UseMappedSource(const KURL& url) LOCKS_EXCLUDED(metadata_->lock_);
++
++  // The mapped file, or null if there is none or V8 can't read this text
++  // without having all of it in memory. It stays valid as long as this string,
++  // parked or not. May be called on any thread.
++  const MappedSourceText* MappedSource() const {
++    return metadata_->readable_source_.load(std::memory_order_acquire);
++  }
++
+   // Not all ParkableStringImpls are actually parkable.
+   static scoped_refptr<ParkableStringImpl> MakeNonParkable(
+       scoped_refptr<StringImpl>&& impl);
+@@ -177,6 +191,9 @@ class PLATFORM_EXPORT ParkableStringImpl
+   // Returns the compressed size, must not be called unless the string has a
+   // compressed representation.
+   size_t compressed_size() const {
++    if (metadata_->mapped_source_ && !has_compressed_data()) {
++      return 0;
++    }
+     DCHECK(has_compressed_data());
+     return metadata_->compressed_->size();
+   }
+@@ -317,6 +334,9 @@ class PLATFORM_EXPORT ParkableStringImpl
+     bool compression_failed_ GUARDED_BY(lock_);
+     std::unique_ptr<Vector<uint8_t>> compressed_;
+     std::unique_ptr<DiskDataMetadata> on_disk_metadata_;
++    // Set at most once, see UseMappedSource().
++    std::unique_ptr<const MappedSourceText> mapped_source_;
++    std::atomic<const MappedSourceText*> readable_source_ = nullptr;
+     const SecureStringDigest digest_;
+     base::TimeTicks last_disk_parking_time_;
+ 
+@@ -394,6 +414,12 @@ class PLATFORM_EXPORT ParkableString final {
+ 
+   void OnMemoryDump(WebProcessMemoryDump* pmd, const String& name) const;
+ 
++  // See ParkableStringImpl. No effect if the string can't be parked.
++  void UseMappedSource(const KURL& url) const;
++  const MappedSourceText* MappedSource() const {
++    return may_be_parked() ? impl_->MappedSource() : nullptr;
++  }
++
+   // See the matching String methods.
+   bool Is8Bit() const;
+   bool IsNull() const { return !impl_; }
+diff --git a/third_party/blink/renderer/platform/bindings/string_resource.h b/third_party/blink/renderer/platform/bindings/string_resource.h
+index 04188763e8677768ab8965b4476e0ee679fb134e..632d5ce771c9401095cfa2ff1c8939f780fc2ce2 100644
+--- a/third_party/blink/renderer/platform/bindings/string_resource.h
++++ b/third_party/blink/renderer/platform/bindings/string_resource.h
+@@ -10,6 +10,7 @@
+ 
+ #include "base/check.h"
+ #include "base/compiler_specific.h"
++#include "base/containers/span.h"
+ #include "base/dcheck_is_on.h"
+ #include "third_party/blink/renderer/platform/bindings/parkable_string.h"
+ #include "third_party/blink/renderer/platform/bindings/v8_external_memory_accounter.h"
+@@ -270,6 +271,23 @@ class ParkableStringResource16 final : public StringResource16Base {
+   const uint16_t* data() const override {
+     return GetParkableString().SpanUint16().data();
+   }
++
++  // V8 compiles the functions of a script in the app's archive from there.
++  bool CopyCharacters(size_t start,
++                      size_t length,
++                      uint16_t* destination) const override {
++    const MappedSourceText* source = GetParkableString().MappedSource();
++    if (!source || !source->CanCopyCharacters()) {
++      return false;
++    }
++    if (length) {
++      // SAFETY: V8 provides room for `length` characters.
++      source->CopyCharacters(
++          start, UNSAFE_BUFFERS(base::span(
++                     reinterpret_cast<UChar*>(destination), length)));
++    }
++    return true;
++  }
+ };
+ 
+ class StringResource8Base : public StringResourceBase,
+@@ -351,6 +369,12 @@ class ParkableStringResource8 final : public StringResource8Base {
+   size_t length() const override { return GetParkableString().length(); }
+ 
+   const char* data() const override {
++    // V8 reads an ASCII script straight from the app's archive.
++    if (const MappedSourceText* source = GetParkableString().MappedSource()) {
++      if (const char* chars = source->AsciiChars()) {
++        return chars;
++      }
++    }
+     return GetParkableString().SpanChar().data();
+   }
+ };

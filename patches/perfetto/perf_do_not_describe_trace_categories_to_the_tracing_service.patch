@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: do not describe trace categories to the service
+
+Every process kept the names, descriptions and tags of all trace categories, about
+20 KB, in the description of its data source, from the start and for a consumer
+that is rarely there. Processes match categories against the trace configuration
+themselves.
+
+Cost: a tracing service can no longer list the categories of a process from its
+data source.
+
+diff --git a/src/tracing/internal/track_event_internal.cc b/src/tracing/internal/track_event_internal.cc
+index 12610c5fc7efc9701c4003aa575f5cbd478642a6..e5d2f98b6a031f64afb4301b04bfedda6a028549 100644
+--- a/src/tracing/internal/track_event_internal.cc
++++ b/src/tracing/internal/track_event_internal.cc
+@@ -178,31 +178,11 @@ void TrackEventInternal::ResetRegistriesForTesting() {
+ 
+ // static
+ bool TrackEventInternal::Initialize(
+-    const std::vector<const TrackEventCategoryRegistry*> registries,
++    const std::vector<const TrackEventCategoryRegistry*> /*registries*/,
+     bool (*register_data_source)(const DataSourceDescriptor&)) {
+   DataSourceDescriptor dsd;
+   dsd.set_name("track_event");
+ 
+-  protozero::HeapBuffered<protos::pbzero::TrackEventDescriptor> ted;
+-  for (const auto* registry : registries) {
+-    for (size_t i = 0; i < registry->category_count(); i++) {
+-      auto category = registry->GetCategory(i);
+-      // Don't register group categories.
+-      if (category->IsGroup())
+-        continue;
+-      auto cat = ted->add_available_categories();
+-      cat->set_name(category->name);
+-      if (category->description)
+-        cat->set_description(category->description);
+-      for (const auto& tag : category->tags) {
+-        if (tag) {
+-          cat->add_tags(tag);
+-        }
+-      }
+-    }
+-  }
+-  dsd.set_track_event_descriptor_raw(ted.SerializeAsString());
+-
+   return register_data_source(dsd);
+ }
+ 

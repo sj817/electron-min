@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: hold less free memory in PartitionAlloc
+
+At most 256 KB of empty slot spans stay committed per root instead of a quarter
+of all committed memory, the thread caches of a renderer keep objects of up to
+2 KB instead of 32 KB, and new objects go into the fullest slot spans.
+
+Cost: a system call for a large buffer that is allocated and freed in turn, and
+the lock of the root for objects of 2 KB and more.
+
+diff --git a/base/allocator/partition_alloc_features.cc b/base/allocator/partition_alloc_features.cc
+index 5d980a9508148da4d12b25f5d4cbc3b8af465932..70c056bb3d57549b8e292c8c04a537d7c2ea4f84 100644
+--- a/base/allocator/partition_alloc_features.cc
++++ b/base/allocator/partition_alloc_features.cc
+@@ -340,7 +340,7 @@ BASE_FEATURE_PARAM(int,
+                    100 * 1024);
+ 
+ // Whether to sort the active slot spans in PurgeMemory().
+-BASE_FEATURE(kPartitionAllocSortActiveSlotSpans, FEATURE_DISABLED_BY_DEFAULT);
++BASE_FEATURE(kPartitionAllocSortActiveSlotSpans, FEATURE_ENABLED_BY_DEFAULT);
+ 
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+ // A parameter to exclude or not exclude PartitionAllocSupport from
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index 22e77d8e4b6adcdcfcf4286d7d84ed72d058618a..407dcbe8cd912f6879be21d1a2a416a813e0aade 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -1772,7 +1772,9 @@ void PartitionAllocSupport::ReconfigureAfterTaskRunnerInit(
+   if (process_type == switches::kRendererProcess &&
+       base::FeatureList::IsEnabled(
+           base::features::kPartitionAllocLargeThreadCacheSize)) {
+-    largest_cached_size_ = ::partition_alloc::kThreadCacheLargeSizeThreshold;
++    // WebView3: with the 32 KiB of upstream the caches of a renderer hold more
++    // than 1 MiB, nearly all of it in slots that are used once in a while.
++    largest_cached_size_ = 2048;
+ 
+ #if BUILDFLAG(IS_ANDROID)
+     // Use appropriately lower amount for Android devices with 3GB or less.
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
+index 4771cee33fd32e54c9a79c8ff97df679addcbad4..c58449b7a6543ab5a58ea4f1f5ddb8f803480216 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_page.cc
+@@ -143,6 +143,11 @@ PA_ALWAYS_INLINE void SlotSpanMetadata::RegisterEmpty(PartitionRoot* root) {
+   size_t max_empty_dirty_bytes =
+       root->total_size_of_committed_pages_.load(std::memory_order_relaxed) >>
+       root->max_empty_slot_spans_dirty_bytes_shift_;
++  // A shift of 0 means no limit.
++  if (root->max_empty_slot_spans_dirty_bytes_shift_) {
++    max_empty_dirty_bytes = std::min(
++        max_empty_dirty_bytes, PartitionRoot::kMaxEmptySlotSpansDirtyBytes);
++  }
+   if (root->empty_slot_spans_dirty_bytes_ > max_empty_dirty_bytes) {
+     root->ShrinkEmptySlotSpansRing(std::min(
+         root->empty_slot_spans_dirty_bytes_ / 2, max_empty_dirty_bytes));
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_root.h b/base/allocator/partition_allocator/src/partition_alloc/partition_root.h
+index ad94151489979a2819ec4d118cfd642fdaf46120..5d7355a4455e8b5c908b96d22886966cfc0eeb51 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_root.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_root.h
+@@ -344,6 +344,11 @@ class alignas(internal::kPartitionCachelineSize)
+   // total_size_of_committed_pages_, setting this to 0 removes the cap. This is
+   // useful to make tests deterministic and easier to reason about.
+   int max_empty_slot_spans_dirty_bytes_shift_ = 3;
++  // WebView3: nor more than this. A share of the heap is several MiB in a
++  // renderer, which stay with an app that is in use, because the reclaimer only
++  // runs when it is idle. Spans of small slots still are reused without a
++  // system call; what is larger than this goes back when it is freed.
++  static constexpr size_t kMaxEmptySlotSpansDirtyBytes = 256 * 1024;
+ 
+   uintptr_t next_super_page_ = 0;
+   uintptr_t next_partition_page_ = 0;

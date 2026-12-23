@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: do not cache constant strings in Blink
+
+MakeExternalString() returns a string that is not external if V8 already has it in
+read-only memory (v8-constant-strings.h). Such a string never dies, so neither
+would the entry of the string cache, nor the Blink string.
+
+diff --git a/third_party/blink/renderer/platform/bindings/v8_value_cache.cc b/third_party/blink/renderer/platform/bindings/v8_value_cache.cc
+index 6d5b1466f3a30321007c367c9bed42abbb3db2fe..3efd5f4bbfb31bf11b204546c1aca3c6c96fa207 100644
+--- a/third_party/blink/renderer/platform/bindings/v8_value_cache.cc
++++ b/third_party/blink/renderer/platform/bindings/v8_value_cache.cc
+@@ -207,6 +207,10 @@ v8::Local<v8::String> StringCache::CreateStringAndInsertIntoCache(
+       MakeExternalString(isolate, String(string_impl));
+   DCHECK(!new_string.IsEmpty());
+   DCHECK(new_string->Length());
++  // V8 already had it in read-only memory (see v8-constant-strings.h). It never
++  // dies there, so neither would an entry in the cache, nor `string_impl`.
++  if (!new_string->IsExternal())
++    return new_string;
+ 
+   string_impl->AddRef();
+   string_cache_.Set(string_impl, new_string);
+@@ -225,6 +229,9 @@ v8::Local<v8::String> StringCache::CreateStringAndInsertIntoCache(
+       MakeExternalString(isolate, std::move(string));
+   DCHECK(!new_string.IsEmpty());
+   DCHECK(new_string->Length());
++  // See above.
++  if (!new_string->IsExternal())
++    return new_string;
+ 
+   v8::UniquePersistent<v8::String> wrapper(isolate, new_string);
+ 

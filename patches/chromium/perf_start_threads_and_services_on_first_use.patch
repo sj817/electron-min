@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: start threads and services on first use
+
+- The screen lock monitor had a hidden window on a COM thread and only video
+  capture listened to it. Electron's powerMonitor has its own window.
+- The touch keyboard's COM thread starts when a touch or pen first asks for the
+  keyboard.
+- The media session service and the media key listener start when a player asks
+  for audio focus or an app registers a media key.
+- The compositor kept room for 100 hit test regions per window and 32 quads per
+  render pass; they hold what they contain.
+- The compositor and accessibility open no pipes for usage metrics.
+
+Cost: the lock screen no longer stops video capture.
+
+diff --git a/components/viz/common/quads/render_pass_internal.cc b/components/viz/common/quads/render_pass_internal.cc
+index 84044fa0801399419c5eafd3dbd57d9f23bdbeeb..7899e3a19cfd4640e03bcd8ae2f67524ab9f977a 100644
+--- a/components/viz/common/quads/render_pass_internal.cc
++++ b/components/viz/common/quads/render_pass_internal.cc
+@@ -21,7 +21,7 @@ namespace {
+ // WebView3: a quarter of upstream's 32 and 128. The lists double when full, and
+ // every surface keeps at least one frame's worth of them alive.
+ const size_t kDefaultNumSharedQuadStatesToReserve = 8;
+-const size_t kDefaultNumQuadsToReserve = 32;
++const size_t kDefaultNumQuadsToReserve = 8;
+ }  // namespace
+ 
+ RenderPassInternal::RenderPassInternal()
+diff --git a/components/viz/service/hit_test/hit_test_aggregator.cc b/components/viz/service/hit_test/hit_test_aggregator.cc
+index becbe5392621acd5ea314181a898c09713a439ae..3c21c61c801e89e7532672746a4e9481f36417eb 100644
+--- a/components/viz/service/hit_test/hit_test_aggregator.cc
++++ b/components/viz/service/hit_test/hit_test_aggregator.cc
+@@ -63,6 +63,7 @@ const std::vector<AggregatedHitTestRegion>& HitTestAggregator::GetHitTestData()
+ 
+ void HitTestAggregator::SendHitTestData() {
+   hit_test_data_.resize(hit_test_data_size_);
++  hit_test_data_.shrink_to_fit();
+   delegate_->OnAggregatedHitTestRegionListUpdated(root_frame_sink_id_,
+                                                   hit_test_data_);
+ }
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index 53a3ef5c180742c03aeb22a471c902208f65d4a5..19c607184a857c4e8580dd5809049eaa483e03d6 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -772,13 +772,6 @@ void BrowserMainLoop::PostCreateMainMessageLoop() {
+     //  created.
+     network_change_notifier_ = net::NetworkChangeNotifier::CreateIfNeeded();
+   }
+-  {
+-    TRACE_EVENT0("startup", "BrowserMainLoop::Subsystem:ScreenlockMonitor");
+-    std::unique_ptr<ScreenlockMonitorSource> screenlock_monitor_source =
+-        std::make_unique<ScreenlockMonitorDeviceSource>();
+-    screenlock_monitor_ = std::make_unique<ScreenlockMonitor>(
+-        std::move(screenlock_monitor_source));
+-  }
+ #if !defined(CONTENT_WITHOUT_INTERNAL_PAGES)
+   {
+     TRACE_EVENT0("startup",
+@@ -1437,6 +1430,15 @@ void BrowserMainLoop::ShutdownThreadsAndCleanUp() {
+   }
+ }
+ 
++MediaKeysListenerManagerImpl* BrowserMainLoop::media_keys_listener_manager() {
++  if (!media_keys_listener_manager_ &&
++      MediaKeysListenerManager::IsMediaKeysListenerManagerEnabled()) {
++    media_keys_listener_manager_ =
++        std::make_unique<MediaKeysListenerManagerImpl>();
++  }
++  return media_keys_listener_manager_.get();
++}
++
+ media::AudioManager* BrowserMainLoop::audio_manager() const {
+   DCHECK(audio_manager_) << "AudioManager is not instantiated - running the "
+                             "audio service out of process?";
+@@ -1604,11 +1606,6 @@ void BrowserMainLoop::PostCreateThreadsImpl() {
+ 
+   GpuDataManagerImpl::GetInstance()->PostCreateThreads();
+ 
+-  if (MediaKeysListenerManager::IsMediaKeysListenerManagerEnabled()) {
+-    media_keys_listener_manager_ =
+-        std::make_unique<MediaKeysListenerManagerImpl>();
+-  }
+-
+ #if BUILDFLAG(IS_MAC)
+   ThemeHelperMac::GetInstance();
+ #endif  // BUILDFLAG(IS_MAC)
+diff --git a/content/browser/browser_main_loop.h b/content/browser/browser_main_loop.h
+index 66d718d6747057a0980c47ab4a8585e54e04f057..bb062c74436de38d5720aa1b19b31fb638d5c75f 100644
+--- a/content/browser/browser_main_loop.h
++++ b/content/browser/browser_main_loop.h
+@@ -178,9 +178,8 @@ class CONTENT_EXPORT BrowserMainLoop {
+   MediaStreamManager* media_stream_manager() const {
+     return media_stream_manager_.get();
+   }
+-  MediaKeysListenerManagerImpl* media_keys_listener_manager() const {
+-    return media_keys_listener_manager_.get();
+-  }
++  // Created on first use.
++  MediaKeysListenerManagerImpl* media_keys_listener_manager();
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   // Only expose this on ChromeOS since it's only needed there. On Android this
+diff --git a/content/browser/media/media_keys_listener_manager_impl.cc b/content/browser/media/media_keys_listener_manager_impl.cc
+index dfe2bffe603c69da8bc5e5e61ea501deb0675c86..75a3fc7ce090292b4f900bb17b0b527c19a92f2a 100644
+--- a/content/browser/media/media_keys_listener_manager_impl.cc
++++ b/content/browser/media/media_keys_listener_manager_impl.cc
+@@ -38,8 +38,6 @@ MediaKeysListenerManager* MediaKeysListenerManager::GetInstance() {
+ }
+ 
+ MediaKeysListenerManagerImpl::MediaKeysListenerManagerImpl() {
+-  CHECK(!MediaKeysListenerManager::GetInstance(), base::NotFatalUntil::M160);
+-
+ #if USE_INSTANCED_SYSTEM_MEDIA_CONTROLS_FOR_WEB_APPS
+   // Create for Windows and macOS only.
+   web_app_system_media_controls_manager_ =
+diff --git a/content/browser/media/session/audio_focus_delegate_default.cc b/content/browser/media/session/audio_focus_delegate_default.cc
+index 2191aaf50c2cd7efa654f755a8fd462a0b312e10..38b12aa5f8ff82050b0906e96c3eda151dc42add 100644
+--- a/content/browser/media/session/audio_focus_delegate_default.cc
++++ b/content/browser/media/session/audio_focus_delegate_default.cc
+@@ -10,6 +10,7 @@
+ #include "build/build_config.h"
+ #include "content/browser/media/session/media_session_impl.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/media_keys_listener_manager.h"
+ #include "content/public/browser/media_session_service.h"
+ #include "media/base/media_switches.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -193,6 +194,10 @@ void AudioFocusDelegateDefault::EnsureServiceConnection() {
+ 
+   audio_focus_.reset();
+ 
++  // Media keys and the system media controls follow the active session. They
++  // have to listen before the first session becomes active.
++  MediaKeysListenerManager::GetInstance();
++
+   // Connect to the Media Session service and bind |audio_focus_| to it.
+   GetMediaSessionService().BindAudioFocusManager(
+       audio_focus_.BindNewPipeAndPassReceiver());
+diff --git a/content/browser/tracing/tracing_controller_impl.cc b/content/browser/tracing/tracing_controller_impl.cc
+index 2db4e4eae26dfc8db03889ffd8cd9df66f18ea90..39d6d2ff3a43251062801710a343c25d84417fd0 100644
+--- a/content/browser/tracing/tracing_controller_impl.cc
++++ b/content/browser/tracing/tracing_controller_impl.cc
+@@ -206,20 +206,18 @@ TracingControllerImpl* TracingControllerImpl::GetInstance() {
+ 
+ bool TracingControllerImpl::GetCategories(GetCategoriesDoneCallback callback) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-  ConnectToServiceIfNeeded();
+-  tracing::QueryTrackEventCategories(
+-      perfetto::Tracing::NewTrace(perfetto::BackendType::kCustomBackend),
+-      base::BindOnce(
+-          [](GetCategoriesDoneCallback callback,
+-             std::vector<perfetto::protos::gen::TrackEventCategory>
+-                 categories) {
+-            std::set<std::string> category_set;
+-            for (const auto& category : categories) {
+-              category_set.insert(category.name());
+-            }
+-            std::move(callback).Run(std::move(category_set));
+-          },
+-          std::move(callback)));
++  // The processes do not send their categories to the tracing service, they are
++  // the same everywhere.
++  const auto& registry = base::perfetto_track_event::internal::kCategoryRegistry;
++  std::set<std::string> category_set;
++  for (size_t i = 0; i < registry.category_count(); ++i) {
++    const perfetto::Category* category = registry.GetCategory(i);
++    if (!category->IsGroup()) {
++      category_set.insert(category->name);
++    }
++  }
++  GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(std::move(callback), std::move(category_set)));
+   return true;
+ }
+ 
+diff --git a/content/gpu/gpu_child_thread.cc b/content/gpu/gpu_child_thread.cc
+index 0fa8e1cd11c941790b1e0dbe40a9a3788fcf512d..61e8f1e7bd6bb4c2286f26b53dffe174d0975c2c 100644
+--- a/content/gpu/gpu_child_thread.cc
++++ b/content/gpu/gpu_child_thread.cc
+@@ -106,10 +106,6 @@ viz::VizMainImpl::ExternalDependencies CreateVizMainDependencies() {
+   deps.shutdown_event = process->GetShutDownEvent();
+   deps.io_thread_task_runner = process->io_task_runner();
+ 
+-  mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-  ChildThread::Get()->BindHostReceiver(factory.BindNewPipeAndPassReceiver());
+-  deps.ukm_recorder = ukm::MojoUkmRecorder::Create(*factory);
+-
+   // Provide a callback that binds the interface the WebNN service uses to
+   // broker operations through the browser process (see
+   // webnn::mojom::WebNNBrowserHost). It is invoked on demand when WebNN is
+diff --git a/content/renderer/accessibility/render_accessibility_impl.cc b/content/renderer/accessibility/render_accessibility_impl.cc
+index dc4de121bfb347889b146393aa56fd19d23713b7..625a6262ae878a2b1af12cd247f29de559ef807b 100644
+--- a/content/renderer/accessibility/render_accessibility_impl.cc
++++ b/content/renderer/accessibility/render_accessibility_impl.cc
+@@ -84,11 +84,6 @@ RenderAccessibilityImpl::RenderAccessibilityImpl(
+       render_frame_(render_frame),
+       ukm_timer_(std::make_unique<base::ElapsedTimer>()),
+       last_ukm_source_id_(ukm::kInvalidSourceId) {
+-  mojo::Remote<ukm::mojom::UkmRecorderFactory> factory;
+-  content::RenderThread::Get()->BindHostReceiver(
+-      factory.BindNewPipeAndPassReceiver());
+-  ukm_recorder_ = ukm::MojoUkmRecorder::Create(*factory);
+-
+ #if BUILDFLAG(IS_ANDROID)
+   // Password values are only passed through on Android.
+   render_frame_->GetWebView()
+diff --git a/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.cc b/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.cc
+index a029e50825b293e81889bc7586c86bfbc325fe8d..ae3f38ae33b816d84fa1c36ccf39a5145a976712 100644
+--- a/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.cc
++++ b/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.cc
+@@ -216,18 +216,6 @@ OnScreenKeyboardDisplayManagerInputPane::
+     OnScreenKeyboardDisplayManagerInputPane(HWND hwnd)
+     : hwnd_(hwnd),
+       main_task_runner_(base::SingleThreadTaskRunner::GetCurrentDefault()),
+-      background_task_runner_(base::ThreadPool::CreateCOMSTATaskRunner(
+-          {base::MayBlock(),
+-           // This TaskRunner runs tasks that wait for messages to be processed
+-           // on the main thread. During shutdown, the main thread stops
+-           // processing messages and as a result tasks on this TaskRunner may
+-           // hang. Use `CONTINUE_ON_SHUTDOWN` to let shutdown complete when
+-           // this happens (see crbug.com/40848571).
+-           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})),
+-      virtual_keyboard_input_pane_(
+-          base::MakeRefCounted<OnScreenKeyboardDisplayManagerInputPane::
+-                                   VirtualKeyboardInputPane>(
+-              main_task_runner_)),
+       is_keyboard_visible_(false) {
+   CHECK_GE(base::win::GetVersion(), base::win::Version::WIN10_RS1,
+            base::NotFatalUntil::M163);
+@@ -235,6 +223,22 @@ OnScreenKeyboardDisplayManagerInputPane::
+   // 300ms is the timer we chose after experimenting with users on windows touch
+   // devices.
+   debouncer_ = std::make_unique<VirtualKeyboardDebounceTimer>(300);
++}
++
++void OnScreenKeyboardDisplayManagerInputPane::EnsureBackgroundThread() {
++  if (background_task_runner_) {
++    return;
++  }
++  background_task_runner_ = base::ThreadPool::CreateCOMSTATaskRunner(
++      {base::MayBlock(),
++       // This TaskRunner runs tasks that wait for messages to be processed
++       // on the main thread. During shutdown, the main thread stops
++       // processing messages and as a result tasks on this TaskRunner may
++       // hang. Use `CONTINUE_ON_SHUTDOWN` to let shutdown complete when
++       // this happens (see crbug.com/40848571).
++       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN});
++  virtual_keyboard_input_pane_ =
++      base::MakeRefCounted<VirtualKeyboardInputPane>(main_task_runner_);
+ 
+   // We post the initiation of |virtual_keyboard_input_pane_| to the background
+   // thread first, and any other tasks posted to the background thread are
+@@ -281,6 +285,8 @@ void OnScreenKeyboardDisplayManagerInputPane::Run() {
+ 
+ bool OnScreenKeyboardDisplayManagerInputPane::DisplayVirtualKeyboard() {
+   CHECK(main_task_runner_->BelongsToCurrentThread(), base::NotFatalUntil::M163);
++  // Most windows are never touched, and the thread is only for the keyboard.
++  EnsureBackgroundThread();
+   last_vk_visibility_request_ = mojom::VirtualKeyboardVisibilityRequest::SHOW;
+   debouncer_->RequestRun(base::BindOnce(
+       &OnScreenKeyboardDisplayManagerInputPane::Run, base::Unretained(this)));
+@@ -289,6 +295,9 @@ bool OnScreenKeyboardDisplayManagerInputPane::DisplayVirtualKeyboard() {
+ 
+ void OnScreenKeyboardDisplayManagerInputPane::DismissVirtualKeyboard() {
+   CHECK(main_task_runner_->BelongsToCurrentThread(), base::NotFatalUntil::M163);
++  if (!background_task_runner_) {
++    return;  // It was never shown.
++  }
+   last_vk_visibility_request_ = mojom::VirtualKeyboardVisibilityRequest::HIDE;
+   debouncer_->RequestRun(base::BindOnce(
+       &OnScreenKeyboardDisplayManagerInputPane::Run, base::Unretained(this)));
+diff --git a/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.h b/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.h
+index 761953ccd6cf20212c72a6b298a7dab1015e6427..50538bed7a87c33e4c397d017142bd515abc97ef 100644
+--- a/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.h
++++ b/ui/base/ime/win/on_screen_keyboard_display_manager_input_pane.h
+@@ -63,6 +63,7 @@ class COMPONENT_EXPORT(UI_BASE_IME_WIN)
+ 
+   void NotifyObserversOnKeyboardShown(gfx::Rect rect);
+   void NotifyObserversOnKeyboardHidden();
++  void EnsureBackgroundThread();
+   // This executes when the debounce timer expires.
+   void Run();
+ 
+@@ -70,7 +71,8 @@ class COMPONENT_EXPORT(UI_BASE_IME_WIN)
+   const HWND hwnd_;
+   base::ObserverList<VirtualKeyboardControllerObserver, false> observers_;
+   const scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
+-  const scoped_refptr<base::SingleThreadTaskRunner> background_task_runner_;
++  // Created when the keyboard is first shown.
++  scoped_refptr<base::SingleThreadTaskRunner> background_task_runner_;
+   scoped_refptr<VirtualKeyboardInputPane> virtual_keyboard_input_pane_;
+   bool is_keyboard_visible_;
+   mojom::VirtualKeyboardVisibilityRequest last_vk_visibility_request_ =

@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: make start tables and buffers smaller
+
+Every process built tables and buffers at start for the sake of rare uses:
+
+- Blink's table of static strings is an open hash table of pointers, filled to at
+  most 7/8, without the cached hashes.
+- Trusted Types looks event handlers up in the event names instead of keeping its
+  own list; the table of text encodings reserves room when they are added.
+- The stack of running tasks of a task queue is a list instead of a 4 KB block.
+- Lock acquisition times are no longer recorded into a buffer per thread.
+- A page builds the colors of a mode when something is drawn with it.
+- The locale converter and the list of permission policies keep what is used.
+
+diff --git a/base/i18n/icu4c_tag_converter.cc b/base/i18n/icu4c_tag_converter.cc
+index 258c60aca438fd6f1eff69c248f127ad1b9201c3..cf23e3baa10b6d52e48570f71c4ad2264d4039e4 100644
+--- a/base/i18n/icu4c_tag_converter.cc
++++ b/base/i18n/icu4c_tag_converter.cc
+@@ -15,22 +15,7 @@
+ 
+ namespace base::i18n {
+ 
+-IcuLocaleConverter::IcuLocaleConverter() {
+-  static constexpr const char* kCanonicalLanguageTags[] = {
+-#define IMPL_LANGUAGECODE_TAG_NAME(tag, name) tag,
+-#include "base/i18n/internal/canonical_language_tags.inc"
+-#undef IMPL_LANGUAGECODE_TAG_NAME
+-  };
+-
+-  std::vector<std::pair<std::string, icu::Locale>> locales;
+-  locales.reserve(std::size(kCanonicalLanguageTags));
+-  for (const char* tag : kCanonicalLanguageTags) {
+-    UErrorCode status = U_ZERO_ERROR;
+-    locales.emplace_back(tag, icu::Locale::forLanguageTag(tag, status));
+-  }
+-
+-  cached_locales_ =
+-      base::flat_map<std::string, icu::Locale>(std::move(locales));
++IcuLocaleConverter::IcuLocaleConverter() {  // ICU converts a tag in microseconds, and few are ever asked for.
+ }
+ 
+ IcuLocaleConverter::~IcuLocaleConverter() = default;
+diff --git a/base/synchronization/lock_metrics_recorder.cc b/base/synchronization/lock_metrics_recorder.cc
+index 493c816747bce3e61db53ab3323769e8f19fe7ff..066ca1556bd927308ee337b9277ac3067b94aa49 100644
+--- a/base/synchronization/lock_metrics_recorder.cc
++++ b/base/synchronization/lock_metrics_recorder.cc
+@@ -240,27 +240,8 @@ void LockMetricsRecorder::ReportLockAcquisitionTimes() {
+ // without reentrancy risks.
+ // static
+ void LockMetricsRecorder::EnableRecordingOnCurrentThread(
+-    std::string_view histogram_suffix) {
+-  CHECK(!histogram_suffix.empty());
+-
+-  if (!base::FeatureList::IsEnabled(
+-          base::features::kRecordLockAcquisitionTime)) {
+-    return;
+-  }
+-
+-  std::vector<std::string>& allowed = GetAllowedThreads();
+-  if (std::ranges::find(allowed, histogram_suffix) == allowed.end()) {
+-    return;
+-  }
+-
+-  static base::NoDestructor<base::ThreadLocalOwnedPointer<LockMetricsRecorder>>
+-      tls_slot;
+-  g_tls_slot.store(tls_slot.get(), std::memory_order_release);
+-
+-  if (!tls_slot->Get()) {
+-    tls_slot->Set(std::make_unique<LockMetricsRecorder>(
+-        base::PassKey<LockMetricsRecorder>(), histogram_suffix));
+-  }
++    std::string_view histogram_suffix) {  // The histogram is never uploaded. Without a recorder in the TLS slot, locks
++  // are not timed.
+ }
+ 
+ LockMetricsRecorder::LockMetricsRecorder(PassKey,
+diff --git a/base/task/sequence_manager/sequence_manager_impl.h b/base/task/sequence_manager/sequence_manager_impl.h
+index 19506c284286ea3723ccc478c9cfb67774b13292..dc388fd8e55efd73b30a85812d06c90b6910ec21 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.h
++++ b/base/task/sequence_manager/sequence_manager_impl.h
+@@ -7,7 +7,7 @@
+ 
+ #include <array>
+ #include <atomic>
+-#include <deque>
++#include <list>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -351,12 +351,13 @@ class BASE_EXPORT SequenceManagerImpl
+     bool task_was_run_on_quiescence_monitored_queue = false;
+     bool nesting_observer_registered_ = false;
+ 
+-    // Use std::deque() so that references returned by SelectNextTask() remain
++    // Use std::list() so that references returned by SelectNextTask() remain
+     // valid until the matching call to DidRunTask(), even when nested RunLoops
+     // cause tasks to be pushed on the stack in-between. This is needed because
+     // references are kept in local variables by calling code between
+-    // SelectNextTask()/DidRunTask().
+-    std::deque<ExecutingTask> task_execution_stack;
++    // SelectNextTask()/DidRunTask(). A deque would hold a 4 KiB block for what
++    // is one task most of the time.
++    std::list<ExecutingTask> task_execution_stack;
+ 
+     raw_ptr<Observer> observer = nullptr;  // NOT OWNED
+ 
+diff --git a/services/network/build/scripts/templates/permissions_policy_features_generated.cc.tmpl b/services/network/build/scripts/templates/permissions_policy_features_generated.cc.tmpl
+index 1cb2537da667d601f4a1276e41e45579b2cbb766..6819ed8d5e5939b2a423b4dc041aed5ec64092e2 100644
+--- a/services/network/build/scripts/templates/permissions_policy_features_generated.cc.tmpl
++++ b/services/network/build/scripts/templates/permissions_policy_features_generated.cc.tmpl
+@@ -43,7 +43,7 @@ void UpdatePermissionsPolicyFeatureListFlagDefaults(PermissionsPolicyFeatureList
+ 
+ // The base list with no flags or special cases.
+ PermissionsPolicyFeatureList GetBasePermissionsPolicyFeatureList() {
+-  static const base::NoDestructor<PermissionsPolicyFeatureList> feature_list({
++  return PermissionsPolicyFeatureList({
+       {%- for feature in features %}
+         {
+           network::mojom::PermissionsPolicyFeature::k{{feature.name}},
+@@ -51,7 +51,6 @@ PermissionsPolicyFeatureList GetBasePermissionsPolicyFeatureList() {
+         },
+       {%- endfor %}
+     });
+-  return *feature_list;
+ }
+ 
+ // Defaults with "unload" using EnabledForNone.
+diff --git a/third_party/blink/renderer/core/html/parser/html_parser_idioms.cc b/third_party/blink/renderer/core/html/parser/html_parser_idioms.cc
+index fd2d0e25b10828168af7dafb34ec8045c72dba7e..e73f34154bb975a7f24ed37b20c1ab39c6546b56 100644
+--- a/third_party/blink/renderer/core/html/parser/html_parser_idioms.cc
++++ b/third_party/blink/renderer/core/html/parser/html_parser_idioms.cc
+@@ -439,19 +439,20 @@ inline StringImpl* FindStringIfStatic(base::span<const CharType> characters) {
+   // strings, and we have Equal() below.
+   uint32_t hash = HashString24(bytes);
+   const StaticStringsTable& table = StringImpl::AllStaticStrings();
+-  DCHECK(!table.empty());
++  DCHECK(table.size());
+ 
+-  StaticStringsTable::const_iterator it = table.find(hash);
+-  if (it == table.end())
++  StringImpl* string = table.Find(hash);
++  if (!string) {
+     return nullptr;
++  }
+   // It's possible to have hash collisions between arbitrary strings and known
+   // identifiers (e.g. "bvvfg" collides with "script"). However ASSERTs in
+   // StringImpl::createStatic guard against there ever being collisions between
+   // static strings.
+-  if (!Equal(it->value, characters)) {
++  if (!Equal(string, characters)) {
+     return nullptr;
+   }
+-  return it->value;
++  return string;
+ }
+ 
+ String AttemptStaticStringCreation(base::span<const LChar> characters) {
+diff --git a/third_party/blink/renderer/core/page/page.cc b/third_party/blink/renderer/core/page/page.cc
+index 361c5a38e8d4c6bef09a8b65aa9267938bdfc7b9..37169726d93294c9c9da4e79bd14ae524f3c1a67 100644
+--- a/third_party/blink/renderer/core/page/page.cc
++++ b/third_party/blink/renderer/core/page/page.cc
+@@ -619,41 +619,18 @@ void Page::DisableEmulatedForcedColors() {
+ }
+ 
+ bool Page::UpdateColorProviders(
+-    const ColorProviderColorMaps& color_provider_colors) {
+-  // Color maps should not be empty as they are needed to create the color
++    const ColorProviderColorMaps& color_provider_colors) {  // Color maps should not be empty as they are needed to create the color
+   // providers.
+   CHECK(!color_provider_colors.IsEmpty());
+-
+-  bool did_color_provider_update = false;
+-  if (!ui::IsRendererColorMappingEquivalent(
+-          light_color_provider_.get(),
+-          color_provider_colors.light_colors_map)) {
+-    light_color_provider_ = ui::CreateColorProviderFromRendererColorMap(
+-        color_provider_colors.light_colors_map);
+-    did_color_provider_update = true;
+-  }
+-  if (!ui::IsRendererColorMappingEquivalent(
+-          dark_color_provider_.get(), color_provider_colors.dark_colors_map)) {
+-    dark_color_provider_ = ui::CreateColorProviderFromRendererColorMap(
+-        color_provider_colors.dark_colors_map);
+-    did_color_provider_update = true;
+-  }
+-  if (!ui::IsRendererColorMappingEquivalent(
+-          forced_colors_color_provider_.get(),
+-          color_provider_colors.forced_colors_map)) {
+-    forced_colors_color_provider_ =
+-        WebTestSupport::IsRunningWebTest()
+-            ? ui::CreateEmulatedForcedColorsColorProviderForTest()
+-            : ui::CreateColorProviderFromRendererColorMap(
+-                  color_provider_colors.forced_colors_map);
+-    did_color_provider_update = true;
+-  }
+-
+-  if (did_color_provider_update) {
+-    SetColorProviderColorMaps(color_provider_colors);
++  if (color_provider_colors == color_provider_colors_) {
++    return false;
+   }
+-
+-  return did_color_provider_update;
++  SetColorProviderColorMaps(color_provider_colors);
++  // GetColorProviderForPainting() builds them again when they are needed.
++  light_color_provider_.reset();
++  dark_color_provider_.reset();
++  forced_colors_color_provider_.reset();
++  return true;
+ }
+ 
+ void Page::UpdateColorProvidersForTest() {
+@@ -667,22 +644,25 @@ void Page::UpdateColorProvidersForTest() {
+ 
+ const ui::ColorProvider* Page::GetColorProviderForPainting(
+     mojom::blink::ColorScheme color_scheme,
+-    bool in_forced_colors) const {
+-  // All providers should be initialized and non-null before this function is
+-  // called.
+-  CHECK(light_color_provider_);
+-  CHECK(dark_color_provider_);
+-  CHECK(forced_colors_color_provider_);
+-  if (in_forced_colors) {
+-    if (emulated_forced_colors_provider_) {
+-      return emulated_forced_colors_provider_.get();
+-    }
+-    return forced_colors_color_provider_.get();
++    bool in_forced_colors) const {  if (in_forced_colors && emulated_forced_colors_provider_) {
++    return emulated_forced_colors_provider_.get();
++  }
++  const bool dark = color_scheme == mojom::blink::ColorScheme::kDark;
++  // Most pages draw with one of the three, and most SVG images with none.
++  std::unique_ptr<ui::ColorProvider>& provider =
++      const_cast<Page*>(this)->*(in_forced_colors ? &Page::forced_colors_color_provider_
++                                 : dark           ? &Page::dark_color_provider_
++                                                  : &Page::light_color_provider_);
++  if (!provider) {
++    provider =
++        in_forced_colors && WebTestSupport::IsRunningWebTest()
++            ? ui::CreateEmulatedForcedColorsColorProviderForTest()
++            : ui::CreateColorProviderFromRendererColorMap(
++                  in_forced_colors ? color_provider_colors_.forced_colors_map
++                  : dark           ? color_provider_colors_.dark_colors_map
++                                   : color_provider_colors_.light_colors_map);
+   }
+-
+-  return color_scheme == mojom::blink::ColorScheme::kDark
+-             ? dark_color_provider_.get()
+-             : light_color_provider_.get();
++  return provider.get();
+ }
+ 
+ void Page::InitialStyleChanged() {
+diff --git a/third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.cc b/third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.cc
+index 12d326944d6c79f781087b5cf682b05709aac445..917d5c26f10e48a6d5fdbbba2552d74a98404c9b 100644
+--- a/third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.cc
++++ b/third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.cc
+@@ -76,19 +76,8 @@ AttributeTypeVector BuildAttributeVector() {
+                     {svg_names::kScriptTag, xlink_names::kHrefAttr,
+                      SpecificTrustedType::kScriptURL}};
+ 
+-  // All event handler content attributes map to kScript on any element.
+-  // Most are derived at runtime from event_type_names::GetNames() to avoid
+-  // duplicating their strings in .rodata; the remaining few are expanded from
+-  // EXTRA_EVENT_HANDLER_LIST.
+-#define COUNT_EVENT_HANDLER(name) +1
+-  constexpr wtf_size_t kExtraEventHandlerCount =
+-      0 EXTRA_EVENT_HANDLER_LIST(COUNT_EVENT_HANDLER);
+-#undef COUNT_EVENT_HANDLER
+-
+   AttributeTypeVector table;
+-  table.ReserveInitialCapacity(std::size(kTypeTable) +
+-                               event_type_names::kNamesCount +
+-                               kExtraEventHandlerCount);
++  table.ReserveInitialCapacity(std::size(kTypeTable));
+   for (const auto& entry : kTypeTable) {
+     // Attribute comparisons are case-insensitive, for both element and
+     // attribute name. We rely on the fact that they're stored as lowercase.
+@@ -97,21 +86,30 @@ AttributeTypeVector BuildAttributeVector() {
+     table.push_back(
+         AttributeTypeEntry{entry.element, entry.attribute, entry.type});
+   }
++  return table;
++}
+ 
+-  const QualifiedName any_element(g_null_atom, g_star_atom, g_null_atom);
+-  auto add_event_handler = [&](const AtomicString& name) {
+-    DCHECK(name.ContainsNoAsciiUpper());
+-    table.push_back(AttributeTypeEntry{any_element, QualifiedName(name),
+-                                       SpecificTrustedType::kScript});
+-  };
++// All event handler content attributes map to kScript on any element. Most are
++// "on" and an event name, the remaining few are in EXTRA_EVENT_HANDLER_LIST.
++// Attribute names are stored as lowercase.
++bool IsEventHandlerName(const AtomicString& attribute) {
++  if (!attribute.StartsWithIgnoringAsciiCase("on") || !attribute.ContainsNoAsciiUpper()) {
++    return false;
++  }
++  const StringView type(attribute, 2);
+   for (const AtomicString& event_type : event_type_names::GetNames()) {
+-    add_event_handler(
+-        AtomicString(StrCat({"on", event_type.GetString().ToAsciiLower()})));
++    if (event_type.length() == type.length() &&
++        EqualIgnoringAsciiCase(event_type, type)) {
++      return true;
++    }
+   }
+-#define ADD_EVENT_HANDLER(name) add_event_handler(AtomicString(#name));
+-  EXTRA_EVENT_HANDLER_LIST(ADD_EVENT_HANDLER)
+-#undef ADD_EVENT_HANDLER
+-  return table;
++#define COMPARE_EVENT_HANDLER(name) \
++  if (attribute == #name) {         \
++    return true;                    \
++  }
++  EXTRA_EVENT_HANDLER_LIST(COMPARE_EVENT_HANDLER)
++#undef COMPARE_EVENT_HANDLER
++  return false;
+ }
+ 
+ const AttributeTypeVector& GetAttributeTypeVector() {
+@@ -158,22 +156,6 @@ const AttributeTypeVector& GetPropertyTypeVector() {
+   return *property_table_;
+ }
+ 
+-// Find an entry matching `attribute` on any element in an AttributeTypeVector.
+-// Assumes that argument normalization has already happened.
+-SpecificTrustedType FindUnboundAttributeInAttributeTypeVector(
+-    const AttributeTypeVector& attribute_type_vector,
+-    const AtomicString& attribute) {
+-  for (const auto& entry : attribute_type_vector) {
+-    bool entry_matches = entry.attribute.LocalName() == attribute &&
+-                         entry.attribute.NamespaceURI() == g_null_atom &&
+-                         entry.element == g_star_atom;
+-    if (entry_matches) {
+-      return entry.type;
+-    }
+-  }
+-  return SpecificTrustedType::kNone;
+-}
+-
+ // Find a matching entry in an AttributeTypeVector. Assumes that argument
+ // normalization has already happened.
+ SpecificTrustedType FindEntryInAttributeTypeVector(
+@@ -205,6 +187,11 @@ SpecificTrustedType FindEntryInAttributeTypeVector(
+       return entry.type;
+     }
+   }
++  if (&attribute_type_vector == &GetAttributeTypeVector() &&
++      matches_star_atom && attribute_namespace.IsNull() &&
++      IsEventHandlerName(attribute)) {
++    return SpecificTrustedType::kScript;
++  }
+   return SpecificTrustedType::kNone;
+ }
+ 
+@@ -466,7 +453,20 @@ ScriptObject TrustedTypePolicyFactory::getTypeMapping(ScriptState* script_state,
+ 
+   v8::HandleScope handle_scope(isolate);
+   v8::Local<v8::Object> top = v8::Object::New(isolate);
+-  PopulateTypeMapping(script_state, top, GetAttributeTypeVector(),
++  AttributeTypeVector attributes = GetAttributeTypeVector();
++  const QualifiedName any_element(g_null_atom, g_star_atom, g_null_atom);
++  auto add_event_handler = [&](const AtomicString& name) {
++    attributes.push_back(AttributeTypeEntry{any_element, QualifiedName(name),
++                                            SpecificTrustedType::kScript});
++  };
++  for (const AtomicString& event_type : event_type_names::GetNames()) {
++    add_event_handler(
++        AtomicString(StrCat({"on", event_type.GetString().ToAsciiLower()})));
++  }
++#define ADD_EVENT_HANDLER(name) add_event_handler(AtomicString(#name));
++  EXTRA_EVENT_HANDLER_LIST(ADD_EVENT_HANDLER)
++#undef ADD_EVENT_HANDLER
++  PopulateTypeMapping(script_state, top, attributes,
+                       V8String(isolate, "attributes"));
+   PopulateTypeMapping(script_state, top, GetPropertyTypeVector(),
+                       V8String(isolate, "properties"));
+@@ -506,21 +506,9 @@ void TrustedTypePolicyFactory::EagerlyInitializeOnMainThread() {
+   GetPropertyTypeVector();
+ }
+ 
+-inline bool FindEventHandlerAttributeInTable(
+-    const AtomicString& attributeName) {
+-  return SpecificTrustedType::kScript ==
+-         FindUnboundAttributeInAttributeTypeVector(GetAttributeTypeVector(),
+-                                                   attributeName);
+-}
+-
+ bool TrustedTypePolicyFactory::IsEventHandlerAttributeName(
+     const AtomicString& attributeName) {
+-  // Check that the "on" prefix indeed filters out only non-event handlers.
+-  DCHECK(!FindEventHandlerAttributeInTable(attributeName) ||
+-         attributeName.StartsWithIgnoringAsciiCase("on"));
+-
+-  return attributeName.StartsWithIgnoringAsciiCase("on") &&
+-         FindEventHandlerAttributeInTable(attributeName);
++  return IsEventHandlerName(attributeName);
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/wtf/text/string_impl.cc b/third_party/blink/renderer/platform/wtf/text/string_impl.cc
+index f42b4168ecab1797a4608c6917ad8188a7347643..7ecaa92e18035e0afdd8f0e8df54d0914a3a58df 100644
+--- a/third_party/blink/renderer/platform/wtf/text/string_impl.cc
++++ b/third_party/blink/renderer/platform/wtf/text/string_impl.cc
+@@ -253,6 +253,54 @@ scoped_refptr<StringImpl> StringImpl::CreateUninitialized(
+   return base::AdoptRef(string);
+ }
+ 
++StringImpl* StaticStringsTable::Find(uint32_t hash) const {
++  if (slots_.empty()) {
++    return nullptr;
++  }
++  const wtf_size_t mask = slots_.size() - 1;
++  for (wtf_size_t i = hash & mask; StringImpl* string = slots_[i];
++       i = (i + 1) & mask) {
++    if (string->ExistingHash() == hash) {
++      return string;
++    }
++  }
++  return nullptr;
++}
++
++void StaticStringsTable::Place(StringImpl* string) {
++  const wtf_size_t mask = slots_.size() - 1;
++  wtf_size_t i = string->ExistingHash() & mask;
++  while (slots_[i]) {
++    i = (i + 1) & mask;
++  }
++  slots_[i] = string;
++}
++
++void StaticStringsTable::Insert(StringImpl* string) {
++  ReserveCapacityForSize(size_ + 1);
++  Place(string);
++  ++size_;
++}
++
++void StaticStringsTable::ReserveCapacityForSize(wtf_size_t size) {
++  wtf_size_t capacity = slots_.empty() ? 256 : slots_.size();
++  while (size > capacity / 8 * 7) {
++    capacity *= 2;
++  }
++  if (capacity == slots_.size()) {
++    return;
++  }
++  Vector<StringImpl*> old;
++  old.swap(slots_);
++  slots_.ReserveInitialCapacity(capacity);
++  slots_.resize(capacity);
++  for (StringImpl* string : old) {
++    if (string) {
++      Place(string);
++    }
++  }
++}
++
+ static StaticStringsTable& StaticStrings() {
+   static base::NoDestructor<StaticStringsTable> static_strings;
+   return *static_strings;
+@@ -296,11 +344,10 @@ StringImpl* StringImpl::CreateStatic(base::span<const char> string) {
+ 
+   uint32_t hash = HashString24(base::as_bytes(string));
+ 
+-  StaticStringsTable::const_iterator it = StaticStrings().find(hash);
+-  if (it != StaticStrings().end()) {
+-    DCHECK_EQ(base::as_string_view(it->value->Span8()),
++  if (StringImpl* known = StaticStrings().Find(hash)) {
++    DCHECK_EQ(base::as_string_view(known->Span8()),
+               base::as_string_view(string));
+-    return it->value;
++    return known;
+   }
+   const size_type narrowed_length = static_cast<size_type>(string.size());
+ 
+@@ -322,7 +369,7 @@ StringImpl* StringImpl::CreateStatic(base::span<const char> string) {
+       std::max(highest_static_string_length_, narrowed_length);
+   String added = AtomicStringTable::Instance().AddStaticLiteral(impl);
+   DCHECK(added.Impl()->IsStatic());
+-  StaticStrings().insert(hash, added.Impl());
++  StaticStrings().Insert(added.Impl());
+   WTF_ANNOTATE_BENIGN_RACE(added.Impl(),
+                            "Benign race on the reference counter of a static "
+                            "string created by StringImpl::createStatic");
+@@ -343,11 +390,10 @@ StringImpl* StringImpl::CreateStatic(const StringImpl* static_impl) {
+ 
+   uint32_t hash = static_impl->ExistingHash();
+ 
+-  StaticStringsTable::const_iterator it = StaticStrings().find(hash);
+-  if (it != StaticStrings().end()) {
+-    DCHECK_EQ(base::as_string_view(it->value->Span8()),
++  if (StringImpl* known = StaticStrings().Find(hash)) {
++    DCHECK_EQ(base::as_string_view(known->Span8()),
+               base::as_string_view(static_impl->Span8()));
+-    return it->value;
++    return known;
+   }
+ 
+   StringImpl* impl = const_cast<StringImpl*>(static_impl);
+@@ -360,7 +406,7 @@ StringImpl* StringImpl::CreateStatic(const StringImpl* static_impl) {
+       std::max(highest_static_string_length_, impl->length());
+   String added = AtomicStringTable::Instance().AddStaticLiteral(impl);
+   DCHECK(added.Impl()->IsStatic());
+-  StaticStrings().insert(hash, added.Impl());
++  StaticStrings().Insert(added.Impl());
+   return added.Impl();
+ }
+ 
+diff --git a/third_party/blink/renderer/platform/wtf/text/string_impl.h b/third_party/blink/renderer/platform/wtf/text/string_impl.h
+index fa243f260ba809a9211d1e817a8713ddf39b5dcb..6d29319fdff2f8559e9e9dff12c0977d45b628f1 100644
+--- a/third_party/blink/renderer/platform/wtf/text/string_impl.h
++++ b/third_party/blink/renderer/platform/wtf/text/string_impl.h
+@@ -76,7 +76,30 @@ enum StripBehavior { kStripExtraWhiteSpace, kDoNotStripWhiteSpace };
+ 
+ using CharacterMatchFunctionPtr = bool (*)(UChar);
+ using IsWhiteSpaceFunctionPtr = bool (*)(UChar);
+-using StaticStringsTable = HashMap<uint32_t, StringImpl*, AlreadyHashedTraits>;
++
++// The static strings by hash. Only the main thread adds, during start, and
++// nothing is removed.
++class WTF_EXPORT StaticStringsTable {
++  USING_FAST_MALLOC(StaticStringsTable);
++
++ public:
++  StaticStringsTable() = default;
++  StaticStringsTable(const StaticStringsTable&) = delete;
++  StaticStringsTable& operator=(const StaticStringsTable&) = delete;
++
++  // Null when there is no string with this hash.
++  StringImpl* Find(uint32_t hash) const;
++  void Insert(StringImpl* string);
++  void ReserveCapacityForSize(wtf_size_t size);
++  wtf_size_t size() const { return size_; }
++
++ private:
++  void Place(StringImpl* string);
++
++  // The size is a power of two, with at least one free slot in eight.
++  Vector<StringImpl*> slots_;
++  wtf_size_t size_ = 0;
++};
+ 
+ // You can find documentation about this class in this doc:
+ // https://chromium.googlesource.com/chromium/src/+/HEAD/third_party/blink/renderer/platform/wtf/text/README.md
+diff --git a/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc b/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
+index b6bbfd59041f0c206ff9242c738ca0ba3bc6b60a..2b8f25233599ec411eea7bb109e7a608e31c024e 100644
+--- a/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
++++ b/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
+@@ -161,14 +161,6 @@ static void BuildBaseTextCodecMaps() {
+ 
+   g_text_codec_map = new TextCodecMap;
+   g_text_encoding_name_map = new TextEncodingNameMap;
+-  // Set initial capacities of these maps in order to avoid re-hashing.
+-  // As of 2025, we register 42 codecs and 228 encoding names with the
+-  // bundled ICU.
+-  constexpr wtf_size_t kInitialCodecMapCapacity = 42;
+-  constexpr wtf_size_t kInitialEncodingMapCapacity = 228;
+-  g_text_codec_map->ReserveCapacityForSize(kInitialCodecMapCapacity);
+-  g_text_encoding_name_map->ReserveCapacityForSize(kInitialEncodingMapCapacity);
+-
+   TextCodecLatin1::RegisterEncodingNames(AddToTextEncodingNameMap);
+   TextCodecLatin1::RegisterCodecs(AddToTextCodecMap);
+ 
+@@ -183,6 +175,10 @@ static void BuildBaseTextCodecMaps() {
+ }
+ 
+ static void ExtendTextCodecMaps() {
++  // Reserve room for these maps in order to avoid re-hashing. As of 2025, we
++  // register 42 codecs and 228 encoding names with the bundled ICU.
++  g_text_codec_map->ReserveCapacityForSize(42);
++  g_text_encoding_name_map->ReserveCapacityForSize(228);
+   TextCodecReplacement::RegisterEncodingNames(AddToTextEncodingNameMap);
+   TextCodecReplacement::RegisterCodecs(AddToTextCodecMap);
+ 

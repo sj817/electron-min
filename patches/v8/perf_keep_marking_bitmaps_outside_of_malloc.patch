@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 03:00:00 +0000
+Subject: perf: keep marking bitmaps outside of malloc
+
+Every 256 KB page had 8 KB of mark bits inside of its malloc'd metadata, which
+are all zero except during a major GC. They now are on pages of a pool of their
+own, which are discarded when the bits are cleared, and the metadata has a
+pointer to them. The write barrier loads that pointer while marking.
+
+Cost: a system call per page and GC, on the sweeper threads.
+
+diff --git a/BUILD.gn b/BUILD.gn
+index cd67b24ff217777c49aee6670d2c3cc6b2adfc4b..22de05a52d5a14763f78015c32b15ceced952459 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -4752,6 +4752,7 @@ v8_header_set("v8_internal_headers") {
+     "src/heap/mark-compact.h",
+     "src/heap/marking-barrier-inl.h",
+     "src/heap/marking-barrier.h",
++    "src/heap/marking-bitmap-pool.h",
+     "src/heap/marking-inl.h",
+     "src/heap/marking-progress-tracker.h",
+     "src/heap/marking-state-inl.h",
+@@ -6680,6 +6681,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     "src/heap/main-allocator.cc",
+     "src/heap/mark-compact.cc",
+     "src/heap/marking-barrier.cc",
++    "src/heap/marking-bitmap-pool.cc",
+     "src/heap/marking-worklist.cc",
+     "src/heap/marking.cc",
+     "src/heap/idle-heap-packer.cc",
+diff --git a/src/builtins/builtins-internal-gen.cc b/src/builtins/builtins-internal-gen.cc
+index 94e8355f18beb39066c79b93e48deb5231e7c736..572713e85804036acca9bd875f57a9ac530f914d 100644
+--- a/src/builtins/builtins-internal-gen.cc
++++ b/src/builtins/builtins-internal-gen.cc
+@@ -645,7 +645,7 @@ class WriteBarrierCodeStubAssembler : public CodeStubAssembler {
+                                       IntPtrConstant(BasePage::FlagsOffset()))),
+                              BasePage::IsReadOnlyPageField::kMask));
+     TNode<IntPtrT> bitmap =
+-        IntPtrAdd(page, IntPtrConstant(MutablePage::MarkingBitmapOffset()));
++        Load<IntPtrT>(page, IntPtrConstant(MutablePage::MarkingBitmapOffset()));
+ 
+     {
+       // Temp variable to calculate cell offset in bitmap.
+diff --git a/src/heap/idle-heap-reducer.cc b/src/heap/idle-heap-reducer.cc
+index fb6d4ce4ddb808356b7987dbcf15caad71d2130f..591356b2cf32e319371e378039eb66363372b611 100644
+--- a/src/heap/idle-heap-reducer.cc
++++ b/src/heap/idle-heap-reducer.cc
+@@ -532,7 +532,6 @@ bool IdleHeapReducer::DiscardCode(size_t min_bytes, Statistics* statistics) {
+ 
+ void IdleHeapReducer::ReleaseGarbageCollectorMemory() {
+   ReleaseFreeNewSpaceMemory();
+-  ReleaseMarkingBitmaps();
+   if (MemoryPool* pool = IsolateGroup::current()->memory_pool()) {
+     pool->ReleaseImmediately(heap_->isolate());
+   }
+@@ -565,27 +564,6 @@ void IdleHeapReducer::ReleaseFreeNewSpaceMemory() {
+   }
+ }
+ 
+-// Every page has 8 KB of mark bits outside of the heap, which only matter while
+-// marking.
+-void IdleHeapReducer::ReleaseMarkingBitmaps() {
+-  PagedSpaceIterator spaces(heap_);
+-  for (PagedSpace* space = spaces.Next(); space != nullptr;
+-       space = spaces.Next()) {
+-    for (NormalPage* page : *space) {
+-      MarkingBitmap* bitmap = page->marking_bitmap();
+-      // The content of discarded memory is either unchanged or zero, so this
+-      // must not touch bitmaps that are in use.
+-      if (!bitmap->IsClean()) continue;
+-      const Address start = reinterpret_cast<Address>(bitmap);
+-      if (auto area = Sweeper::ComputeDiscardMemoryArea(
+-              start, start + MarkingBitmap::kSize)) {
+-        CHECK(GetPlatformPageAllocator()->DiscardSystemPages(
+-            reinterpret_cast<void*>(area->begin()), area->size()));
+-      }
+-    }
+-  }
+-}
+-
+ void IdleHeapReducer::PackWasmMemories() {
+ #if V8_ENABLE_WEBASSEMBLY && V8_LAZY_MEMORY_COMMIT_SUPPORTED
+   if (!v8_flags.wasm_idle_packing) return;
+diff --git a/src/heap/idle-heap-reducer.h b/src/heap/idle-heap-reducer.h
+index 99981c7b94b4f453d8fe61af4341c158dfe64f41..f9c7f647af11dc06693ffa89f903e3f9b3cbacdc 100644
+--- a/src/heap/idle-heap-reducer.h
++++ b/src/heap/idle-heap-reducer.h
+@@ -81,7 +81,6 @@ class IdleHeapReducer final {
+   // What a GC leaves behind outside of the old generation.
+   void ReleaseGarbageCollectorMemory();
+   void ReleaseFreeNewSpaceMemory();
+-  void ReleaseMarkingBitmaps();
+   // --wasm-idle-packing. Memories that are used again are packed again after
+   // they were left alone for one interval, whether or not there was a GC.
+   void PackWasmMemories();
+diff --git a/src/heap/mark-compact.cc b/src/heap/mark-compact.cc
+index d3b35602562a1166d3273237adc7ce97f7a80b14..32f704a386c1f633f479c80c983393d84bb4634a 100644
+--- a/src/heap/mark-compact.cc
++++ b/src/heap/mark-compact.cc
+@@ -6069,8 +6069,7 @@ void MarkCompactCollector::SweepLargeSpace(LargeObjectSpace* space) {
+       heap_->memory_allocator()->Free(free_mode, current);
+       continue;
+     }
+-    MarkBit::From(heap_->isolate(), object).Clear();
+-    current->SetLiveBytes(0);
++    current->ClearLiveness();
+     current->marking_progress_tracker().ResetIfEnabled();
+     surviving_object_size += object->SafeSize().value();
+   }
+diff --git a/src/heap/marking-bitmap-pool.cc b/src/heap/marking-bitmap-pool.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec605d2eeef48e5e4aab2c02a1a509fa9e1761d0
+--- /dev/null
++++ b/src/heap/marking-bitmap-pool.cc
+@@ -0,0 +1,78 @@
++// Copyright 2026 Anthropic, PBC. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/heap/marking-bitmap-pool.h"
++
++#include <vector>
++
++#include "include/v8-platform.h"
++#include "src/base/lazy-instance.h"
++#include "src/base/platform/mutex.h"
++#include "src/heap/marking-inl.h"
++#include "src/init/v8.h"
++#include "src/utils/allocation.h"
++
++namespace v8::internal {
++
++namespace {
++
++// Memory is reserved for the bitmaps of 16 MB of heap at a time, and kept: the
++// address space is all that an unused bitmap costs.
++constexpr size_t kBlockSize = 64 * MarkingBitmap::kSize;
++
++struct FreeBitmaps {
++  base::Mutex mutex;
++  // All of them are clear.
++  std::vector<MarkingBitmap*> bitmaps;
++};
++
++DEFINE_LAZY_LEAKY_OBJECT_GETTER(FreeBitmaps, GetFreeBitmaps)
++
++}  // namespace
++
++// static
++MarkingBitmap* MarkingBitmapPool::Allocate() {
++  FreeBitmaps& free = *GetFreeBitmaps();
++  base::MutexGuard guard(&free.mutex);
++  if (free.bitmaps.empty()) {
++    v8::PageAllocator* const allocator = GetPlatformPageAllocator();
++    const size_t alignment = allocator->AllocatePageSize();
++    const size_t size = RoundUp(kBlockSize, alignment);
++    uint8_t* const block = static_cast<uint8_t*>(
++        AllocatePages(allocator, size, alignment, PageAllocator::kReadWrite));
++    if (block == nullptr) {
++      V8::FatalProcessOutOfMemory(nullptr, "MarkingBitmapPool::Allocate");
++    }
++    free.bitmaps.reserve(free.bitmaps.capacity() + size / MarkingBitmap::kSize);
++    // The first one is used first.
++    for (size_t offset = size; offset != 0; offset -= MarkingBitmap::kSize) {
++      free.bitmaps.push_back(reinterpret_cast<MarkingBitmap*>(
++          block + offset - MarkingBitmap::kSize));
++    }
++  }
++  MarkingBitmap* const bitmap = free.bitmaps.back();
++  free.bitmaps.pop_back();
++  return bitmap;
++}
++
++// static
++void MarkingBitmapPool::Free(MarkingBitmap* bitmap) {
++  Clear(bitmap);
++  FreeBitmaps& free = *GetFreeBitmaps();
++  base::MutexGuard guard(&free.mutex);
++  free.bitmaps.push_back(bitmap);
++}
++
++// static
++void MarkingBitmapPool::Clear(MarkingBitmap* bitmap) {
++  bitmap->Clear<AccessMode::NON_ATOMIC>();
++  // What is discarded is either unchanged or zero when it is used again, which
++  // is the same here. It stays accessible, so a late reader does no harm.
++  v8::PageAllocator* const allocator = GetPlatformPageAllocator();
++  if (IsAligned(MarkingBitmap::kSize, allocator->CommitPageSize())) {
++    CHECK(allocator->DiscardSystemPages(bitmap, MarkingBitmap::kSize));
++  }
++}
++
++}  // namespace v8::internal
+diff --git a/src/heap/marking-bitmap-pool.h b/src/heap/marking-bitmap-pool.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4707cbb192629cdc223a2e527c27e2f047abf62c
+--- /dev/null
++++ b/src/heap/marking-bitmap-pool.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 Anthropic, PBC. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_HEAP_MARKING_BITMAP_POOL_H_
++#define V8_HEAP_MARKING_BITMAP_POOL_H_
++
++#include "src/common/globals.h"
++
++namespace v8::internal {
++
++class MarkingBitmap;
++
++// Memory for the mark bits of pages, for all isolates of the process. A page
++// has 8 KB of them, which are all zero except from when an object on it is
++// marked until it is swept. So they are kept on system pages of their own, and
++// these are given back whenever the bits are cleared.
++class MarkingBitmapPool final : public AllStatic {
++ public:
++  // Returns a bitmap that is clear, without touching it.
++  static MarkingBitmap* Allocate();
++  // Takes a bitmap in any state.
++  static void Free(MarkingBitmap* bitmap);
++  // Clears all bits and gives the memory back. Must not be called while another
++  // thread may use the bitmap.
++  static void Clear(MarkingBitmap* bitmap);
++};
++
++}  // namespace v8::internal
++
++#endif  // V8_HEAP_MARKING_BITMAP_POOL_H_
+diff --git a/src/heap/marking-inl.h b/src/heap/marking-inl.h
+index 27b6217f617bac1b0d54ecda1ad4d4ed31379c56..c229c41769afedde4f0115b13ffe3c90ab41b6e4 100644
+--- a/src/heap/marking-inl.h
++++ b/src/heap/marking-inl.h
+@@ -150,9 +150,7 @@ inline void MarkingBitmap::ClearRange(MarkBitIndex start_index,
+ // static
+ MarkingBitmap* MarkingBitmap::FromAddress(const Isolate* isolate,
+                                           Address address) {
+-  Address metadata_address =
+-      MutablePage::FromAddress(isolate, address)->MetadataAddress();
+-  return Cast(metadata_address + MutablePage::MarkingBitmapOffset());
++  return MutablePage::FromAddress(isolate, address)->marking_bitmap_;
+ }
+ 
+ // static
+diff --git a/src/heap/mutable-page.cc b/src/heap/mutable-page.cc
+index b301120c3be8d8856f02033d39f46ec5cbc1fb82..e42bf3184d185f24d2fb81a9cc5551fe8226aefd 100644
+--- a/src/heap/mutable-page.cc
++++ b/src/heap/mutable-page.cc
+@@ -14,6 +14,7 @@
+ #include "src/heap/base-page.h"
+ #include "src/heap/heap.h"
+ #include "src/heap/incremental-marking.h"
++#include "src/heap/marking-bitmap-pool.h"
+ #include "src/heap/marking-inl.h"
+ #include "src/heap/marking-state-inl.h"
+ #include "src/heap/memory-allocator.h"
+@@ -30,7 +31,8 @@ MutablePage::MutablePage(Heap* heap, BaseSpace* space, size_t chunk_size,
+                          VirtualMemory reservation, PageSize page_size,
+                          Executability executability)
+     : BasePage(heap, space, chunk_size, area_start, area_end,
+-               std::move(reservation), executability) {
++               std::move(reservation), executability),
++      marking_bitmap_(MarkingBitmapPool::Allocate()) {
+   DCHECK_NE(space->identity(), RO_SPACE);
+ 
+   if (page_size == PageSize::kRegular) {
+@@ -57,6 +59,8 @@ MutablePage::MutablePage(Heap* heap, BaseSpace* space, size_t chunk_size,
+       kOffsetOfLastFastField / std::hardware_destructive_interference_size);
+ }
+ 
++MutablePage::~MutablePage() { MarkingBitmapPool::Free(marking_bitmap_); }
++
+ // static
+ MemoryChunk::MainThreadFlags MutablePage::OldGenerationPageFlags(
+     bool is_marking, AllocationSpace space) {
+@@ -246,7 +250,7 @@ int MutablePage::ComputeFreeListsLength() {
+ }
+ 
+ void MutablePage::ClearLiveness() {
+-  marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
++  MarkingBitmapPool::Clear(marking_bitmap());
+   SetLiveBytes(0);
+ }
+ 
+diff --git a/src/heap/mutable-page.h b/src/heap/mutable-page.h
+index b907f7c7984fb3348a8aa6c743484a9a250ee11f..022ed84d3c2685d053d59581e7e3e53f86e5fb01 100644
+--- a/src/heap/mutable-page.h
++++ b/src/heap/mutable-page.h
+@@ -204,12 +204,12 @@ class MutablePage : public BasePage {
+ 
+   MarkingBitmap* marking_bitmap() {
+     DCHECK(!IsReadOnlyPage());
+-    return &marking_bitmap_;
++    return marking_bitmap_;
+   }
+ 
+   const MarkingBitmap* marking_bitmap() const {
+     DCHECK(!IsReadOnlyPage());
+-    return &marking_bitmap_;
++    return marking_bitmap_;
+   }
+ 
+   size_t live_bytes() const {
+@@ -236,6 +236,7 @@ class MutablePage : public BasePage {
+   MutablePage(Heap* heap, BaseSpace* space, size_t size, Address area_start,
+               Address area_end, VirtualMemory reservation, PageSize page_size,
+               Executability executability);
++  ~MutablePage();
+ 
+   MemoryChunk::MainThreadFlags ComputeInitialFlags(
+       Executability executable) const;
+@@ -298,7 +299,8 @@ class MutablePage : public BasePage {
+   MemoryChunk::MainThreadFlags trusted_main_thread_flags_ =
+       MemoryChunk::Flag::NO_FLAGS;
+ 
+-  MarkingBitmap marking_bitmap_;
++  // Not part of this object, because it is only in use during a GC.
++  MarkingBitmap* const marking_bitmap_;
+ 
+   // Possibly platform-dependent fields should go last. We depend on the marking
+   // bitmap offset from generated code and assume that it's stable across 64-bit
+diff --git a/src/heap/new-spaces.cc b/src/heap/new-spaces.cc
+index d58f5d2b1e08b65c2a241284c8a293d7a2e4e108..1e5d01313eee7c762a7671cee700b0a019bd3293 100644
+--- a/src/heap/new-spaces.cc
++++ b/src/heap/new-spaces.cc
+@@ -48,7 +48,9 @@ NormalPage* SemiSpace::InitializePage(MutablePage* mutable_page) {
+                                                  : MemoryChunk::FROM_PAGE);
+   NormalPage* page = SbxCast<NormalPage>(mutable_page);
+   page->list_node().Initialize();
+-  CHECK(page->IsLivenessClear());
++  // Looking at the bitmap would make its memory resident.
++  DCHECK(page->IsLivenessClear());
++  CHECK_EQ(page->live_bytes(), 0);
+   chunk->InitializationMemoryFence();
+   return page;
+ }
+diff --git a/src/heap/sweeper.cc b/src/heap/sweeper.cc
+index d56a135c7bdb7cf9cee9c52fd85216e6bdebb931..076b9fbadaaecd172a6adccd94151aa36fedf5c4 100644
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -24,6 +24,7 @@
+ #include "src/heap/heap.h"
+ #include "src/heap/live-object-range-inl.h"
+ #include "src/heap/mark-compact-inl.h"
++#include "src/heap/marking-bitmap-pool.h"
+ #include "src/heap/marking-inl.h"
+ #include "src/heap/marking-state.h"
+ #include "src/heap/memory-allocator.h"
+@@ -555,7 +556,7 @@ void Sweeper::CleanupTypedSlotsInFreeMemory(
+ 
+ void Sweeper::ClearMarkBitsAndHandleLivenessStatistics(NormalPage* page,
+                                                        size_t live_bytes) {
+-  page->marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
++  MarkingBitmapPool::Clear(page->marking_bitmap());
+   // Keep the old live bytes counter of the page until RefillFreeList, where
+   // the space size is refined.
+   // The allocated_bytes() counter is precisely the total size of objects.
