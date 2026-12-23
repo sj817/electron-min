@@ -65,6 +65,7 @@ constexpr char kPollSpeedLimitFeature[] = "PollSpeedLimit";
 // one makes the main process use everything it had compressed again.
 constexpr char kGpuMetricsFeature[] = "CollectGpuMetrics";
 constexpr char kCookieMetricsFeature[] = "RestrictedCookieManagerMetrics";
+constexpr char kStringMetricsFeature[] = "ParkableStringMetrics";
 // Caps every thread pool group and Node's V8 workers, and folds the audio and
 // presentation groups into the foreground group (patched base thread pool).
 constexpr char kLeanThreadsSwitch[] = "webview3-lean-threads";
@@ -239,6 +240,7 @@ void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
     SetFeature(command_line, kPollSpeedLimitFeature, false);
     SetFeature(command_line, kGpuMetricsFeature, false);
     SetFeature(command_line, kCookieMetricsFeature, false);
+    SetFeature(command_line, kStringMetricsFeature, false);
     command_line->AppendSwitch(::switches::kDisableGpu);
     command_line->AppendSwitch(::switches::kInProcessGPU);
     if (!command_line->HasSwitch(kWebGLSwitch))

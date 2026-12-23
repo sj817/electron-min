@@ -14,12 +14,13 @@
 
 #include "base/allocator/partition_alloc_support.h"
 #include "base/command_line.h"
+#include "base/compiler_specific.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/no_destructor.h"
-#include "base/strings/stringprintf.h"
+#include "base/strings/span_printf.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
@@ -92,11 +93,38 @@ void AddReservations() {
   }
 }
 
-void Trace(base::File& file) {
+// Without malloc, which could bring packed memory back: that would be traced
+// the next time, and so on.
+class Line {
+ public:
+  explicit Line(HANDLE file) : file_(file) {}
+
+  template <typename... Args>
+  void Add(const char* format, Args... args) {
+    const auto rest = base::span(text_).subspan(size_);
+    // SAFETY: only used below, with literals that fit the arguments.
+    const int added = UNSAFE_BUFFERS(base::SpanPrintf(rest, format, args...));
+    if (added > 0)
+      size_ = std::min(size_ + static_cast<size_t>(added), text_.size() - 1);
+  }
+  void Write() {
+    DWORD written;
+    ::WriteFile(file_, text_.data(), static_cast<DWORD>(size_), &written,
+                nullptr);
+    size_ = 0;
+  }
+
+ private:
+  const HANDLE file_;
+  size_t size_ = 0;
+  std::array<char, 1024> text_;
+};
+
+void Trace(const base::File& file) {
   static uint32_t seen_events = 0;
   static uint32_t last_rounds = 0;
   const cold_memory::Statistics s = cold_memory::GetStatistics();
-  std::string text;
+  Line line(file.GetPlatformFile());
   std::array<cold_memory::Event, 64> events;
   const size_t count = cold_memory::GetEvents(events.data(), events.size());
   const uint32_t new_events =
@@ -109,22 +137,22 @@ void Trace(base::File& file) {
       reinterpret_cast<uintptr_t>(::GetModuleHandleW(nullptr));
   for (size_t i = count - new_events; i < count; ++i) {
     const cold_memory::Event& event = events[i];
-    base::StringAppendF(
-        &text, "[%lu] %.1f s ago, thread %u: %s %llx at %llx%s",
-        ::GetCurrentProcessId(), (::GetTickCount64() - event.time_ms) / 1e3,
-        event.thread, kKinds[event.kind], event.address,
-        event.instruction - module, event.all ? ", restored everything" : "");
+    line.Add("[%lu] %.1f s ago, thread %u: %s %llx at %llx%s",
+             ::GetCurrentProcessId(),
+             (::GetTickCount64() - event.time_ms) / 1e3, event.thread,
+             kKinds[event.kind], event.address, event.instruction - module,
+             event.all ? ", restored everything" : "");
     const char* separator = "; stack ";
     for (uint64_t address : event.stack) {
       if (event.kind == cold_memory::Event::kSystemCall && address != 0) {
-        base::StringAppendF(&text, "%s%llx", separator, address - module);
+        line.Add("%s%llx", separator, address - module);
         separator = " ";
       }
     }
-    text += '\n';
+    line.Add("%s", "\n");
+    line.Write();
   }
-  base::StringAppendF(
-      &text,
+  line.Add(
       "[%lu] packed %u pages -> %u KB; hot %u, pinned %u, changed %u, dense "
       "%u; rounds %u, busy %u; restored %u units, %u times everything (last "
       "%u us); suspended for %u us\n",
@@ -133,7 +161,7 @@ void Trace(base::File& file) {
       s.busy, s.single_restores, s.full_restores, s.restore_us, s.suspended_us);
   seen_events = s.events;
   last_rounds = s.rounds;
-  file.WriteAtCurrentPos(base::as_byte_span(text));
+  line.Write();
 }
 
 void RunTick(scoped_refptr<base::SequencedTaskRunner> task_runner,

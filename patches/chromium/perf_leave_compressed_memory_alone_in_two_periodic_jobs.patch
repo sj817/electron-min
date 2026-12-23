@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Tue, 22 Dec 2026 21:00:00 +0000
+Subject: perf: leave compressed memory alone in two periodic jobs
+
+Both brought memory of idle renderers back that shell/common/cold_memory_win.h
+had compressed:
+
+- Every 30 seconds, all delayed tasks are searched for cancelled ones. While
+  something is compressed, that now waits until about 1000 tasks were posted.
+- Five minutes after the start, the sizes of all strings that can be compressed
+  are added up for a histogram. A feature turns that off.
+
+Nothing changes unless an embedder compresses pages or disables the feature.
+
+diff --git a/base/task/sequence_manager/sequence_manager_impl.cc b/base/task/sequence_manager/sequence_manager_impl.cc
+index 41e2ae19dcf46412c059f2ee27e215018908c910..46b7a3cc52201c04fc00c8777992a86752becf8c 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.cc
++++ b/base/task/sequence_manager/sequence_manager_impl.cc
+@@ -42,8 +42,13 @@
+ #include "base/trace_event/trace_event.h"
+ #include "build/blink_buildflags.h"
+ #include "build/build_config.h"
++#include "partition_alloc/buildflags.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
+ 
++#if PA_BUILDFLAG(USE_PARTITION_ALLOC)
++#include "partition_alloc/internal/compressed_pages.h"
++#endif
++
+ namespace base::sequence_manager {
+ namespace {
+ 
+@@ -966,6 +971,22 @@ void SequenceManagerImpl::MaybeReclaimMemory() {
+     return;
+   }
+ 
++#if PA_BUILDFLAG(USE_PARTITION_ALLOC)
++  // WebView3: this looks at every delayed task to find those that were
++  // cancelled. In an idle process with compressed memory that would bring back
++  // more than it can release, so it waits until there may be many of them.
++  constexpr uint64_t kMinPostedTasks = 1000;
++  const uint64_t order = GetNextSequenceNumber();
++  if (order - main_thread_only().last_reclaim_order < kMinPostedTasks &&
++      partition_alloc::HasCompressedPages()) {
++    main_thread_only().next_time_to_reclaim_memory =
++        NowTicks() + kReclaimMemoryInterval;
++    main_thread_only().memory_reclaim_scheduled = false;
++    return;
++  }
++  main_thread_only().last_reclaim_order = order;
++#endif
++
+   TRACE_EVENT0("sequence_manager", "SequenceManagerImpl::MaybeReclaimMemory");
+   ReclaimMemory();
+ 
+diff --git a/base/task/sequence_manager/sequence_manager_impl.h b/base/task/sequence_manager/sequence_manager_impl.h
+index 899328a3538ce21a6df9d90d6c04facabc6e9d5a..19506c284286ea3723ccc478c9cfb67774b13292 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.h
++++ b/base/task/sequence_manager/sequence_manager_impl.h
+@@ -331,6 +331,9 @@ class BASE_EXPORT SequenceManagerImpl
+     // Used to ensure we don't perform expensive housekeeping too frequently.
+     TimeTicks next_time_to_reclaim_memory;
+ 
++    // WebView3: about how many tasks had been posted at that time.
++    uint64_t last_reclaim_order = 0;
++
+     // List of task queues managed by this SequenceManager.
+     // - active_queues contains queues that are still running tasks, which are
+     //   are owned by relevant TaskQueues.
+diff --git a/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc b/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+index dcb81fbd21eb92e8300e654c9a42b690601f7f18..b7a2bcbbe59505a5e79c2c4b32d7421303c59525 100644
+--- a/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
++++ b/third_party/blink/renderer/platform/bindings/parkable_string_manager.cc
+@@ -34,6 +34,10 @@
+ 
+ namespace blink {
+ 
++// WebView3: five minutes after the start, this looks at every string that can
++// be compressed, only for Chrome's statistics.
++BASE_FEATURE(kParkableStringMetrics, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ struct ParkableStringManager::Statistics {
+   size_t original_size;
+   size_t uncompressed_size;
+@@ -227,7 +231,8 @@ scoped_refptr<ParkableStringImpl> ParkableStringManager::Add(
+       unparked_strings_.insert(new_parkable->digest(), new_parkable.get());
+   DCHECK(insert_result.is_new_entry);
+ 
+-  if (!has_posted_unparking_time_accounting_task_) {
++  if (!has_posted_unparking_time_accounting_task_ &&
++      base::FeatureList::IsEnabled(kParkableStringMetrics)) {
+     task_runner_->PostDelayedTask(
+         FROM_HERE,
+         blink::BindOnce(&ParkableStringManager::RecordStatisticsAfter5Minutes,

@@ -52,7 +52,8 @@ uint32_t Tick();
 void RestoreAll();
 
 // Whether some of this memory is packed, so that looking at it would bring it
-// back. Any thread, except that it must not wait before it uses the result.
+// back. Any thread, except that it must not wait before it uses the result. A
+// size of SIZE_MAX stands for all of the memory.
 bool HasPackedPages(uintptr_t address, size_t size);
 
 // What the handler of another exception may hold while it suspends the threads
@@ -95,7 +96,8 @@ void TraceStacks();
 
 // The parts of Tick(), for tests.
 enum class Result { kDone, kBusy, kNothing };
-Result Mark();
+enum class Scope { kAll, kRestored };  // All pages, or those that came back.
+Result Mark(Scope scope = Scope::kAll);
 Result Pack();  // After kBusy, it can be called again to go on.
 void Finish();
 

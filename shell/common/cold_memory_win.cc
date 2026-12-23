@@ -2185,6 +2185,31 @@ void ForEachUsablePage(Callback callback) {
   }
 }
 
+// The pages that came back since they were packed, and are still in use as
+// memory.
+void AddRestoredPages() {
+  ScopedLock lock;
+  for (size_t i = 0; i < g_unit_count; ++i) {
+    const Unit& unit = g_units[i];
+    if (unit.state != State::kRestored)
+      continue;
+    PSAPI_WORKING_SET_EX_INFORMATION info[kPagesPerUnit];
+    for (size_t k = 0; k < unit.count; ++k)
+      info[k].VirtualAddress = reinterpret_cast<void*>(PageOf(unit, k));
+    if (!QueryResident(info, unit.count))
+      return;
+    for (size_t k = 0; k < unit.count; ++k) {
+      MEMORY_BASIC_INFORMATION region;
+      if (info[k].VirtualAttributes.Valid &&
+          !info[k].VirtualAttributes.Locked &&
+          g_candidate_count < kMaxCandidates &&
+          Query(PageOf(unit, k), &region) && IsUsable(region)) {
+        g_candidates[g_candidate_count++] = PageOf(unit, k);
+      }
+    }
+  }
+}
+
 bool DropHotCandidates() {
   PSAPI_WORKING_SET_EX_INFORMATION info[64];
   size_t cold = 0;
@@ -2381,6 +2406,8 @@ std::atomic<uint32_t>* GetSuspensionLock() {
 }
 
 bool HasPackedPages(uintptr_t address, size_t size) {
+  if (size == SIZE_MAX)
+    return g_packed_units.load(std::memory_order_relaxed) != 0;
   return IsPacked(reinterpret_cast<const void*>(address), size);
 }
 
@@ -2420,7 +2447,7 @@ size_t GetEvents(Event* events, size_t count) {
 // Takes all pages out of the working set. Whoever uses one of them, including
 // the kernel, gets it back without a trip to the disk. This only measures the
 // age of pages: those that are not packed afterwards are all put back.
-Result Mark() {
+Result Mark(Scope scope) {
   ScopedTrust trust;
   if (!g_initialized)
     return Result::kNothing;
@@ -2453,10 +2480,14 @@ Result Mark() {
   g_candidate_count = 0;
   g_next_candidate = 0;
   g_ages_known = false;
-  ForEachUsablePage([](uintptr_t page, bool is_resident) {
-    if (is_resident && g_candidate_count < kMaxCandidates)
-      g_candidates[g_candidate_count++] = page;
-  });
+  if (scope == Scope::kRestored) {
+    AddRestoredPages();
+  } else {
+    ForEachUsablePage([](uintptr_t page, bool is_resident) {
+      if (is_resident && g_candidate_count < kMaxCandidates)
+        g_candidates[g_candidate_count++] = page;
+    });
+  }
   std::sort(g_candidates, g_candidates + g_candidate_count);
   for (size_t i = 0; i < g_candidate_count;) {
     size_t end = i + 1;
@@ -2562,6 +2593,11 @@ namespace {
 constexpr uint32_t kTickMs = 10000;
 constexpr uint32_t kAgeMs = 30000;
 constexpr uint32_t kRetryMs = 3000;
+// The thread that woke this one, or one with a short task, may still be
+// running.
+constexpr DWORD kShortRetryMs = 20;
+constexpr int kMaxShortRetries = 10;
+constexpr uint32_t kFollowUpMs = 20000;
 constexpr uint32_t kPackedTickMs = 60000;
 // For so long after each round, look more often if everything has come back.
 constexpr uint32_t kWatchMs = 2 * 60 * 1000;
@@ -2574,6 +2610,7 @@ constexpr size_t kMinRestoredPages = 64;
 // A process that has just started or woken up still uses a lot while the age of
 // its pages is measured. From so many pages on, it is worth looking again soon.
 constexpr uint32_t kManyHotPages = 256;
+constexpr int kMaxFollowUps = 2;
 
 enum class Phase { kWaiting, kMeasuring, kPacked };
 Phase g_phase = Phase::kWaiting;
@@ -2582,10 +2619,21 @@ uint64_t g_last_tick = 0;
 uint64_t g_not_before = 0;
 uint64_t g_packed_since = 0;
 uint64_t g_last_round = 0;
+uint64_t g_last_full_round = 0;
+// Until pages that came back are packed again. Grows if they keep coming back.
+uint64_t g_repeat_ms = kPackedTickMs;
+bool g_is_repeat = false;
+bool g_is_addition = false;  // Something was packed when measuring started.
+// Came back while the last rounds measured. Only a full round looks at it
+// again.
+size_t g_missed_pages = 0;
+size_t g_missed_now = 0;
+size_t g_restored_at_start = 0;
 size_t g_restored_before = 0;  // As of the last round.
 size_t g_last_restored = 0;    // As of the last call.
 bool g_was_empty = false;      // When the last round started.
 bool g_follow_up = false;
+int g_follow_ups = 0;
 int g_quiet_ticks = 0;
 int g_backoff = 1;
 int g_retries = 0;
@@ -2618,8 +2666,9 @@ uint32_t Tick() {
   ScopedTrust trust;
   const uint64_t now = GetTickCount64();
   const bool is_packed = g_packed_units.load(std::memory_order_relaxed) != 0;
+  const uint32_t interval = g_follow_up ? kFollowUpMs : kPackedTickMs;
   if (g_phase == Phase::kPacked && is_packed &&
-      now - g_last_tick < kPackedTickMs - kTickMs / 2) {
+      now - g_last_tick < interval - kTickMs / 2) {
     return kTickMs;
   }
   ULONG64 cycles = 0;
@@ -2632,10 +2681,13 @@ uint32_t Tick() {
   const auto wait = [now] {
     return now - g_last_round < kWatchMs ? kTickMs : kPackedTickMs;
   };
-  const auto measure = [is_packed] {
+  const auto measure = [is_packed](Scope scope) {
     if (!is_packed)
       MoveHandlerToFront();
-    if (Mark() != Result::kDone)
+    g_is_repeat = scope == Scope::kRestored;
+    g_is_addition = is_packed;
+    g_restored_at_start = CountRestoredPages();
+    if (Mark(scope) != Result::kDone)
       return kPackedTickMs;
     g_retries = 0;
     g_phase = Phase::kMeasuring;
@@ -2646,22 +2698,44 @@ uint32_t Tick() {
       g_quiet_ticks = is_quiet ? g_quiet_ticks + 1 : 0;
       if (g_quiet_ticks < 3 || now < g_not_before)
         return kTickMs;
-      return measure();
+      return measure(Scope::kAll);
     case Phase::kMeasuring:
+      if (g_is_addition && !is_packed) {
+        // Everything came back in the meantime, which was not measured.
+        Finish();
+        g_phase = Phase::kPacked;
+        return kTickMs;
+      }
       if (is_quiet || g_retries > 0) {
-        if (g_retries == 0)
+        if (g_retries == 0) {
           g_was_empty = !is_packed;
-        if (Pack() == Result::kBusy && ++g_retries < kMaxRetries)
+          g_missed_now = CountRestoredPages() - g_restored_at_start;
+        }
+        Result result = Pack();
+        for (int i = 0; i < kMaxShortRetries && result == Result::kBusy; ++i) {
+          Sleep(kShortRetryMs);
+          result = Pack();
+        }
+        if (result == Result::kBusy && ++g_retries < kMaxRetries)
           return kRetryMs;
         Finish();
         g_phase = Phase::kPacked;
         g_last_round = GetTickCount64();
-        if (g_was_empty)
+        if (g_is_repeat) {
+          g_missed_pages += g_missed_now;
+        } else {
+          g_missed_pages = g_missed_now;
+          g_last_full_round = g_last_round;
+        }
+        if (g_was_empty) {
           g_packed_since = g_last_round;
-        // Only once after everything had come back, and not if that happened
-        // soon the last times.
-        g_follow_up = g_was_empty && g_backoff <= 2 &&
-                      g_statistics.hot_pages >= kManyHotPages;
+          g_follow_ups = 0;
+        }
+        // Only after everything had come back, and not if that happened soon
+        // the last times.
+        g_follow_up = !g_is_repeat && g_follow_ups < kMaxFollowUps &&
+                      g_backoff <= 2 && g_statistics.hot_pages >= kManyHotPages;
+        g_follow_ups += g_follow_up;
         g_restored_before = g_last_restored = CountRestoredPages();
         return kTickMs;
       }
@@ -2683,11 +2757,23 @@ uint32_t Tick() {
         const size_t restored = CountRestoredPages();
         const size_t used = restored - g_last_restored;
         g_last_restored = restored;
-        const bool is_due =
-            g_follow_up || (restored - g_restored_before >= kMinRestoredPages &&
-                            now - g_last_round >= kLongTimeMs);
-        return is_quiet && used < kMinRestoredPages && is_due ? measure()
-                                                              : wait();
+        if (g_follow_up)
+          return is_quiet ? measure(Scope::kAll) : kTickMs;
+        const uint64_t age = now - g_last_round;
+        const size_t returned = restored - g_restored_before;
+        if (!is_quiet || used >= kMinRestoredPages ||
+            returned + g_missed_pages < kMinRestoredPages) {
+          return wait();
+        }
+        if (now - g_last_full_round >= kLongTimeMs)
+          return measure(Scope::kAll);
+        // Until then, only what has come back is looked at.
+        if (returned < kMinRestoredPages || age < g_repeat_ms - kTickMs / 2)
+          return wait();
+        g_repeat_ms = age >= kLongTimeMs - kTickMs
+                          ? uint64_t{kPackedTickMs}
+                          : std::min(g_repeat_ms * 2, kLongTimeMs);
+        return measure(Scope::kRestored);
       }
       // Start over, but later and later if it is of no use. A single system
       // call of a process that is idle otherwise does not need that yet.
@@ -2696,7 +2782,7 @@ uint32_t Tick() {
                       ? std::min(g_backoff * 2, kMaxBackoff)
                       : std::max(g_backoff / 2, 1);
       if (is_early)
-        return measure();
+        return measure(Scope::kAll);
       g_not_before = now + g_backoff * uint64_t{kTickMs};
       g_quiet_ticks = 0;
       g_phase = Phase::kWaiting;

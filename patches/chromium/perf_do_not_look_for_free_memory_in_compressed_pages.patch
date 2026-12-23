@@ -25,10 +25,10 @@ index b73e46ee149e445da396b22b768e0bb52fe2acfd..04cd65db6a91c3cdc46eeb8499943385
        "internal/partition_page_internal.h",
 diff --git a/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h b/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d20dcc2a5fffa98fd0aef96a840488ff7d8df518
+index 0000000000000000000000000000000000000000..7447cd2603a9fee0f2cb331dc95b6969bf6fa334
 --- /dev/null
 +++ b/base/allocator/partition_allocator/src/partition_alloc/internal/compressed_pages.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,37 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -48,6 +48,7 @@ index 0000000000000000000000000000000000000000..d20dcc2a5fffa98fd0aef96a840488ff
 +// back once they are accessed. This tells which ones are away, so that looking
 +// for free memory does not bring back what already takes up none. It is called
 +// with the lock of a partition held, so it must not allocate.
++// A size of SIZE_MAX stands for all of the memory.
 +using CompressedPagesQuery = bool (*)(uintptr_t address, size_t size);
 +PA_COMPONENT_EXPORT(PARTITION_ALLOC)
 +extern std::atomic<CompressedPagesQuery> g_compressed_pages_query;
@@ -56,6 +57,10 @@ index 0000000000000000000000000000000000000000..d20dcc2a5fffa98fd0aef96a840488ff
 +  const CompressedPagesQuery query =
 +      g_compressed_pages_query.load(std::memory_order_relaxed);
 +  return query && query(address, size);
++}
++
++inline bool HasCompressedPages() {
++  return HasCompressedPages(0, SIZE_MAX);
 +}
 +
 +}  // namespace partition_alloc
