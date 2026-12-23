@@ -14,6 +14,9 @@ symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
 v8_enable_debugging_features = false
+# The code of an application is trusted. Without the sandbox V8 needs no table
+# of trusted pointers, and native modules can share memory with JavaScript.
+v8_enable_sandbox = false
 enable_electron_devtools = false
 node_enable_inspector = false
 node_use_amaro = false
@@ -72,6 +75,7 @@ is_p2p_enabled = false
 enable_libaom = false
 media_use_openh264 = false
 media_use_rust_openh264 = false
+media_use_iamf_tools = false
 
 # Keep video decoding and rendering.
 enable_widevine = false
@@ -85,6 +89,9 @@ enable_hls_demuxer = false
 net_system_dns_only = true
 enable_mdns = false
 enable_reporting = false
+include_transport_security_state_preload_list = false
+chrome_key_pinning_supported = false
+enable_device_bound_sessions = false
 enable_disk_cache_sql_backend = false
 enable_on_device_translation = false
 
@@ -100,7 +107,13 @@ enable_supervised_users = false
 # Memory (script/webview3/memory-report.md).
 v8_support_la57 = false  # 16 instead of 32 bytes per JS dispatch table entry
 v8_enable_descriptor_array_lookup_table = false
-webview3_memory_preset = 1  # default: V8 young generation capped at 4 MiB
+# Space for the app's constant strings (v8/include/v8-constant-strings.h).
+v8_contiguous_compressed_ro_space_size_mb = 32
+webview3_memory_preset = 1  # default: V8 young generation of at most 1 MiB per half
 win_cfg_link = false  # B1: no /guard:cf, drops the per-process CFG bitmap
 enable_backup_ref_ptr_support = false  # B2: no BRP in-slot ref counts
 webview3_data_order_file = "//electron/build/webview3/data_order.txt"  # B3
+# JavaScript runs in the interpreter until TurboFan compiles it. The two
+# compilers in between cost 5 MiB of code and metadata in an app.
+v8_enable_sparkplug = false
+v8_enable_maglev = false

@@ -107,6 +107,7 @@
 #include "components/os_crypt/async/browser/os_crypt_win.h"
 #include "shell/browser/win/install_dir_access.h"
 #include "shell/common/webview3_cold_memory.h"
+#include "shell/common/webview3_constant_strings.h"
 #include "ui/base/l10n/l10n_util_win.h"
 #include "ui/gfx/system_fonts_win.h"
 #include "ui/shell_dialogs/select_file_dialog_factory.h"
@@ -601,6 +602,10 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   // a chance to setup everything.
   node_bindings_->PrepareEmbedThread();
   node_bindings_->StartPolling();
+
+#if BUILDFLAG(IS_WIN)
+  MaybeRecordWebView3ConstantStrings(js_env_->isolate());
+#endif
 
   // url::Add*Scheme are not threadsafe, this helps prevent data races.
   url::LockSchemeRegistries();

@@ -2436,7 +2436,7 @@ ElectronBrowserClient::GetPluginMimeTypesWithExternalHandlers(
 }
 
 content::SerialDelegate* ElectronBrowserClient::GetSerialDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   if (!serial_delegate_)
@@ -2446,7 +2446,7 @@ content::SerialDelegate* ElectronBrowserClient::GetSerialDelegate() {
 }
 
 content::BluetoothDelegate* ElectronBrowserClient::GetBluetoothDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   if (!bluetooth_delegate_)
@@ -2456,7 +2456,7 @@ content::BluetoothDelegate* ElectronBrowserClient::GetBluetoothDelegate() {
 }
 
 content::UsbDelegate* ElectronBrowserClient::GetUsbDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   if (!usb_delegate_)
@@ -2537,7 +2537,7 @@ ElectronBrowserClient::GetGeolocationSystemPermissionManager() {
 #endif
 
 content::HidDelegate* ElectronBrowserClient::GetHidDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   if (!hid_delegate_)

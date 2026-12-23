@@ -17,7 +17,7 @@ namespace electron {
 //   "webview3MemoryPreset": "<name>" in the app's package.json
 //   the build default (GN arg webview3_memory_preset)
 // Names: off, default, balanced, lean. Each level adds to the previous one:
-//   default   --js-flags=--max-semi-space-size=4
+//   default   V8 flags for idle memory, fewer threads, compressed strings
 //   balanced  --enable-features=NetworkServiceInProcess2
 //   lean      --disable-gpu --in-process-gpu
 // Explicit switches given by the app or user always win. Must run in the

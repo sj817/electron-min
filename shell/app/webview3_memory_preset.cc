@@ -31,9 +31,6 @@ constexpr char kPresetSwitch[] = "webview3-memory-preset";
 constexpr char kPresetEnv[] = "WEBVIEW3_MEMORY_PRESET";
 constexpr char kPresetPackageKey[] = "webview3MemoryPreset";
 
-// Measured on massCode (script/webview3/memory-report.md): 4 MiB keeps the
-// memory win of smaller limits with fewer, shorter young-generation GCs.
-constexpr char kSemiSpaceFlag[] = "--max-semi-space-size=4";
 // Commits the pages of large WebAssembly memories when they are first used
 // (v8/src/trap-handler/trap-handler.h); modules often declare far more.
 constexpr char kWasmLazyCommitFlag[] = "--wasm-lazy-commit";
@@ -202,8 +199,6 @@ void ApplyWebView3MemoryPreset(base::CommandLine* command_line) {
       js_flags += ' ';
     js_flags += flag;
   };
-  if (!HasJsFlag(app_js_flags, "min-semi-space-size"))
-    add_js_flag("max-semi-space-size", kSemiSpaceFlag);
   add_js_flag("wasm-lazy-commit", kWasmLazyCommitFlag);
   add_js_flag("idle-heap-reduction", kIdleHeapReductionFlag);
   add_js_flag("shrink-string-table", kShrinkStringTableFlag);

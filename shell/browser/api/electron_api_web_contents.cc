@@ -4774,8 +4774,15 @@ std::string WebContents::GetMediaSourceID(
 }
 
 std::string WebContents::GetOrCreateDevToolsTargetId() {
+#if BUILDFLAG(WEBVIEW3_CORE)
+  return web_contents()
+      ->GetPrimaryMainFrame()
+      ->GetDevToolsFrameToken()
+      .ToString();
+#else
   auto agent_host = content::DevToolsAgentHost::GetOrCreateFor(web_contents());
   return agent_host->GetId();
+#endif
 }
 
 bool WebContents::IsCrashed() const {
@@ -7401,9 +7408,19 @@ void WebContentsFromFrame(gin::Arguments* args, WebFrameMain* web_frame) {
 
 void WebContentsFromDevToolsTargetID(gin::Arguments* args,
                                      std::string target_id) {
+#if BUILDFLAG(WEBVIEW3_CORE)
+  WebContents* contents = nullptr;
+  for (const auto& candidate : WebContents::GetWebContentsList()) {
+    if (candidate->GetOrCreateDevToolsTargetId() == target_id) {
+      contents = candidate.Get();
+      break;
+    }
+  }
+#else
   auto agent_host = content::DevToolsAgentHost::GetForId(target_id);
   WebContents* contents =
       agent_host ? WebContents::From(agent_host->GetWebContents()) : nullptr;
+#endif
   if (contents)
     args->Return(contents);
 }

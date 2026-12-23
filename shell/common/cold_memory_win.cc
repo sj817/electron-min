@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include <evntprov.h>
 #include <psapi.h>
 #include <string.h>
 #include <winternl.h>
@@ -568,6 +569,9 @@ enum Rule : uint8_t {
   kCheckSystemClass,
   kCheckProcessClass,
   kCheckBuffer,
+  kCheckString,
+  kCheckTraceControl,
+  kCheckTraceEvent,
   kCheckPost,
   kCheckMessage,
   kCheckConnection,
@@ -577,13 +581,19 @@ enum Rule : uint8_t {
 struct Call {
   const char* name;
   Rule rule;
-  uint8_t pointers;  // One bit for each of the first 8 arguments that points to
-                     // memory, at most one page of it, without more pointers.
-  bool waits;        // An idle thread may be in it.
+  uint16_t pointers;  // One bit for each argument that points to memory, at
+                      // most one page of it, without more pointers.
+  bool waits;         // An idle thread may be in it.
   // The same for arguments that have to be null, because they would point to
   // structures with more pointers.
   uint8_t empty = 0;
+  // Which argument points to memory of any size, and which has the size, in
+  // units of so many bytes.
+  uint8_t buffer = 2;
+  uint8_t size = 3;
+  uint8_t unit = 1;
 };
+constexpr size_t kMaxArguments = 11;
 
 // What idle threads wait in, and what they do when they wake up only to find
 // that there is little to do.
@@ -618,6 +628,7 @@ constexpr Call kCalls[] = {
     {"NtAlpcDeleteResourceReserve", kCheckPointers, 0, false},
     {"NtImpersonateAnonymousToken", kCheckPointers, 0, false},
     {"NtQueryInformationToken", kCheckBuffer, 0b10000, false},
+    {"NtAccessCheckByType", kCheckDescriptor, 0b11111000010, false, 0b10000},
     {"NtAccessCheck", kCheckDescriptor, 0b11111000, false},
     {"NtYieldExecution", kCheckPointers, 0, false},
     {"NtAlertThreadByThreadId", kCheckPointers, 0, false},
@@ -649,6 +660,12 @@ constexpr Call kCalls[] = {
     // DLLs of Windows count which of their features are used, and report it
     // after 5 minutes. Windows takes at most 4096 bytes.
     {"NtUpdateWnfStateData", kCheckPointers, 0b11011, false},
+    // A state of the system has changed that some DLL wants to know.
+    {"NtGetCompleteWnfStateSubscription", kCheckBuffer, 0b11, false, 0, 4, 5},
+    // Somebody has started or stopped to trace events of this process, which
+    // then may have to write some.
+    {"NtTraceControl", kCheckTraceControl, 0b100000, false, 0b110, 3, 4},
+    {"NtTraceEvent", kCheckTraceEvent, 0b1000, false},
     {"NtQueryPerformanceCounter", kCheckPointers, 0b11, false},
     {"NtClose", kCheckPointers, 0, false},
     // V8 has a handle for each thread, which the thread makes when it starts.
@@ -691,6 +708,21 @@ constexpr Call kCalls[] = {
     {"NtUserPostThreadMessage", kCheckPointers, 0, false},
     // How COM gives a call to the thread that an object belongs to.
     {"NtUserPostMessage", kCheckPost, 0, false},
+    // Chromium looks for windows that cover its own whenever any window has
+    // moved, even of other programs.
+    {"NtUserGetAncestor", kCheckPointers, 0, false},
+    {"NtUserBuildHwndList", kCheckBuffer, 0b10000000, false, 0, 6, 5, 8},
+    {"NtUserGetClassName", kCheckString, 0b100, false},
+    {"NtUserGetLayeredWindowAttributes", kCheckPointers, 0b1110, false},
+    {"NtUserTransformRect", kCheckPointers, 0b1, false},
+    {"NtUserSetWinEventHook", kCheckPointers, 0, false, 0b1000},
+    {"NtUserUnhookWinEvent", kCheckPointers, 0, false},
+    {"NtGdiCreateRectRgn", kCheckPointers, 0, false},
+    {"NtGdiCombineRgn", kCheckPointers, 0, false},
+    {"NtGdiOffsetRgn", kCheckPointers, 0, false},
+    {"NtGdiGetRgnBox", kCheckPointers, 0b10, false},
+    {"NtGdiGetRegionData", kCheckBuffer, 0, false, 0, 2, 1},
+    {"NtGdiFlush", kCheckPointers, 0, false},
 };
 // The first 32 arguments of the others are not looked at. These are left alone:
 // they do not return to the stub, and get a structure on the stack.
@@ -1976,6 +2008,41 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* exception) {
   return restored ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Whether NtTraceEvent() can go ahead. Its own function because of the size of
+// its variables.
+__declspec(noinline) bool CheckTraceEvent(uint32_t flags,
+                                          uint32_t size,
+                                          const void* fields) {
+  constexpr uint32_t kProviderEvent = 0x300;
+  constexpr uint32_t kSystemEvent = 0x400;
+  constexpr size_t kHeaderSize = 0x20;
+  // Has no pointers to follow.
+  if ((flags & 0xFF00) == kSystemEvent)
+    return size <= kPageSize - kHeaderSize;
+  // Says where the values are.
+  struct {
+    uint8_t header[0x54];
+    uint32_t count;
+    uintptr_t values;
+    uintptr_t more[3];
+  } event;
+  static_assert(sizeof(event) == 0x78);
+  EVENT_DATA_DESCRIPTOR values[MAX_EVENT_DATA_DESCRIPTORS];
+  if ((flags & 0xFF00) != kProviderEvent || size != sizeof(event) ||
+      !Read(fields, &event, sizeof(event)) || event.count > std::size(values) ||
+      std::any_of(std::begin(event.more), std::end(event.more), IsInRanges)) {
+    return false;
+  }
+  const void* const source = reinterpret_cast<const void*>(event.values);
+  const size_t values_size = event.count * sizeof(values[0]);
+  return event.count == 0 ||
+         (!IsPacked(source, values_size) && Read(source, values, values_size) &&
+          std::none_of(values, values + event.count, [](const auto& value) {
+            return IsPacked(reinterpret_cast<const void*>(value.Ptr),
+                            value.Size);
+          }));
+}
+
 // Whether system call `number` can go ahead while something is packed. Restores
 // what it needs, if that is clear. Nothing gets packed in the meantime, because
 // this thread is not waiting.
@@ -2018,7 +2085,7 @@ bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
     // Without a size, this releases a whole reservation.
     return *size == 0 ? !IsInRanges(begin) : restore_range(begin, *size);
   }
-  for (size_t i = 0; i < 8; ++i) {
+  for (size_t i = 0; i < kMaxArguments; ++i) {
     if ((call.pointers & (1 << i)) && IsPacked(argument(i), kPageSize))
       return false;
     if ((call.empty & (1 << i)) && argument(i) != nullptr)
@@ -2073,7 +2140,20 @@ bool PrepareCall(uint32_t number, void* const* registers, void* const* stack) {
              restore_range(range[0], range[1]);
     }
     case kCheckBuffer:
-      return !IsPacked(argument(2), number_in(3));
+      return !IsPacked(argument(call.buffer),
+                       size_t{number_in(call.size)} * call.unit);
+    case kCheckString: {
+      UNICODE_STRING string;
+      return Read(argument(2), &string, sizeof(string)) &&
+             !IsPacked(string.Buffer, string.MaximumLength);
+    }
+    case kCheckTraceControl: {
+      constexpr uint32_t kReceiveNotification = 16;
+      return number_in(0) == kReceiveNotification &&
+             !IsPacked(argument(call.buffer), number_in(call.size));
+    }
+    case kCheckTraceEvent:
+      return CheckTraceEvent(number_in(1), number_in(2), argument(3));
     case kCheckPost:
       // From here on, Windows passes both values on without looking at them.
       return number_in(1) >= WM_USER;
@@ -2934,10 +3014,14 @@ constexpr DWORD kShortRetryMs = 20;
 constexpr int kMaxShortRetries = 10;
 constexpr uint32_t kFollowUpMs = 20000;
 constexpr uint32_t kPackedTickMs = 60000;
-// For so long after each round, look more often if everything has come back.
-constexpr uint32_t kWatchMs = 2 * 60 * 1000;
 constexpr uint64_t kLongTimeMs = 5 * 60 * 1000;
 constexpr int kMaxBackoff = 16;
+// A process may start over at once after a system call that restored
+// everything: so many times in a row, and then once for each of these periods.
+constexpr uint64_t kPeriodMs = 60 * 1000;
+constexpr uint64_t kMaxStartsInARow = 5;
+// What was packed was cold then. This is only to see if it is used again.
+constexpr uint32_t kShortAgeMs = 10000;
 constexpr int kMaxRetries = 10;
 // Pages that were used once since they were packed. If fewer come back within a
 // minute, the process counts as idle nevertheless.
@@ -2976,6 +3060,18 @@ int g_quiet_ticks = 0;
 int g_backoff = 1;
 int g_retries = 0;
 int g_extensions = 0;
+uint64_t g_saved_ms = kMaxStartsInARow * kPeriodMs;
+uint64_t g_last_start = 0;
+
+bool MayStartAtOnce(uint64_t now) {
+  g_saved_ms =
+      std::min(g_saved_ms + (now - g_last_start), kMaxStartsInARow * kPeriodMs);
+  g_last_start = now;
+  if (g_saved_ms < kPeriodMs)
+    return false;
+  g_saved_ms -= kPeriodMs;
+  return true;
+}
 
 size_t CountRestoredPages() {
   ScopedLock lock;
@@ -3017,10 +3113,7 @@ uint32_t Tick() {
       cycles - g_last_cycles < (now - g_last_tick) * uint64_t{30000};
   g_last_cycles = cycles;
   g_last_tick = now;
-  const auto wait = [now] {
-    return now - g_last_round < kWatchMs ? kTickMs : kPackedTickMs;
-  };
-  const auto measure = [is_packed](Scope scope) {
+  const auto measure = [is_packed](Scope scope, uint32_t age_ms = kAgeMs) {
     if (!is_packed)
       MoveHandlerToFront();
     g_is_repeat = scope == Scope::kRestored;
@@ -3031,7 +3124,7 @@ uint32_t Tick() {
     g_retries = 0;
     g_extensions = 0;
     g_phase = Phase::kMeasuring;
-    return kAgeMs;
+    return age_ms;
   };
   switch (g_phase) {
     case Phase::kWaiting:
@@ -3060,7 +3153,9 @@ uint32_t Tick() {
           return kRetryMs;
         Finish();
         g_phase = Phase::kPacked;
-        g_last_round = GetTickCount64();
+        // Its own work does not make the process busy.
+        g_last_tick = g_last_round = GetTickCount64();
+        QueryProcessCycleTime(GetCurrentProcess(), &g_last_cycles);
         if (g_is_repeat) {
           g_missed_pages += g_missed_now;
         } else {
@@ -3088,7 +3183,7 @@ uint32_t Tick() {
       Finish();
       if (is_packed) {
         g_phase = Phase::kPacked;
-        return kPackedTickMs;
+        return kTickMs;
       }
       g_quiet_ticks = 0;
       g_phase = Phase::kWaiting;
@@ -3109,26 +3204,28 @@ uint32_t Tick() {
         const size_t returned = restored - g_restored_before;
         if (!is_quiet || used >= kMinRestoredPages ||
             returned + g_missed_pages < kMinRestoredPages) {
-          return wait();
+          return kTickMs;
         }
         if (now - g_last_full_round >= kLongTimeMs)
           return measure(Scope::kAll);
         // Until then, only what has come back is looked at.
         if (returned < kMinRestoredPages || age < g_repeat_ms - kTickMs / 2)
-          return wait();
+          return kTickMs;
         g_repeat_ms = age >= kLongTimeMs - kTickMs
                           ? uint64_t{kPackedTickMs}
                           : std::min(g_repeat_ms * 2, kLongTimeMs);
         return measure(Scope::kRestored);
       }
-      // Start over, but later and later if it is of no use. A single system
-      // call of a process that is idle otherwise does not need that yet.
-      const bool is_early = is_quiet && g_restored_by_call && g_backoff <= 2;
+      // A system call of a process that is idle otherwise is often caused by
+      // somebody else, and says nothing about the use of its memory.
+      if (is_quiet && g_restored_by_call && MayStartAtOnce(now)) {
+        return g_follow_up ? measure(Scope::kAll)
+                           : measure(Scope::kRestored, kShortAgeMs);
+      }
+      // Start over, but later and later if it is of no use.
       g_backoff = now - g_packed_since < kLongTimeMs
                       ? std::min(g_backoff * 2, kMaxBackoff)
                       : std::max(g_backoff / 2, 1);
-      if (is_early)
-        return measure(Scope::kAll);
       g_not_before = now + g_backoff * uint64_t{kTickMs};
       g_quiet_ticks = 0;
       g_phase = Phase::kWaiting;

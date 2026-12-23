@@ -57,15 +57,29 @@ constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
 
 }  // namespace
 
-// The header as flat arrays. Every node is one fixed-size record; names, link
-// targets and integrity strings live in one string pool; a directory's
-// children are a contiguous, name-sorted run of |children| so lookups are a
-// binary search. Semantics follow the former base::DictValue walk exactly,
-// including how keys of an unexpected type are treated.
+// The header as one flat array. Every node is a record of 16 bytes, and a
+// directory's children are a contiguous, name-sorted run of |nodes| so lookups
+// are a binary search. The names stay where they are in the mapped header.
+// Semantics follow the former base::DictValue walk exactly, including how keys
+// of an unexpected type are treated.
 struct Archive::Index {
   struct Str {
     uint32_t off = 0;
     uint32_t len = 0;
+  };
+
+  // Set in Str::off for a string in |pool|: one with escapes, or any string if
+  // the header isn't mapped.
+  static constexpr uint32_t kInPool = 1u << 31;
+
+  struct Strings {
+    std::string_view View(Str s) const {
+      return (s.off & kInPool ? std::string_view(pool) : header)
+          .substr(s.off & ~kInPool, s.len);
+    }
+
+    std::string_view header;
+    std::string pool;
   };
 
   enum Flags : uint16_t {
@@ -80,17 +94,27 @@ struct Archive::Index {
     kUnpacked = 1 << 8,     // "unpacked": true
     kExecutable = 1 << 9,   // "executable": true
   };
+  // The other bits of the flags are the upper bits of the offset.
+  static constexpr int kOffsetHighShift = 10;
 
   struct Node {
-    uint64_t offset = 0;
-    Str name;
-    Str link;
-    uint32_t first_child = 0;
-    uint32_t child_count = 0;
-    uint32_t integrity = kNone;
-    int32_t size = 0;
+    std::string_view Link(const Strings& in) const { return in.View({a, b}); }
+    uint32_t first_child() const { return a; }
+    uint32_t child_count() const { return b; }
+    uint64_t offset() const {
+      return a | (uint64_t{flags} >> kOffsetHighShift) << 32;
+    }
+    int32_t size() const { return static_cast<int32_t>(b); }
+
+    uint32_t name = 0;
+    uint16_t name_length = 0;
     uint16_t flags = 0;
+    // Depends on the first of these flags that is set: kLink, the link target;
+    // kFiles, the children; none, offset and size of the file.
+    uint32_t a = 0;
+    uint32_t b = 0;
   };
+  static_assert(sizeof(Node) == 16);
 
   struct Integrity {
     Str algorithm;
@@ -105,41 +129,128 @@ struct Archive::Index {
     bool bad_block = false;
   };
 
-  std::string_view View(Str s) const {
-    return std::string_view(pool).substr(s.off, s.len);
+  std::string_view View(Str s) const { return strings.View(s); }
+  std::string_view Name(const Node& node) const {
+    return strings.View({node.name, node.name_length});
   }
-  std::string_view Name(uint32_t node) const { return View(nodes[node].name); }
 
   // Child |name| of the "files" object of |dir|, or kNone.
   uint32_t FindChild(uint32_t files_owner, std::string_view name) const {
     const Node& d = nodes[files_owner];
-    auto first = children.begin() + d.first_child;
-    auto last = first + d.child_count;
-    auto it = std::lower_bound(first, last, name, [this](uint32_t n, auto key) {
-      return Name(n) < key;
-    });
+    const auto first = nodes.begin() + d.first_child();
+    const auto last = first + d.child_count();
+    const auto it = std::lower_bound(
+        first, last, name,
+        [this](const Node& n, auto key) { return Name(n) < key; });
     if (it == last || Name(*it) != name)
       return kNone;
-    return *it;
+    return static_cast<uint32_t>(it - nodes.begin());
   }
 
   std::vector<Node> nodes;  // nodes[0] is the root
-  std::vector<uint32_t> children;
+  // One for each node, or empty if integrity isn't kept.
+  std::vector<uint32_t> node_integrity;
   std::vector<Str> blocks;
   std::vector<Integrity> integrities;
-  std::string pool;
+  Strings strings;
 };
 
 namespace {
 
 using Index = Archive::Index;
 
-// A strict JSON reader for the asar header that fills an Index directly, so a
-// generic value tree is never built, not even temporarily.
+// What HeaderParser makes of the header, in the order in which it finds it.
+struct ParsedHeader {
+  struct Node {
+    uint64_t offset = 0;
+    Index::Str name;
+    Index::Str link;
+    uint32_t first_child = 0;
+    uint32_t child_count = 0;
+    uint32_t integrity = kNone;
+    int32_t size = 0;
+    uint16_t flags = 0;
+  };
+
+  std::string_view Name(uint32_t node) const {
+    return strings.View(nodes[node].name);
+  }
+
+  std::unique_ptr<Index> ToIndex(bool keep_integrity) &&;
+
+  std::vector<Node> nodes;
+  std::vector<uint32_t> children;
+  std::vector<Index::Str> blocks;
+  std::vector<Index::Integrity> integrities;
+  Index::Strings strings;
+};
+
+std::unique_ptr<Index> ParsedHeader::ToIndex(bool keep_integrity) && {
+  auto index = std::make_unique<Index>();
+  index->nodes.reserve(nodes.size());
+  if (keep_integrity)
+    index->node_integrity.reserve(nodes.size());
+  // The nodes in their new order: each directory is followed, at some point, by
+  // all of its children.
+  std::vector<uint32_t> order;
+  order.reserve(nodes.size());
+  order.push_back(0);
+  for (size_t i = 0; i < order.size(); ++i) {
+    const Node& from = nodes[order[i]];
+    Index::Node to;
+    if (from.name.len > std::numeric_limits<uint16_t>::max())
+      return nullptr;
+    to.name = from.name.off;
+    to.name_length = static_cast<uint16_t>(from.name.len);
+    to.flags = from.flags;
+    if (from.flags & Index::kLink) {
+      to.flags &= ~(Index::kFiles | Index::kSize | Index::kOffset);
+      to.a = from.link.off;
+      to.b = from.link.len;
+    } else if (from.flags & Index::kFiles) {
+      to.flags &= ~(Index::kSize | Index::kOffset);
+      to.a = static_cast<uint32_t>(order.size());
+      to.b = from.child_count;
+      const auto first = children.begin() + from.first_child;
+      order.insert(order.end(), first, first + from.child_count);
+    } else {
+      if (from.size < 0)
+        to.flags &= ~Index::kSize;
+      const uint64_t high = from.offset >> 32;
+      if (high >> (16 - Index::kOffsetHighShift))
+        to.flags &= ~Index::kOffset;  // no file is that large
+      else
+        to.flags |= static_cast<uint16_t>(high << Index::kOffsetHighShift);
+      to.a = static_cast<uint32_t>(from.offset);
+      to.b = static_cast<uint32_t>(from.size);
+    }
+    index->nodes.push_back(to);
+    if (keep_integrity)
+      index->node_integrity.push_back(from.integrity);
+  }
+  index->blocks = std::move(blocks);
+  index->integrities = std::move(integrities);
+  index->strings = std::move(strings);
+  index->nodes.shrink_to_fit();
+  index->blocks.shrink_to_fit();
+  index->integrities.shrink_to_fit();
+  index->strings.pool.shrink_to_fit();
+  return index;
+}
+
+// A strict JSON reader for the asar header, so a generic value tree is never
+// built, not even temporarily.
 class HeaderParser {
  public:
-  HeaderParser(std::string_view json, Index* out, bool keep_integrity)
-      : s_(json), out_(out), keep_integrity_(keep_integrity) {}
+  // The strings of |out| point into |json| if |json_is_kept|.
+  HeaderParser(std::string_view json,
+               bool json_is_kept,
+               ParsedHeader* out,
+               bool keep_integrity)
+      : s_(json), out_(out), keep_integrity_(keep_integrity) {
+    if (json_is_kept && json.size() < Index::kInPool)
+      out_->strings.header = json;
+  }
 
   bool Parse() {
     out_->nodes.emplace_back();
@@ -166,10 +277,20 @@ class HeaderParser {
       ++pos_;
   }
 
+  // |v| is what String() read last.
   Index::Str Intern(std::string_view v) {
-    Index::Str r{static_cast<uint32_t>(out_->pool.size()),
-                 static_cast<uint32_t>(v.size())};
-    out_->pool.append(v);
+    const uint32_t length = static_cast<uint32_t>(v.size());
+    if (string_end_ > v.size() && !out_->strings.header.empty()) {
+      // Something else is there if the string had escapes.
+      const size_t start = string_end_ - v.size();
+      if (s_.substr(start, v.size()) == v && s_[start - 1] == '"')
+        return {static_cast<uint32_t>(start), length};
+    }
+    std::string& pool = out_->strings.pool;
+    CHECK_LT(pool.size(), size_t{Index::kInPool});
+    const Index::Str r{Index::kInPool | static_cast<uint32_t>(pool.size()),
+                       length};
+    pool.append(v);
     return r;
   }
 
@@ -200,8 +321,10 @@ class HeaderParser {
       if (pos_ >= s_.size())
         return false;
       const char c = s_[pos_++];
-      if (c == '"')
+      if (c == '"') {
+        string_end_ = pos_ - 1;
         return true;
+      }
       if (c != '\\')
         return false;  // raw control character
       if (pos_ >= s_.size())
@@ -546,7 +669,7 @@ class HeaderParser {
         continue;
       unique.push_back(kids[i]);
     }
-    Index::Node& p = out_->nodes[parent];
+    ParsedHeader::Node& p = out_->nodes[parent];
     p.first_child = static_cast<uint32_t>(out_->children.size());
     p.child_count = static_cast<uint32_t>(unique.size());
     out_->children.insert(out_->children.end(), unique.begin(), unique.end());
@@ -555,7 +678,8 @@ class HeaderParser {
 
   std::string_view s_;
   size_t pos_ = 0;
-  raw_ptr<Index> out_;
+  size_t string_end_ = 0;  // of the closing quote
+  raw_ptr<ParsedHeader> out_;
   const bool keep_integrity_;
   std::string scratch_;
 };
@@ -570,7 +694,7 @@ uint32_t GetFilesOwner(const Index& index, uint32_t dir, int depth) {
     if (depth >= kMaxLinkDepth)
       return kNone;
     const uint32_t linked =
-        GetNodeFromPath(index, index.View(d.link), depth + 1);
+        GetNodeFromPath(index, d.Link(index.strings), depth + 1);
     if (linked == kNone)
       return kNone;
     return (index.nodes[linked].flags & Index::kFiles) ? linked : kNone;
@@ -609,9 +733,9 @@ bool FillFileInfoWithNode(Archive::FileInfo* info,
                           const Index& index,
                           uint32_t n) {
   const Index::Node& node = index.nodes[n];
-  if (!(node.flags & Index::kSize) || node.size < 0)
+  if (!(node.flags & Index::kSize))
     return false;
-  info->size = static_cast<uint32_t>(node.size);
+  info->size = static_cast<uint32_t>(node.size());
 
   if (node.flags & Index::kUnpacked) {
     info->unpacked = true;
@@ -621,7 +745,7 @@ bool FillFileInfoWithNode(Archive::FileInfo* info,
 
   if (!(node.flags & Index::kOffset))
     return false;
-  const uint64_t relative_offset = node.offset;
+  const uint64_t relative_offset = node.offset();
 
   // Init() guarantees |file_size| >= |header_size|.
   const uint64_t content_size = file_size - header_size;
@@ -636,8 +760,8 @@ bool FillFileInfoWithNode(Archive::FileInfo* info,
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (load_integrity &&
       electron::fuses::IsEmbeddedAsarIntegrityValidationEnabled()) {
-    if (node.integrity != kNone) {
-      const Index::Integrity& rec = index.integrities[node.integrity];
+    if (index.node_integrity[n] != kNone) {
+      const Index::Integrity& rec = index.integrities[index.node_integrity[n]];
       if (rec.has_algorithm && rec.has_hash && rec.has_block_size &&
           rec.block_size > 0 && rec.has_blocks) {
         if (rec.bad_block) {
@@ -759,8 +883,18 @@ bool Archive::Init() {
   }
   file_size_ = static_cast<uint64_t>(file_length);
 
-  buf.resize(size);
-  {
+  bool validate = false;
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  validate = electron::fuses::IsEmbeddedAsarIntegrityValidationEnabled() &&
+             RelativePath().has_value();
+#endif
+
+  // The names in the header are used in place. A header that has to be
+  // validated is copied, so that it is what was validated.
+  const base::span<const uint8_t> mapped_header =
+      validate ? base::span<const uint8_t>() : MappedBytes(buf.size(), size);
+  if (mapped_header.empty()) {
+    buf.resize(size);
     electron::ScopedAllowBlockingForElectron allow_blocking;
     if (!file_.ReadAtCurrentPosAndCheck(buf)) {
       PLOG(ERROR) << "Failed to read header from " << path_.value();
@@ -768,9 +902,10 @@ bool Archive::Init() {
     }
   }
 
-  // A view into |buf|; the header is never copied.
+  // A view into the mapping or |buf|; the header is never copied.
   std::string_view header;
-  const base::Pickle pickle = base::Pickle::WithUnownedBuffer(buf);
+  const base::Pickle pickle = base::Pickle::WithUnownedBuffer(
+      mapped_header.empty() ? base::span<const uint8_t>(buf) : mapped_header);
   if (!base::PickleIterator(pickle).ReadStringPiece(&header)) {
     LOG(ERROR) << "Failed to parse header from " << path_.value();
     return false;
@@ -778,8 +913,7 @@ bool Archive::Init() {
 
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   // Validate header signature if required and possible
-  if (electron::fuses::IsEmbeddedAsarIntegrityValidationEnabled() &&
-      RelativePath().has_value()) {
+  if (validate) {
     std::optional<IntegrityPayload> integrity = HeaderIntegrity();
     if (!integrity.has_value()) {
       LOG(FATAL) << "Failed to get integrity for validatable asar archive: "
@@ -803,16 +937,16 @@ bool Archive::Init() {
 
   // Per-file integrity is only ever read when the header itself was
   // validated, so otherwise it is not kept at all.
-  auto index = std::make_unique<Index>();
-  if (!HeaderParser(header, index.get(), header_validated_).Parse()) {
+  ParsedHeader parsed;
+  std::unique_ptr<const Index> index;
+  if (HeaderParser(header, !mapped_header.empty(), &parsed, header_validated_)
+          .Parse()) {
+    index = std::move(parsed).ToIndex(header_validated_);
+  }
+  if (!index) {
     LOG(ERROR) << "Failed to parse header";
     return false;
   }
-  index->nodes.shrink_to_fit();
-  index->children.shrink_to_fit();
-  index->blocks.shrink_to_fit();
-  index->integrities.shrink_to_fit();
-  index->pool.shrink_to_fit();
 
   header_size_ = 8 + size;
   index_ = std::move(index);
@@ -846,7 +980,7 @@ bool Archive::GetFileInfo(std::string_view path,
   if (n.flags & Index::kLink) {
     if (depth >= kMaxLinkDepth)
       return false;
-    return GetFileInfo(index_->View(n.link), info, depth + 1);
+    return GetFileInfo(n.Link(index_->strings), info, depth + 1);
   }
 
   return FillFileInfoWithNode(info, header_size_, file_size_, header_validated_,
@@ -891,14 +1025,14 @@ bool Archive::Readdir(std::string_view path,
     return false;
 
   const Index::Node& o = index_->nodes[owner];
-  names->reserve(o.child_count);
+  names->reserve(o.child_count());
   if (types)
-    types->reserve(o.child_count);
-  for (uint32_t i = 0; i < o.child_count; ++i) {
-    const uint32_t child = index_->children[o.first_child + i];
+    types->reserve(o.child_count());
+  for (uint32_t i = 0; i < o.child_count(); ++i) {
+    const Index::Node& child = index_->nodes[o.first_child() + i];
     names->emplace_back(index_->Name(child));
     if (types) {
-      const uint16_t f = index_->nodes[child].flags;
+      const uint16_t f = child.flags;
       if ((f & Index::kIsDict) && (f & Index::kLinkKey))
         types->push_back(FileType::kLink);
       else if ((f & Index::kIsDict) && (f & Index::kFilesKey))
@@ -920,7 +1054,7 @@ bool Archive::Realpath(std::string_view path, std::string* realpath) const {
 
   const Index::Node& n = index_->nodes[node];
   if (n.flags & Index::kLink) {
-    *realpath = std::string(index_->View(n.link));
+    *realpath = std::string(n.Link(index_->strings));
     return true;
   }
 

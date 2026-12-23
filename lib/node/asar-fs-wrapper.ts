@@ -1389,8 +1389,9 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     return promisifiedReadFileAsar(pathArgument, options);
   };
 
-  // Below this an external string saves less than its bookkeeping costs.
-  const kMinExternalSize = 4096;
+  // Below this an external string saves less than its bookkeeping costs (about
+  // 150 bytes in the heap, the external pointer table and malloc).
+  const kMinExternalSize = 512;
 
   function readFileFromArchiveSync(
     pathInfo: { asarPath: string; filePath: string },

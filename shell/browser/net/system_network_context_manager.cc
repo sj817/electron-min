@@ -11,12 +11,12 @@
 #include "base/command_line.h"
 #include "base/memory/raw_ptr.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/net/chrome_mojo_proxy_resolver_factory.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/chrome_switches.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/network_service_instance.h"
+#include "electron/buildflags/buildflags.h"
 #include "electron/fuses.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "net/dns/public/dns_over_https_config.h"
@@ -36,6 +36,10 @@
 #include "shell/common/application_info.h"
 #include "shell/common/options_switches.h"
 #include "url/gurl.h"
+
+#if !BUILDFLAG(WEBVIEW3_CORE)
+#include "chrome/browser/net/chrome_mojo_proxy_resolver_factory.h"
+#endif
 
 namespace {
 
@@ -143,7 +147,12 @@ network::mojom::NetworkContext* SystemNetworkContextManager::GetContext() {
     // NetworkService has not yet noticed its pipe was closed. In that case,
     // trying to create a new NetworkContext would fail, anyways, and hopefully
     // a new NetworkContext will be created on the next GetContext() call.
-    content::GetNetworkService();
+    network::mojom::NetworkService* network_service =
+        content::GetNetworkService();
+#if BUILDFLAG(WEBVIEW3_CORE)
+    // Only few apps need this context, the others do without its memory.
+    CreateNetworkContext(network_service);
+#endif
     DCHECK(network_context_);
   }
   return network_context_.get();
@@ -193,8 +202,10 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
 
   network_context_params->enable_referrers = true;
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
   network_context_params->proxy_resolver_factory =
       ChromeMojoProxyResolverFactory::CreateWithSelfOwnedReceiver();
+#endif
 }
 
 // static
@@ -247,9 +258,9 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
   network_service->ConfigureHttpAuthPrefs(CreateHttpAuthDynamicParams());
 
   network_context_.reset();
-  network_service->CreateNetworkContext(
-      network_context_.BindNewPipeAndPassReceiver(),
-      CreateNetworkContextParams());
+#if !BUILDFLAG(WEBVIEW3_CORE)
+  CreateNetworkContext(network_service);
+#endif
 
 #if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
   net::SecureDnsMode default_secure_dns_mode = net::SecureDnsMode::kOff;
@@ -272,6 +283,14 @@ void SystemNetworkContextManager::OnNetworkServiceCreated(
       default_secure_dns_mode, doh_config, additional_dns_query_types_enabled,
       {} /*fallback_doh_nameservers*/);
 #endif
+}
+
+void SystemNetworkContextManager::CreateNetworkContext(
+    network::mojom::NetworkService* network_service) {
+  network_context_.reset();
+  network_service->CreateNetworkContext(
+      network_context_.BindNewPipeAndPassReceiver(),
+      CreateNetworkContextParams());
 }
 
 network::mojom::NetworkContextParamsPtr

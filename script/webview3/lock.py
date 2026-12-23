@@ -2,10 +2,13 @@
 
   python lock.py measure -- node script/webview3/masscode/editor-mem.mjs ...
   python lock.py build -- <siso command>
+  python lock.py light -- <check that does not measure time>
 
 `measure` serialises anything that launches apps or needs a quiet machine;
 `build` serialises use of dist/cr161/src/out. Both take the shared `cpu` lock,
-so a build never runs during a measurement. Waits as long as needed; the OS
+so a build never runs during a measurement. `light` takes only a lock of its own
+and may run next to a build: for checks of correctness and captures of memory,
+but not for anything that measures time. Waits as long as needed; the OS
 releases the lock if the process dies.
 """
 import msvcrt
@@ -34,9 +37,9 @@ def acquire(name):
 
 def main():
   name, sep, *command = sys.argv[1:]
-  if name not in ('measure', 'build') or sep != '--' or not command:
+  if name not in ('measure', 'build', 'light') or sep != '--' or not command:
     raise SystemExit(__doc__)
-  held = [acquire(name), acquire('cpu')]
+  held = [acquire(name)] if name == 'light' else [acquire(name), acquire('cpu')]
   try:
     return subprocess.call(command)
   finally:

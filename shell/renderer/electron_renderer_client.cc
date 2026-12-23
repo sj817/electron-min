@@ -21,6 +21,7 @@
 #include "shell/renderer/electron_api_service_impl.h"
 #include "shell/renderer/electron_render_frame_observer.h"
 #include "shell/renderer/web_worker_observer.h"
+#include "shell/renderer/webview3_mapped_resources.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/platform/web_content_settings_client.h"
 #include "third_party/blink/public/web/web_document.h"
@@ -69,7 +70,11 @@ ElectronRendererClient::ElectronRendererClient()
           NodeBindings::Create(NodeBindings::BrowserEnvironment::kRenderer,
                                uv_default_loop())},
       electron_bindings_{
-          std::make_unique<ElectronBindings>(node_bindings_->uv_loop())} {}
+          std::make_unique<ElectronBindings>(node_bindings_->uv_loop())} {
+  // This client is only used where the sandbox does not keep the renderer from
+  // opening the archive.
+  UseMappedAsarResources();
+}
 
 ElectronRendererClient::~ElectronRendererClient() = default;
 

@@ -72,6 +72,7 @@
 #include <shlobj.h>
 
 #include "shell/common/webview3_cold_memory.h"
+#include "shell/common/webview3_constant_strings.h"
 #endif
 
 #if BUILDFLAG(ENABLE_WIDEVINE)
@@ -461,6 +462,9 @@ void RendererClientBase::DidCreateScriptContext(
     v8::Local<v8::Context> context,
     content::RenderFrame* render_frame) {
   RegisterOomStackTraceCallback(isolate);
+#if BUILDFLAG(IS_WIN)
+  MaybeRecordWebView3ConstantStrings(isolate);
+#endif
 }
 
 bool RendererClientBase::HasScriptsToInject(

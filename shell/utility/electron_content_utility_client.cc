@@ -8,13 +8,12 @@
 
 #include "base/command_line.h"
 #include "content/public/utility/utility_thread.h"
+#include "electron/buildflags/buildflags.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
 #include "mojo/public/cpp/bindings/service_factory.h"
 #include "printing/buildflags/buildflags.h"
 #include "sandbox/policy/mojom/sandbox.mojom.h"
 #include "sandbox/policy/sandbox_type.h"
-#include "services/proxy_resolver/proxy_resolver_factory_impl.h"
-#include "services/proxy_resolver/public/mojom/proxy_resolver.mojom.h"
 #include "services/service_manager/public/cpp/service.h"
 #include "shell/services/node/node_service.h"
 #include "shell/services/node/public/mojom/node_service.mojom.h"
@@ -26,6 +25,11 @@
 #include "chrome/services/util_win/util_win_impl.h"
 #include "shell/common/webview3_cold_memory.h"
 #endif  // BUILDFLAG(IS_WIN)
+
+#if !BUILDFLAG(WEBVIEW3_CORE)
+#include "services/proxy_resolver/proxy_resolver_factory_impl.h"
+#include "services/proxy_resolver/public/mojom/proxy_resolver.mojom.h"
+#endif
 
 #if BUILDFLAG(ENABLE_PRINTING)
 #include "components/services/print_compositor/print_compositor_impl.h"
@@ -93,12 +97,14 @@ auto RunPrintingUnsandboxedPrintBackendHost(
 }
 #endif  // BUILDFLAG(ENABLE_OOP_PRINTING)
 
+#if !BUILDFLAG(WEBVIEW3_CORE)
 auto RunProxyResolver(
     mojo::PendingReceiver<proxy_resolver::mojom::ProxyResolverFactory>
         receiver) {
   return std::make_unique<proxy_resolver::ProxyResolverFactoryImpl>(
       std::move(receiver));
 }
+#endif
 
 auto RunNodeService(mojo::PendingReceiver<node::mojom::NodeService> receiver) {
   return std::make_unique<electron::NodeService>(std::move(receiver));
@@ -159,7 +165,9 @@ void ElectronContentUtilityClient::RegisterMainThreadServices(
 
 void ElectronContentUtilityClient::RegisterIOThreadServices(
     mojo::ServiceFactory& services) {
+#if !BUILDFLAG(WEBVIEW3_CORE)
   services.Add(RunProxyResolver);
+#endif
 }
 
 }  // namespace electron

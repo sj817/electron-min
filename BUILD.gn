@@ -1949,6 +1949,14 @@ if (is_mac) {
     }
   }
 
+  config("webview3_fixed_address") {
+    # Addresses of the executable are in v8_read_only_heap.bin.
+    ldflags = [
+      "/DYNAMICBASE:NO",
+      "/HIGHENTROPYVA:NO",
+    ]
+  }
+
   executable("electron_app") {
     output_name = electron_project_name
 
@@ -2057,6 +2065,10 @@ if (is_mac) {
         "//build/config/win:windowed",
         "//build/config/win:delayloads",
       ]
+      if (webview3_core) {
+        # After the default configs, which ask for the opposite.
+        configs += [ ":webview3_fixed_address" ]
+      }
 
       if (current_cpu == "x86") {
         # Set the initial stack size to 0.5MiB, instead of the 1.5MiB needed by

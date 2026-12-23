@@ -75,6 +75,7 @@
 #include "base/win/win_util.h"
 #include "chrome/child/v8_crashpad_support_win.h"
 #include "shell/common/webview3_cold_memory.h"
+#include "shell/common/webview3_constant_strings.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -327,6 +328,10 @@ void ElectronMainDelegate::PreSandboxStartup() {
       process_type == ::switches::kUtilityProcess) {
     SetUpWebView3ReadOnlyHeap();
   }
+#if BUILDFLAG(IS_WIN)
+  if (process_type.empty() || process_type == ::switches::kRendererProcess)
+    SetUpWebView3ConstantStrings(process_type);
+#endif
 #endif
 
 #if !BUILDFLAG(IS_WIN)

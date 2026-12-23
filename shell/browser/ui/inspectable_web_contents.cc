@@ -586,6 +586,8 @@ std::u16string InspectableWebContents::GetDevToolsTitle() {
 void InspectableWebContents::AttachTo(
     scoped_refptr<content::DevToolsAgentHost> host) {
   Detach();
+  if (!host)
+    return;
   agent_host_ = std::move(host);
   // We could use ForceAttachClient here if problem arises with
   // devtools multiple session support.
