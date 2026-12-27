@@ -17,10 +17,12 @@
 #include "base/synchronization/lock.h"
 #include "base/system/sys_info.h"
 #include "electron/mas.h"
-#include "services/resource_coordinator/public/cpp/memory_instrumentation/global_memory_dump.h"
-#include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
-// #include
-// "services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom.h"
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include <psapi.h>
+#undef GetProcessMemoryInfo
+#endif
 #include "shell/browser/browser.h"
 #include "shell/common/application_info.h"
 #include "shell/common/gin_converters/file_path_converter.h"
@@ -217,11 +219,7 @@ v8::Local<v8::Promise> ElectronBindings::GetProcessMemoryInfo(
     return handle;
   }
 
-  memory_instrumentation::MemoryInstrumentation::GetInstance()
-      ->RequestGlobalDumpForPid(
-          base::GetCurrentProcId(), {} /* allocator_dump_names */,
-          base::BindOnce(&ElectronBindings::DidReceiveMemoryDump,
-                         std::move(promise), base::GetCurrentProcId()));
+  ResolveProcessMemoryInfo(std::move(promise), base::GetCurrentProcId());
   return handle;
 }
 
@@ -238,42 +236,45 @@ v8::Local<v8::Value> ElectronBindings::GetBlinkMemoryInfo(
 }
 
 // static
-void ElectronBindings::DidReceiveMemoryDump(
+void ElectronBindings::ResolveProcessMemoryInfo(
     gin_helper::Promise<gin_helper::Dictionary> promise,
-    base::ProcessId target_pid,
-    const memory_instrumentation::mojom::RequestOutcome outcome,
-    std::unique_ptr<memory_instrumentation::GlobalMemoryDump> global_dump) {
+    base::ProcessId target_pid) {
   DCHECK(electron::IsBrowserProcess());
   v8::Isolate* isolate = promise.isolate();
   v8::HandleScope handle_scope(isolate);
   v8::Local<v8::Context> local_context = promise.GetContext();
   v8::Context::Scope context_scope(local_context);
 
-  if (outcome != memory_instrumentation::mojom::RequestOutcome::kSuccess) {
+#if BUILDFLAG(IS_WIN)
+  HANDLE handle = target_pid == ::GetCurrentProcessId()
+                      ? ::GetCurrentProcess()
+                      : ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                                          PROCESS_VM_READ,
+                                      FALSE, target_pid);
+  if (!handle) {
     promise.RejectWithErrorMessage("Failed to create memory dump");
     return;
   }
-
-  bool resolved = false;
-  for (const memory_instrumentation::GlobalMemoryDump::ProcessDump& dump :
-       global_dump->process_dumps()) {
-    if (target_pid == dump.pid()) {
-      auto dict = gin_helper::Dictionary::CreateEmpty(isolate);
-      const auto& osdump = dump.os_dump();
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
-      dict.Set("residentSet", osdump.resident_set_kb);
+  PROCESS_MEMORY_COUNTERS_EX pmc = {};
+  pmc.cb = sizeof(pmc);
+  const BOOL ok = ::K32GetProcessMemoryInfo(
+      handle, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+  if (handle != ::GetCurrentProcess()) {
+    ::CloseHandle(handle);
+  }
+  if (!ok) {
+    promise.RejectWithErrorMessage("Failed to create memory dump");
+    return;
+  }
+  auto dict = gin_helper::Dictionary::CreateEmpty(isolate);
+  // Match os_metrics_win.cc: WorkingSetSize/1024, PrivateUsage/1024.
+  dict.Set("residentSet", static_cast<uint32_t>(pmc.WorkingSetSize / 1024));
+  dict.Set("private", static_cast<uint32_t>(pmc.PrivateUsage / 1024));
+  dict.Set("shared", static_cast<uint32_t>(0));
+  promise.Resolve(dict);
+#else
+  promise.RejectWithErrorMessage("Memory Info is not supported");
 #endif
-      dict.Set("private", osdump.private_footprint_kb);
-      dict.Set("shared", osdump.shared_footprint_kb);
-      promise.Resolve(dict);
-      resolved = true;
-      break;
-    }
-  }
-  if (!resolved) {
-    promise.RejectWithErrorMessage(
-        R"(Failed to find current process memory details in memory dump)");
-  }
 }
 
 // static

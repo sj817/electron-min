@@ -52,7 +52,6 @@ if (_v8_embedder_override != "") {
 }
 
 # TODO: this breaks mksnapshot
-v8_enable_snapshot_native_code_counters = false
 
 # we use this api
 v8_enable_javascript_promise_hooks = true
@@ -116,16 +115,6 @@ use_on_device_model_service = false
 # itself (//electron:chromium_licenses), so skip the duplicate license scan
 # in //components/resources:about_credits.
 generate_about_credits = false
-
-# Blink's crowdsourced V8 compile hints producer randomly selects 0.5% of
-# renderer processes (Windows only) to compile every http(s) script from
-# source -- deliberately not consuming an existing code cache, and neither
-# consuming nor producing local compile hints -- so that it can record which
-# functions were compiled to UKM. The consumer half lives in chrome/browser
-# and needs OptimizationGuide, and there is no UKM backend here, so this only
-# ever costs a cold-cache page load. Build the stub producer (as Android
-# does) instead.
-produce_v8_compile_hints = false
 
 # Track which grit resource IDs the linked binary actually references and
 # repack the locale .pak files with only those strings. Enabled for both

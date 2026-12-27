@@ -7,7 +7,6 @@
 
 #include "gin/converter.h"
 #include "services/device/public/mojom/usb_device.mojom.h"
-#include "shell/browser/usb/usb_chooser_context.h"
 #include "shell/common/gin_converters/value_converter.h"
 
 namespace gin {
@@ -17,8 +16,7 @@ struct Converter<device::mojom::UsbDeviceInfoPtr> {
   static v8::Local<v8::Value> ToV8(
       v8::Isolate* isolate,
       const device::mojom::UsbDeviceInfoPtr& device) {
-    base::Value value = electron::UsbChooserContext::DeviceInfoToValue(*device);
-    return gin::ConvertToV8(isolate, value);
+    return v8::Null(isolate);
   }
 };
 

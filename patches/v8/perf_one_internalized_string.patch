@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Electron Scripts <scripts@electron>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: perf: one internalized string
+
+See dist/webview3/cut, merged for WebView3 v34.
+
+diff --git a/src/objects/constant-strings-inl.h b/src/objects/constant-strings-inl.h
+--- a/src/objects/constant-strings-inl.h
++++ b/src/objects/constant-strings-inl.h
+@@ -52,9 +52,11 @@
+                                           base::Vector<const Char> chars) {
+   if (!is_available() || chars.size() < kMinLength) return {};
+   SequentialStringKey<Char> key(chars, HashSeed(isolate));
+-  Tagged<String> string = Find(isolate, &key);
+-  if (string.is_null()) return {};
+-  return handle(string, isolate);
++  if (Find(isolate, &key).is_null()) return {};
++  // The startup snapshot may have put the same string into the string table. Two
++  // internalized strings with the same contents would not be equal.
++  return indirect_handle(
++      isolate->string_table()->TryLookupKey(isolate, &key).value(), isolate);
+ }
+ 
+ }  // namespace internal
+diff --git a/src/objects/string-table.cc b/src/objects/string-table.cc
+--- a/src/objects/string-table.cc
++++ b/src/objects/string-table.cc
+@@ -471,6 +471,10 @@
+ StringTable::TryLookupKey(Isolate* isolate, TwoByteStringKey* key);
+ template std::optional<DirectHandle<InternalizedString>>
+ StringTable::TryLookupKey(Isolate* isolate, SeqTwoByteSubStringKey* key);
++template std::optional<DirectHandle<InternalizedString>>
++StringTable::TryLookupKey(LocalIsolate* isolate, OneByteStringKey* key);
++template std::optional<DirectHandle<InternalizedString>>
++StringTable::TryLookupKey(LocalIsolate* isolate, TwoByteStringKey* key);
+ 
+ template <typename StringTableKey, typename IsolateT>
+ DirectHandle<InternalizedString> StringTable::LookupKey(IsolateT* isolate,

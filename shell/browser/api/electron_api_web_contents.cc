@@ -111,7 +111,6 @@
 #include "printing/buildflags/buildflags.h"
 #include "services/network/public/cpp/web_sandbox_flags.h"
 #include "services/network/public/mojom/web_sandbox_flags.mojom-shared.h"
-#include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "shell/browser/api/electron_api_app.h"
 #include "shell/browser/api/electron_api_browser_window.h"
@@ -6217,11 +6216,7 @@ v8::Local<v8::Promise> WebContents::GetProcessMemoryInfo(gin::Arguments* args) {
   }
 
   auto pid = process->GetProcess().Pid();
-  memory_instrumentation::MemoryInstrumentation::GetInstance()
-      ->RequestGlobalDumpForPid(
-          pid, std::vector<std::string>(),
-          base::BindOnce(&ElectronBindings::DidReceiveMemoryDump,
-                         std::move(promise), pid));
+  ElectronBindings::ResolveProcessMemoryInfo(std::move(promise), pid);
   return handle;
 }
 

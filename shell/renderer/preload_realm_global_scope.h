@@ -41,11 +41,6 @@ class PreloadRealmGlobalScope final : public ScriptWrappable,
   scoped_refptr<base::SingleThreadTaskRunner> GetTaskRunner(
       TaskType task_type) override;
 
-  // UseCounter:
-  void CountUse(mojom::blink::WebFeature feature) override;
-  void CountDeprecation(mojom::blink::WebFeature feature) override;
-  void CountWebDXFeature(mojom::blink::WebDXFeature feature) override;
-
   // ExecutionContext:
   bool IsShadowRealmGlobalScope() const override;
   ExecutionContext* GetRootExecutionContext() override;

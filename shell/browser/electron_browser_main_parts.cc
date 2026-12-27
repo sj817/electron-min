@@ -22,7 +22,14 @@
 #include "base/time/time.h"
 #include "chrome/browser/icon_manager.h"
 #include "electron/buildflags/buildflags.h"
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(WEBVIEW3_CORE)
+#include "chrome/browser/ui/color/chrome_color_id.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_mixer.h"
+#include "ui/color/color_provider.h"
+#include "ui/color/color_recipe.h"
+#include "ui/color/color_transform.h"
+#elif !BUILDFLAG(IS_MIN_ELECTRON)
 #include "chrome/browser/ui/color/chrome_color_mixers.h"
 #endif
 #include "chrome/common/chrome_switches.h"
@@ -86,7 +93,6 @@
 #include "base/environment.h"
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
 #if !BUILDFLAG(IS_MIN_ELECTRON)
-#include "device/bluetooth/bluetooth_adapter_factory.h"
 #include "device/bluetooth/dbus/bluez_dbus_manager.h"
 #include "device/bluetooth/dbus/dbus_bluez_manager_wrapper_linux.h"
 #endif
@@ -149,6 +155,32 @@
 namespace electron {
 
 namespace {
+
+#if BUILDFLAG(WEBVIEW3_CORE)
+// Black or white, whichever Windows itself would draw on |background|.
+ui::ColorTransform CaptionButtonForeground(ui::ColorTransform background) {
+  return base::BindRepeating(
+      [](ui::ColorTransform background, SkColor input,
+         const ui::ColorMixer& mixer) {
+        const SkColor color = background.Run(input, mixer);
+        const float luma = 0.25f * SkColorGetR(color) +
+                           0.625f * SkColorGetG(color) +
+                           0.125f * SkColorGetB(color);
+        return luma <= 128.0f ? SK_ColorWHITE : SK_ColorBLACK;
+      },
+      std::move(background));
+}
+
+// The two colors of Chrome's set of about a thousand that this runtime uses.
+void AddCaptionButtonColorMixer(ui::ColorProvider* provider,
+                                const ui::ColorProviderKey& key) {
+  ui::ColorMixer& mixer = provider->AddMixer();
+  mixer[kColorCaptionButtonForegroundActive] =
+      CaptionButtonForeground(ui::kColorFrameActive);
+  mixer[kColorCaptionButtonForegroundInactive] =
+      CaptionButtonForeground(ui::kColorFrameInactive);
+}
+#endif  // BUILDFLAG(WEBVIEW3_CORE)
 
 #if BUILDFLAG(IS_LINUX)
 class LinuxUiGetterImpl : public ui::LinuxUiGetter {
@@ -282,7 +314,10 @@ int ElectronBrowserMainParts::PreEarlyInitialization() {
   }
 #endif
 
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(WEBVIEW3_CORE)
+  ui::ColorProviderManager::Get().AppendColorProviderInitializer(
+      base::BindRepeating(AddCaptionButtonColorMixer));
+#elif !BUILDFLAG(IS_MIN_ELECTRON)
   ui::ColorProviderManager::Get().AppendColorProviderInitializer(
       base::BindRepeating(AddChromeColorMixers));
 #endif
@@ -535,7 +570,6 @@ void ElectronBrowserMainParts::PostDestroyThreads() {
   extensions::ExtensionsBrowserClient::Set(nullptr);
 #endif
 #if BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MIN_ELECTRON)
-  device::BluetoothAdapterFactory::Shutdown();
   bluez::DBusBluezManagerWrapperLinux::Shutdown();
 #endif
   fake_browser_process_->PostDestroyThreads();

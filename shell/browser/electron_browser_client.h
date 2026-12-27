@@ -42,10 +42,6 @@ class SSLCertRequestInfo;
 
 namespace electron {
 
-class ElectronBluetoothDelegate;
-class ElectronHidDelegate;
-class ElectronSerialDelegate;
-class ElectronUsbDelegate;
 class ElectronWebAuthenticationDelegate;
 class NotificationPresenter;
 class PlatformNotificationService;
@@ -116,18 +112,15 @@ class ElectronBrowserClient : public content::ContentBrowserClient,
   void BindHostReceiverForRenderer(
       content::RenderProcessHost* render_process_host,
       mojo::GenericPendingReceiver receiver) override;
-  void ExposeInterfacesToRenderer(
-      service_manager::BinderRegistry* registry,
-      blink::AssociatedInterfaceRegistry* associated_registry,
-      content::RenderProcessHost* render_process_host) override;
-  void RegisterBrowserInterfaceBindersForFrame(
+  bool BindAssociatedInterfaceForRenderer(
+      content::RenderProcessHost* render_process_host,
+      mojo::GenericPendingAssociatedReceiver& receiver) override;
+  bool BindBrowserInterfaceForFrame(
       content::RenderFrameHost* render_frame_host,
-      mojo::BinderMapWithContext<content::RenderFrameHost*>* map) override;
-  void RegisterBrowserInterfaceBindersForServiceWorker(
-      content::BrowserContext* browser_context,
+      mojo::GenericPendingReceiver& receiver) override;
+  bool BindBrowserInterfaceForServiceWorker(
       const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
-      mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>*
-          map) override;
+      mojo::GenericPendingReceiver& receiver) override;
 #if BUILDFLAG(IS_LINUX)
   void GetAdditionalMappedFilesForChildProcess(
       const base::CommandLine& command_line,
@@ -181,7 +174,6 @@ class ElectronBrowserClient : public content::ContentBrowserClient,
   void RenderProcessWillLaunch(content::RenderProcessHost* host) override;
   content::SpeechRecognitionManagerDelegate*
   CreateSpeechRecognitionManagerDelegate() override;
-  content::TtsPlatform* GetTtsPlatform() override;
 
   void OverrideWebPreferences(content::WebContents* web_contents,
                               content::SiteInstance& main_frame_site,
@@ -325,12 +317,13 @@ class ElectronBrowserClient : public content::ContentBrowserClient,
       bool is_for_isolated_world,
       bool is_for_service_worker,
       network::mojom::URLLoaderFactoryParams* factory_params) override;
-  void RegisterAssociatedInterfaceBindersForRenderFrameHost(
+  bool BindAssociatedInterfaceForFrame(
       content::RenderFrameHost& render_frame_host,
-      blink::AssociatedInterfaceRegistry& associated_registry) override;
-  void RegisterAssociatedInterfaceBindersForServiceWorker(
+      mojo::GenericPendingAssociatedReceiver& receiver) override;
+  bool BindAssociatedInterfaceForServiceWorker(
       const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
-      blink::AssociatedInterfaceRegistry& associated_registry) override;
+      const std::string& interface_name,
+      mojo::ScopedInterfaceEndpointHandle& handle) override;
 
 #if BUILDFLAG(ENABLE_PROMPT_API)
   void BindAIManager(
@@ -453,10 +446,6 @@ class ElectronBrowserClient : public content::ContentBrowserClient,
   // ProxyingWebSocket classes.
   uint64_t next_id_ = 0;
 
-  std::unique_ptr<ElectronSerialDelegate> serial_delegate_;
-  std::unique_ptr<ElectronBluetoothDelegate> bluetooth_delegate_;
-  std::unique_ptr<ElectronUsbDelegate> usb_delegate_;
-  std::unique_ptr<ElectronHidDelegate> hid_delegate_;
   std::unique_ptr<ElectronWebAuthenticationDelegate>
       web_authentication_delegate_;
 };

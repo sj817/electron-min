@@ -154,8 +154,6 @@ class OffScreenRenderWidgetHostView
   void CancelSuccessfulPresentationTimeRequestForHostAndDelegate() final;
   viz::SurfaceId GetCurrentSurfaceId() const override;
   bool HasSavedCompositorFrame() const override;
-  std::unique_ptr<content::SyntheticGestureTarget>
-  CreateSyntheticGestureTarget() override;
   void ImeCompositionRangeChanged(
       const gfx::Range&,
       const std::optional<std::vector<gfx::Rect>>& character_bounds) override {}

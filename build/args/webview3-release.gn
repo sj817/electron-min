@@ -71,7 +71,6 @@ webnn_use_tflite = false
 webnn_use_litert = false
 
 # WebView3 uses local media playback, without RTC or video encoding.
-is_p2p_enabled = false
 enable_libaom = false
 media_use_openh264 = false
 media_use_rust_openh264 = false
@@ -81,6 +80,7 @@ media_use_iamf_tools = false
 enable_widevine = false
 enable_library_cdms = false
 enable_media_remoting = false
+enable_vrp_flags = false  # flags for bug bounty testers
 enable_platform_encrypted_dolby_vision = false
 enable_platform_dolby_vision = false
 enable_hls_demuxer = false
@@ -106,7 +106,6 @@ enable_supervised_users = false
 
 # Memory (script/webview3/memory-report.md).
 v8_support_la57 = false  # 16 instead of 32 bytes per JS dispatch table entry
-v8_enable_descriptor_array_lookup_table = false
 # Space for the app's constant strings (v8/include/v8-constant-strings.h).
 v8_contiguous_compressed_ro_space_size_mb = 32
 webview3_memory_preset = 1  # default: V8 young generation of at most 1 MiB per half
@@ -116,4 +115,24 @@ webview3_data_order_file = "//electron/build/webview3/data_order.txt"  # B3
 # JavaScript runs in the interpreter until TurboFan compiles it. The two
 # compilers in between cost 5 MiB of code and metadata in an app.
 v8_enable_sparkplug = false
-v8_enable_maglev = false
+v8_enable_etw_stack_walking = false  # no JavaScript stacks in Windows Performance Analyzer
+v8_enable_temporal_support = false  # C2: drop Temporal API and Rust temporal_rs (~0.74 MiB)
+v8_use_checked_in_generated_headers = false  # v8/src/gen no longer matches: classes and builtins were removed
+
+# Traces are protobufs; nothing converts them to JSON, so the trace processor
+# is not linked.
+use_perfetto_trace_processor = false
+v8_use_perfetto_json_export = false
+
+# One text shaper: HarfBuzz, as in Blink.
+enable_harfrust = false
+
+# DirectWrite and Fontations draw the fonts. FreeType is for PDFs.
+enable_freetype = false
+
+# A sampling search for memory errors that Electron never starts.
+enable_gwp_asan_malloc = false
+enable_gwp_asan_partitionalloc = false
+
+# B1: drop JPEG XL image decoder and Rust jxl/jxl_transforms (~1.95 MiB).
+enable_jxl_decoder = false

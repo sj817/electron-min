@@ -1928,8 +1928,8 @@ void ConfigureHostResolver(v8::Isolate* isolate,
 
   bool enable_built_in_resolver =
       base::FeatureList::IsEnabled(net::features::kAsyncDns);
-  bool enable_happy_eyeballs_v3 =
-      base::FeatureList::IsEnabled(net::features::kHappyEyeballsV3);
+  // WebView3: Happy Eyeballs v3 (HttpStreamPool) disabled.
+  bool enable_happy_eyeballs_v3 = false;
   bool additional_dns_query_types_enabled = true;
 
   if (opts.Has("enableBuiltInResolver") &&

@@ -14,10 +14,8 @@
 #include <string>
 
 #include "chrome/browser/browser_process.h"
-#include "components/embedder_support/origin_trials/origin_trials_settings_storage.h"
 #include "electron/buildflags/buildflags.h"
 #include "printing/buildflags/buildflags.h"
-#include "services/network/public/cpp/network_quality_tracker.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "shell/browser/net/system_network_context_manager.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
@@ -91,8 +89,6 @@ class BrowserProcessImpl : public BrowserProcess {
   NotificationPlatformBridge* notification_platform_bridge() override;
   SystemNetworkContextManager* system_network_context_manager() override;
   network::NetworkQualityTracker* network_quality_tracker() override;
-  embedder_support::OriginTrialsSettingsStorage*
-  GetOriginTrialsSettingsStorage() override;
   policy::ChromeBrowserPolicyConnector* browser_policy_connector() override;
   policy::PolicyService* policy_service() override;
   IconManager* icon_manager() override;
@@ -167,7 +163,6 @@ class BrowserProcessImpl : public BrowserProcess {
 #if BUILDFLAG(IS_LINUX)
   std::string selected_linux_storage_backend_;
 #endif
-  embedder_support::OriginTrialsSettingsStorage origin_trials_settings_storage_;
 
   scoped_refptr<ValueMapPrefStore> in_memory_pref_store_;
   scoped_refptr<electron::ResolveProxyHelper> resolve_proxy_helper_;

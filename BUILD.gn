@@ -863,7 +863,6 @@ source_set("electron_lib") {
            !is_min_electron_build)
     sources -= filter_include(sources, [
                                "shell/browser/electron_web_ui_controller_factory.*",
-                               "shell/browser/ui/webui/accessibility_ui.*",
                                "shell/browser/ui/devtools_*",
                                "shell/browser/ui/draggable_region_debugger.*",
                                "shell/browser/api/electron_api_debugger.*",

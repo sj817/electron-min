@@ -56,21 +56,15 @@ void InitializeFeatureList() {
   //
   // WebView3: these open a database at startup, used or not. Apps can turn them
   // back on with --enable-features.
-  // - Bounce tracking mitigations delete site data of cross-site trackers
-  //   behind the app's back.
-  // - The declarative performance observer is an origin trial for reporting
-  //   page load failures.
   // - Compression dictionaries only make some downloads smaller; servers fall
   //   back to ordinary compression.
   // This one costs a thread: the network service has enough room on the IO
   // thread.
   for (const std::string_view feature :
        {std::string_view(features::kSpareRendererForSitePerProcess.name),
-        std::string_view(features::kBtm.name),
         std::string_view(
             network::features::kCompressionDictionaryTransport.name),
-        std::string_view(content::kNetworkServiceDedicatedThread.name),
-        std::string_view("DeclarativePerformanceObserver")}) {
+        std::string_view(content::kNetworkServiceDedicatedThread.name)}) {
     if (!std::ranges::any_of(
             base::FeatureList::SplitFeatureListString(enable_features),
             [feature](std::string_view entry) {

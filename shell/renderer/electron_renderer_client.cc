@@ -9,7 +9,6 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
-#include "components/cdm/renderer/key_system_support_update.h"
 #include "content/public/renderer/render_frame.h"
 #include "net/http/http_request_headers.h"
 #include "shell/common/api/electron_bindings.h"
@@ -146,9 +145,8 @@ std::unique_ptr<media::KeySystemSupportRegistration>
 ElectronRendererClient::GetSupportedKeySystems(
     content::RenderFrame* render_frame,
     media::GetSupportedKeySystemsCB cb) {
-  return cdm::GetSupportedKeySystemsUpdates(render_frame,
-                                            /*can_persist_data=*/true,
-                                            std::move(cb));
+  std::move(cb).Run({}, {});
+  return nullptr;
 }
 
 void ElectronRendererClient::DidCreateScriptContext(

@@ -34,9 +34,10 @@ def check_node_slice(build):
 
 
 def check_video_slice(build):
+    net_flags = (build / "gen/services/network/public/cpp/network_service_buildflags.h").read_text()
+    require("BUILDFLAG_INTERNAL_IS_P2P_ENABLED() (1)" not in net_flags,
+            "Unexpected media build flag IS_P2P_ENABLED")
     for header, flags in (
-        ("services/network/public/cpp/network_service_buildflags.h",
-         {"IS_P2P_ENABLED": 0}),
         ("media/media_buildflags.h",
          {"ENABLE_LIBAOM": 0, "ENABLE_OPENH264": 0, "ENABLE_RUST_OPENH264": 0,
           "ENABLE_LIBVPX": 1, "ENABLE_DAV1D_DECODER": 1, "ENABLE_AV1_DECODER": 1}),
@@ -48,12 +49,12 @@ def check_video_slice(build):
     link = (build / "obj/electron/electron_app.ninja").read_text(encoding="utf-8")
     for token in ("obj/third_party/libaom/", "obj/third_party/openh264",
                   "/create_modular_peer_connection_factory.lib",
+                  "/rtc_internal_video_codecs.lib",
                   "/rtc_audio_video.lib", "/rtc_pc.lib",
                   "/vpx_video_encoder.obj", "/d3d12_video_encode_accelerator.obj",
                   "/media_foundation_video_encode_accelerator_win.obj"):
         require(token not in link, f"Unexpected RTC or encoder dependency {token}")
-    # Blink still references the internal factories in its software codec probes.
-    for token in ("/rtc_internal_video_codecs.lib", "/dav1d_video_decoder.obj", "/libvpx.lib"):
+    for token in ("/dav1d_video_decoder.obj", "/libvpx.lib"):
         require(token in link, f"Missing playback dependency {token}")
 
 

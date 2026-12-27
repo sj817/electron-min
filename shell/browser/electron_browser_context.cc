@@ -63,13 +63,9 @@
 #include "shell/browser/net/resolve_proxy_helper.h"
 #include "shell/browser/net/url_loader_factory_gate.h"
 #include "shell/browser/protocol_registry.h"
-#include "shell/browser/serial/serial_chooser_context.h"
 #include "shell/browser/special_storage_policy.h"
 #include "shell/browser/ui/inspectable_web_contents.h"
 #include "electron/buildflags/buildflags.h"
-#if !BUILDFLAG(WEBVIEW3_CORE)
-#include "shell/browser/ui/webui/accessibility_ui.h"
-#endif
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_view_manager.h"
 #include "shell/browser/zoom_level_delegate.h"
@@ -272,6 +268,17 @@ std::string MakePartitionName(const std::string& input) {
     return content::DesktopMediaID::Parse(audio_device_ids.front());
   return {};
 }
+
+#if BUILDFLAG(IS_WIN)
+constexpr std::string_view kDeviceInstanceIdKey = "device_instance_id";
+#else
+constexpr std::string_view kVendorIdKey = "vendor_id";
+constexpr std::string_view kProductIdKey = "product_id";
+constexpr std::string_view kSerialNumberKey = "serial_number";
+#if BUILDFLAG(IS_MAC)
+constexpr std::string_view kUsbDriverKey = "usb_driver";
+#endif
+#endif
 
 bool DoesDeviceMatch(const base::Value& device,
                      const base::Value& device_to_compare,
@@ -499,9 +506,6 @@ void ElectronBrowserContext::InitPrefs() {
   MediaDeviceIDSalt::RegisterPrefs(registry.get());
   ZoomLevelDelegate::RegisterPrefs(registry.get());
   PrefProxyConfigTrackerImpl::RegisterPrefs(registry.get());
-#if !BUILDFLAG(WEBVIEW3_CORE)
-  ElectronAccessibilityUIMessageHandler::RegisterPrefs(registry.get());
-#endif
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   if (!in_memory_)
     extensions::ExtensionPrefs::RegisterProfilePrefs(registry.get());

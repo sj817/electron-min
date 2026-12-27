@@ -10,7 +10,6 @@
 #include "content/public/browser/web_ui_controller.h"
 #include "content/public/common/url_constants.h"
 #include "electron/buildflags/buildflags.h"
-#include "shell/browser/ui/webui/accessibility_ui.h"
 
 #if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
 #include "shell/browser/ui/devtools_ui.h"
@@ -38,11 +37,6 @@ content::WebUI::TypeID ElectronWebUIControllerFactory::GetWebUIType(
     return this;
   }
 #endif
-  if (host == chrome::kChromeUIAccessibilityHost &&
-      url.SchemeIs(content::kChromeUIScheme)) {
-    return this;
-  }
-
   return content::WebUI::kNoWebUI;
 }
 
@@ -68,9 +62,6 @@ ElectronWebUIControllerFactory::CreateWebUIControllerForURL(
     return std::make_unique<DevToolsUI>(browser_context, web_ui);
   }
 #endif
-
-  if (host == chrome::kChromeUIAccessibilityHost)
-    return std::make_unique<ElectronAccessibilityUI>(web_ui);
 
   return {};
 }
