@@ -18,7 +18,6 @@
 #include "base/no_destructor.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
-#include "components/spellcheck/renderer/spellcheck.h"
 #include "content/public/renderer/render_frame.h"
 #include "content/public/renderer/render_frame_observer.h"
 #include "content/public/renderer/render_frame_visitor.h"
@@ -43,7 +42,9 @@
 #include "shell/common/options_switches.h"
 #include "shell/common/web_contents_utility.mojom.h"
 #include "shell/renderer/api/electron_api_context_bridge.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/renderer/api/electron_api_spell_check_client.h"
+#endif
 #include "shell/renderer/electron_render_frame_observer.h"
 #include "shell/renderer/inserted_css.h"
 #include "shell/renderer/renderer_client_base.h"
@@ -114,12 +115,14 @@ namespace api {
 
 namespace {
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 class SpellCheckerHolder;
 
 std::set<SpellCheckerHolder*>& GetSpellCheckerHolderInstances() {
   static base::NoDestructor<std::set<SpellCheckerHolder*>> instances;
   return *instances;
 }
+#endif
 
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
 
@@ -268,6 +271,7 @@ class ScriptExecutionCallback {
   CompletionCallback callback_;
 };
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 class FrameSetSpellChecker : public content::RenderFrameVisitor {
  public:
   FrameSetSpellChecker(raw_ptr<SpellCheckClient> spell_check_client,
@@ -346,6 +350,7 @@ class SpellCheckerHolder final : private content::RenderFrameObserver {
  private:
   std::unique_ptr<SpellCheckClient> spell_check_client_;
 };
+#endif
 
 class WebFrameRenderer final
     : public gin::Wrappable<WebFrameRenderer>,
@@ -383,8 +388,10 @@ class WebFrameRenderer final
             "setIsolatedWorldInfo")
         .SetMethod<&WebFrameRenderer::GetResourceUsage>("getResourceUsage")
         .SetMethod<&WebFrameRenderer::ClearCache>("clearCache")
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
         .SetMethod<&WebFrameRenderer::SetSpellCheckProvider>(
             "setSpellCheckProvider")
+#endif
         // Frame navigators
         .SetMethod<&WebFrameRenderer::FindFrameByToken>("findFrameByToken")
         .SetMethod<&WebFrameRenderer::FindFrameByRoutingId>(
@@ -612,6 +619,7 @@ class WebFrameRenderer final
     web_view->SetInitialPageScaleOverride(1.f);
   }
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   void SetSpellCheckProvider(gin_helper::ErrorThrower thrower,
                              v8::Isolate* isolate,
                              const std::string& language,
@@ -643,6 +651,7 @@ class WebFrameRenderer final
     // Attach the spell checker to RenderFrame.
     new SpellCheckerHolder(render_frame, std::move(spell_check_client));
   }
+#endif
 
   void InsertText(v8::Isolate* isolate, const std::string& text) {
     content::RenderFrame* render_frame;

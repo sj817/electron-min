@@ -20,7 +20,9 @@ declare namespace NodeJS {
   interface FeaturesBinding {
     isBuiltinSpellCheckerEnabled(): boolean;
     isPDFViewerEnabled(): boolean;
+    isExtensionsEnabled(): boolean;
     isPrintingEnabled(): boolean;
+    isContentTracingEnabled(): boolean;
     isPromptAPIEnabled(): boolean;
     isComponentBuild(): boolean;
     isRunAsNodeEnabled(): boolean;
@@ -70,6 +72,7 @@ declare namespace NodeJS {
     realpath(path: string): string | false;
     copyFileOut(path: string): string | false;
     getFdAndValidateIntegrityLater(): number | -1;
+    readExternalAsciiString(offset: number, size: number): string | undefined;
   }
 
   interface AsarBinding {
@@ -321,17 +324,17 @@ type StringContext = 'TrustedHTML' | 'TrustedScript' | 'TrustedScriptURL';
 // https://w3c.github.io/webappsec-trusted-types/dist/spec/#typedef-trustedtypepolicy
 
 interface TrustedTypePolicy {
-  createHTML(input: string, ...arguments: any[]): TrustedHTML;
-  createScript(input: string, ...arguments: any[]): TrustedScript;
-  createScriptURL(input: string, ...arguments: any[]): TrustedScriptURL;
+  createHTML(input: string, ...args: any[]): TrustedHTML;
+  createScript(input: string, ...args: any[]): TrustedScript;
+  createScriptURL(input: string, ...args: any[]): TrustedScriptURL;
 }
 
 // https://w3c.github.io/webappsec-trusted-types/dist/spec/#typedef-trustedtypepolicyoptions
 
 interface TrustedTypePolicyOptions {
-  createHTML?: (input: string, ...arguments: any[]) => TrustedHTML;
-  createScript?: (input: string, ...arguments: any[]) => TrustedScript;
-  createScriptURL?: (input: string, ...arguments: any[]) => TrustedScriptURL;
+  createHTML?: (input: string, ...args: any[]) => TrustedHTML;
+  createScript?: (input: string, ...args: any[]) => TrustedScript;
+  createScriptURL?: (input: string, ...args: any[]) => TrustedScriptURL;
 }
 
 // https://w3c.github.io/webappsec-trusted-types/dist/spec/#typedef-trustedtypepolicyfactory

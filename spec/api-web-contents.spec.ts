@@ -6418,6 +6418,60 @@ describe('webContents module', { retry: 0 }, () => {
     });
   });
 
+  describe('setPageFrozen()', () => {
+    afterEach(closeAllWindows);
+
+    const hiddenPage = async () => {
+      const w = new BrowserWindow({ show: false, paintWhenInitiallyHidden: false });
+      await w.loadURL('about:blank');
+      await w.webContents.executeJavaScript(`
+        window.transitions = [];
+        for (const type of ['freeze', 'resume']) {
+          document.addEventListener(type, () => window.transitions.push(type));
+        }
+      `);
+      return w;
+    };
+
+    it('freezes and resumes a hidden document without reloading it', async () => {
+      const { webContents: wc } = await hiddenPage();
+      expect(wc.setPageFrozen(true)).toBe(true);
+      expect(wc.setPageFrozen(false)).toBe(true);
+      await waitUntil(async () => (await wc.executeJavaScript('window.transitions.length')) === 2);
+      expect(await wc.executeJavaScript('window.transitions')).toEqual(['freeze', 'resume']);
+    });
+
+    it('resumes before disabling background throttling and refuses another freeze', async () => {
+      const { webContents: wc } = await hiddenPage();
+      expect(wc.setPageFrozen(true)).toBe(true);
+      wc.backgroundThrottling = false;
+      expect(wc.setPageFrozen(true)).toBe(false);
+      await waitUntil(async () => await wc.executeJavaScript('window.transitions.includes("resume")'));
+    });
+
+    it('resumes on show and rejects requests on a visible page', async () => {
+      const w = await hiddenPage();
+      expect(w.webContents.setPageFrozen(true)).toBe(true);
+      w.setAlwaysOnTop(true);
+      w.show();
+      await waitUntil(async () => await w.webContents.executeJavaScript('window.transitions.includes("resume")'));
+      expect(w.webContents.setPageFrozen(true)).toBe(false);
+      expect(w.webContents.setPageFrozen(false)).toBe(false);
+    });
+
+    it('freezes after explicitly hiding a previously visible window', async () => {
+      const w = await hiddenPage();
+      w.show();
+      await waitUntil(() => w.isVisible());
+      w.hide();
+      await waitUntil(() => !w.isVisible());
+      expect(w.webContents.setPageFrozen(true)).toBe(true);
+      expect(w.webContents.setPageFrozen(false)).toBe(true);
+      await waitUntil(async () => (await w.webContents.executeJavaScript('window.transitions.length')) === 2);
+      expect(await w.webContents.executeJavaScript('window.transitions')).toEqual(['freeze', 'resume']);
+    });
+  });
+
   describe('setBackgroundThrottling()', () => {
     afterEach(closeAllWindows);
     it('does not crash when allowing', () => {

@@ -14,6 +14,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/api/web_request/web_request_info.h"
 #include "extensions/browser/extension_navigation_ui_data.h"
@@ -133,6 +134,25 @@ void ToDictionary(gin_helper::Dictionary* details,
   }
 
   auto* render_frame_host = content::RenderFrameHost::FromID(info->global_id);
+  if (!render_frame_host) {
+    // Dedicated/shared worker requests carry MSG_ROUTING_NONE for frame_routing_id;
+    // fall back to the primary main frame owning the same renderer process so
+    // callers validating details.frame.processId still match the window's process.
+    const int child_id = info->global_id.child_id.GetUnsafeValue();
+    if (child_id >= 0) {
+      for (WebContents* api_wc : WebContents::GetWebContentsList()) {
+        content::WebContents* wc = api_wc ? api_wc->web_contents() : nullptr;
+        if (!wc)
+          continue;
+        content::RenderFrameHost* main_rfh = wc->GetPrimaryMainFrame();
+        if (main_rfh && main_rfh->GetProcess() &&
+            main_rfh->GetProcess()->GetDeprecatedID() == child_id) {
+          render_frame_host = main_rfh;
+          break;
+        }
+      }
+    }
+  }
   if (render_frame_host) {
     details->SetGetter("frame", render_frame_host);
     auto* web_contents =

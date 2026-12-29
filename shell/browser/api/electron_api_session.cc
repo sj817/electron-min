@@ -596,8 +596,6 @@ gin::WrapperInfo Session::kWrapperInfo =
 
 Session::Session(v8::Isolate* isolate, ElectronBrowserContext* browser_context)
     : isolate_(isolate),
-      network_emulation_token_(base::UnguessableToken::Create()),
-      network_emulation_client_id_(base::UnguessableToken::Create()),
       browser_context_{browser_context} {
   MicrotasksRunner::AddWrappableObserver(this);
   // Observe DownloadManager to get download notifications.
@@ -856,38 +854,6 @@ v8::Local<v8::Promise> Session::ForceReloadProxyConfig() {
 void Session::SetDownloadPath(const base::FilePath& path) {
   browser_context_->prefs()->SetFilePath(prefs::kDownloadDefaultDirectory,
                                          path);
-}
-
-void Session::EnableNetworkEmulation(const gin_helper::Dictionary& options) {
-  std::vector<network::mojom::MatchedNetworkConditionsPtr> matched_conditions;
-  network::mojom::MatchedNetworkConditionsPtr network_conditions =
-      network::mojom::MatchedNetworkConditions::New();
-  network_conditions->conditions = network::mojom::NetworkConditions::New();
-  options.Get("offline", &network_conditions->conditions->offline);
-  options.Get("downloadThroughput",
-              &network_conditions->conditions->download_throughput);
-  options.Get("uploadThroughput",
-              &network_conditions->conditions->upload_throughput);
-  double latency = 0.0;
-  if (options.Get("latency", &latency) && latency) {
-    network_conditions->conditions->latency = base::Milliseconds(latency);
-  }
-  matched_conditions.emplace_back(std::move(network_conditions));
-
-  auto* network_context =
-      browser_context_->GetDefaultStoragePartition()->GetNetworkContext();
-  network_context->SetNetworkConditions(
-      network_emulation_token_, network_emulation_client_id_,
-      std::move(matched_conditions), /*block_p2p=*/false);
-}
-
-void Session::DisableNetworkEmulation() {
-  auto* network_context =
-      browser_context_->GetDefaultStoragePartition()->GetNetworkContext();
-  std::vector<network::mojom::MatchedNetworkConditionsPtr> network_conditions;
-  network_context->SetNetworkConditions(
-      network_emulation_token_, network_emulation_client_id_,
-      std::move(network_conditions), /*block_p2p=*/false);
 }
 
 void Session::SetCertVerifyProc(v8::Local<v8::Value> val,
@@ -1412,13 +1378,13 @@ api::Cookies* Session::Cookies(v8::Isolate* isolate) {
   return cookies_;
 }
 
-api::Extensions* Session::Extensions(v8::Isolate* isolate) {
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
+api::Extensions* Session::Extensions(v8::Isolate* isolate) {
   if (!extensions_)
     extensions_ = Extensions::Create(isolate, browser_context());
-#endif
   return extensions_.Get();
 }
+#endif
 
 api::Protocol* Session::Protocol() {
   return protocol_.Get();
@@ -1446,6 +1412,7 @@ NetLog* Session::NetLog(v8::Isolate* isolate) {
   return net_log_;
 }
 
+#if BUILDFLAG(ENABLE_PROMPT_API)
 UtilityProcessWrapper* Session::LocalAIHandler() {
   return local_ai_handler_;
 }
@@ -1454,6 +1421,7 @@ base::CallbackListSubscription Session::AddAIHandlerChangedCallback(
     base::RepeatingClosure callback) {
   return local_ai_handler_changed_callbacks_.Add(std::move(callback));
 }
+#endif
 
 static void StartPreconnectOnUI(ElectronBrowserContext* browser_context,
                                 const GURL& url,
@@ -1631,6 +1599,7 @@ v8::Local<v8::Value> Session::ClearData(gin::Arguments* const args) {
   return promise_handle;
 }
 
+#if BUILDFLAG(ENABLE_PROMPT_API)
 void Session::RegisterLocalAIHandler(gin_helper::ErrorThrower thrower,
                                      v8::Local<v8::Value> val) {
   auto* isolate = JavascriptEnvironment::GetIsolate();
@@ -1644,6 +1613,7 @@ void Session::RegisterLocalAIHandler(gin_helper::ErrorThrower thrower,
   local_ai_handler_ = handler;
   local_ai_handler_changed_callbacks_.Notify();
 }
+#endif
 
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
 base::Value Session::GetSpellCheckerLanguages() {
@@ -1879,8 +1849,6 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
       .SetMethod<&Session::SetProxy>("setProxy")
       .SetMethod<&Session::ForceReloadProxyConfig>("forceReloadProxyConfig")
       .SetMethod<&Session::SetDownloadPath>("setDownloadPath")
-      .SetMethod<&Session::EnableNetworkEmulation>("enableNetworkEmulation")
-      .SetMethod<&Session::DisableNetworkEmulation>("disableNetworkEmulation")
       .SetMethod<&Session::SetCertVerifyProc>("setCertificateVerifyProc")
       .SetMethod<&Session::SetPermissionRequestHandler>(
           "setPermissionRequestHandler")
@@ -1940,9 +1908,13 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
       .SetMethod<&Session::SetCodeCachePath>("setCodeCachePath")
       .SetMethod<&Session::ClearCodeCaches>("clearCodeCaches")
       .SetMethod<&Session::ClearData>("clearData")
+#if BUILDFLAG(ENABLE_PROMPT_API)
       .SetMethod<&Session::RegisterLocalAIHandler>("_registerLocalAIHandler")
+#endif
       .SetProperty<&Session::Cookies>("cookies")
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
       .SetProperty<&Session::Extensions>("extensions")
+#endif
       .SetProperty<&Session::NetLog>("netLog")
       .SetProperty<&Session::Protocol>("protocol")
       .SetProperty<&Session::ServiceWorkerContext>("serviceWorkers")
@@ -1954,13 +1926,17 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
 void Session::Trace(cppgc::Visitor* visitor) const {
   gin::Wrappable<Session>::Trace(visitor);
   visitor->Trace(cookies_);
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   visitor->Trace(extensions_);
+#endif
   visitor->Trace(protocol_);
   visitor->Trace(net_log_);
   visitor->Trace(service_worker_context_);
   visitor->Trace(web_request_);
   visitor->Trace(weak_factory_);
+#if BUILDFLAG(ENABLE_PROMPT_API)
   visitor->Trace(local_ai_handler_);
+#endif
 }
 
 const gin::WrapperInfo* Session::wrapper_info() const {

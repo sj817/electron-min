@@ -48,6 +48,7 @@
 #include "crypto/crypto_buildflags.h"
 #include "electron/mas.h"
 #include "media/audio/audio_manager.h"
+#include "net/net_buildflags.h"
 #include "net/dns/public/dns_over_https_config.h"
 #include "net/dns/public/dns_over_https_server_config.h"
 #include "net/dns/public/insecure_dns_mode.h"
@@ -374,6 +375,7 @@ struct Converter<content::CertificateRequestResultType> {
   }
 };
 
+#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
 template <>
 struct Converter<net::SecureDnsMode> {
   static bool FromV8(v8::Isolate* isolate,
@@ -388,6 +390,7 @@ struct Converter<net::SecureDnsMode> {
     return FromV8WithLookup(isolate, val, Lookup, out);
   }
 };
+#endif
 }  // namespace gin
 
 namespace electron::api {
@@ -1903,6 +1906,7 @@ v8::Local<v8::Value> App::GetDockAPI(v8::Isolate* isolate) {
 }
 #endif
 
+#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
 void ConfigureHostResolver(v8::Isolate* isolate,
                            const gin_helper::Dictionary& opts) {
   gin_helper::ErrorThrower thrower(isolate);
@@ -1924,8 +1928,8 @@ void ConfigureHostResolver(v8::Isolate* isolate,
 
   bool enable_built_in_resolver =
       base::FeatureList::IsEnabled(net::features::kAsyncDns);
-  bool enable_happy_eyeballs_v3 =
-      base::FeatureList::IsEnabled(net::features::kHappyEyeballsV3);
+  // electron-min: Happy Eyeballs v3 (HttpStreamPool) disabled.
+  bool enable_happy_eyeballs_v3 = false;
   bool additional_dns_query_types_enabled = true;
 
   if (opts.Has("enableBuiltInResolver") &&
@@ -1985,6 +1989,7 @@ void ConfigureHostResolver(v8::Isolate* isolate,
       enable_happy_eyeballs_v3, secure_dns_mode, doh_config,
       additional_dns_query_types_enabled, {} /*fallback_doh_nameservers*/);
 }
+#endif
 
 // static
 App* App::Get() {
@@ -2243,7 +2248,9 @@ gin::ObjectTemplateBuilder App::GetObjectTemplateBuilder(v8::Isolate* isolate) {
       .SetProperty("commandLine", &App::GetCommandLine)
       .SetMethod("setClientCertRequestPasswordHandler",
                  &App::SetClientCertRequestPasswordHandler)
+#if !BUILDFLAG(NET_SYSTEM_DNS_ONLY)
       .SetMethod("configureHostResolver", &ConfigureHostResolver)
+#endif
       .SetMethod("enableSandbox", &App::EnableSandbox)
       .SetMethod("setProxy", &App::SetProxy)
       .SetMethod("resolveProxy", &App::ResolveProxy);

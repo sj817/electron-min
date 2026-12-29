@@ -30,14 +30,17 @@
 #include "base/strings/escape.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/browser_process.h"
+#include "content/public/common/buildflags.h"
+#include "electron/buildflags/buildflags.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "chrome/browser/picture_in_picture/video_overlay_window.h"
+#endif
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/chrome_version.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "components/net_log/chrome_net_log.h"
 #include "components/network_hints/common/network_hints.mojom.h"
-#include "content/browser/keyboard_lock/keyboard_lock_service_impl.h"  // nogncheck
 #include "content/browser/web_contents/web_contents_impl.h"  // nogncheck
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/client_certificate_delegate.h"
@@ -50,8 +53,6 @@
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/site_instance.h"
-#include "content/public/browser/tts_controller.h"
-#include "content/public/browser/tts_platform.h"
 #include "content/public/browser/url_loader_request_interceptor.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/common/child_process_id.h"
@@ -61,20 +62,24 @@
 #include "content/public/common/url_constants.h"
 #include "content/public/common/url_utils.h"
 #include "crypto/crypto_buildflags.h"
-#include "electron/buildflags/buildflags.h"
 #include "electron/fuses.h"
 #include "extensions/browser/extension_navigation_ui_data.h"
 #include "extensions/common/extension_id.h"
 #include "ipc/constants.mojom.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "media/mojo/mojom/speech_recognizer.mojom.h"
+#endif
 #include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/generic_pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/self_owned_associated_receiver.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/ssl/ssl_cert_request_info.h"
 #include "net/ssl/ssl_private_key.h"
 #include "printing/buildflags/buildflags.h"
 #include "sandbox/policy/switches.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
+#endif
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/network_switches.h"
@@ -89,24 +94,34 @@
 #include "shell/browser/api/electron_api_protocol.h"
 #include "shell/browser/api/electron_api_web_contents.h"
 #include "shell/browser/api/electron_api_web_request.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/badging/badge_manager.h"
-#include "shell/browser/bluetooth/electron_bluetooth_delegate.h"
+#endif
 #include "shell/browser/child_web_contents_tracker.h"
 #include "shell/browser/electron_api_ipc_handler_impl.h"
 #include "shell/browser/electron_api_sw_ipc_handler_impl.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/electron_autofill_driver_factory.h"
+#endif
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/electron_browser_main_parts.h"
 #include "shell/browser/electron_child_process_host_flags.h"
 #include "shell/browser/electron_navigation_throttle.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/browser/electron_plugin_info_host_impl.h"
+#endif
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/electron_speech_recognition_manager_delegate.h"
+#endif
 #include "shell/browser/electron_web_contents_utility_handler_impl.h"
 #include "shell/browser/font_defaults.h"
-#include "shell/browser/hid/electron_hid_delegate.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#endif
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/login_handler.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "shell/browser/media/media_capture_devices_dispatcher.h"
+#endif
 #include "shell/browser/native_window.h"
 #include "shell/browser/net/network_context_service.h"
 #include "shell/browser/net/network_context_service_factory.h"
@@ -120,15 +135,25 @@
 #include "shell/browser/preload_script.h"
 #include "shell/browser/protocol_registry.h"
 #include "shell/browser/renderer_startup_data.h"
-#include "shell/browser/serial/electron_serial_delegate.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#endif
 #include "shell/browser/session_preferences.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/tracing/electron_tracing_delegate.h"
+#endif
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+#include "content/public/browser/devtools_manager_delegate.h"
+#else
 #include "shell/browser/ui/devtools_manager_delegate.h"
-#include "shell/browser/usb/electron_usb_delegate.h"
+#endif
+#endif
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_contents_preferences.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
 #include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
+#endif
 #include "shell/browser/window_list.h"
 #include "shell/common/api/api.mojom.h"
 #include "shell/common/application_info.h"
@@ -136,7 +161,9 @@
 #include "shell/common/logging.h"
 #include "shell/common/options_switches.h"
 #include "shell/common/platform_util.h"
+#if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/common/plugin.mojom.h"
+#endif
 #include "shell/common/thread_restrictions.h"
 #include "shell/common/web_contents_utility.mojom.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
@@ -144,7 +171,9 @@
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "third_party/blink/public/mojom/badging/badging.mojom.h"
+#endif
 #include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -157,6 +186,7 @@
 #include "shell/browser/electron_crypto_module_delegate_nss.h"
 #elif BUILDFLAG(IS_WIN)
 #include "net/ssl/client_cert_store_win.h"
+#include "shell/browser/win/install_dir_access.h"
 #elif BUILDFLAG(IS_MAC)
 #include "net/ssl/client_cert_store_mac.h"
 #elif defined(USE_OPENSSL)
@@ -228,7 +258,9 @@
 #endif
 
 #if BUILDFLAG(IS_WIN)
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+#endif
 #include "shell/browser/browser.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host.h"
@@ -262,6 +294,10 @@ using content::BrowserThread;
 
 namespace electron {
 
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+class ElectronWebAuthenticationDelegate {};
+#endif
+
 namespace {
 
 // A GPU cache directory under sessionData, or empty when that path is not
@@ -288,12 +324,7 @@ void SetApplicationLocaleOnIOThread(const std::string& locale) {
   *g_io_thread_application_locale = locale;
 }
 
-void BindNetworkHintsHandler(
-    content::RenderFrameHost* frame_host,
-    mojo::PendingReceiver<network_hints::mojom::NetworkHintsHandler> receiver) {
-  NetworkHintsHandlerImpl::Create(frame_host, std::move(receiver));
-}
-
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(ELECTRON_MIN_CORE)
 // On-device speech recognition is not supported; bind a stub that says so, as
 // an unbound frame interface is a bad message that kills the renderer.
 class OnDeviceSpeechRecognitionStub final
@@ -317,6 +348,7 @@ class OnDeviceSpeechRecognitionStub final
     std::move(callback).Run(false);
   }
 };
+#endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
 // Used by the GetPrivilegeRequiredBySecurityPrincipal() and
@@ -514,11 +546,11 @@ void ElectronBrowserClient::RenderProcessWillLaunch(
 
 content::SpeechRecognitionManagerDelegate*
 ElectronBrowserClient::CreateSpeechRecognitionManagerDelegate() {
-  return new ElectronSpeechRecognitionManagerDelegate;
-}
-
-content::TtsPlatform* ElectronBrowserClient::GetTtsPlatform() {
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(ELECTRON_MIN_CORE)
   return nullptr;
+#else
+  return new ElectronSpeechRecognitionManagerDelegate;
+#endif
 }
 
 void ElectronBrowserClient::OverrideWebPreferences(
@@ -667,6 +699,14 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
       command_line->AppendSwitchPath(::switches::kUserDataDir, user_data_dir);
   }
 
+  // electron-min thread cap applies to every child (renderer, GPU, utility).
+  static constexpr std::array<const char*, 4U> kElectronMinSwitches = {
+      "min-lean-threads", "min-pack-cold-memory",
+      "min-pack-sandboxed-memory",
+      "min-trace-cold-memory"};
+  command_line->CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(),
+                                 kElectronMinSwitches);
+
   if (process_type == ::switches::kUtilityProcess ||
       process_type == ::switches::kRendererProcess) {
     // Copy following switches to child process.
@@ -693,7 +733,16 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
 #if BUILDFLAG(IS_WIN)
     // Append --app-user-model-id.
     PWSTR current_app_id;
-    if (SUCCEEDED(GetCurrentProcessExplicitAppUserModelID(&current_app_id))) {
+    // Whoever has set an ID has loaded shell32.dll. Do not load it to ask.
+    const HMODULE shell32 = ::GetModuleHandleW(L"shell32.dll");
+    const auto get_app_id =
+        shell32
+            ? reinterpret_cast<
+                  decltype(&::GetCurrentProcessExplicitAppUserModelID)>(
+                  ::GetProcAddress(shell32,
+                                   "GetCurrentProcessExplicitAppUserModelID"))
+            : nullptr;
+    if (get_app_id && SUCCEEDED(get_app_id(&current_app_id))) {
       command_line->AppendSwitchNative(switches::kAppUserModelId,
                                        current_app_id);
       CoTaskMemFree(current_app_id);
@@ -739,6 +788,16 @@ void ElectronBrowserClient::AppendExtraCommandLineSwitches(
     renderer_process_sandboxed_[unsafe_process_id] =
         !command_line->HasSwitch(sandbox::policy::switches::kNoSandbox);
   }
+
+#if BUILDFLAG(IS_WIN)
+  // Before the first process with a sandbox.
+  if (!command_line->HasSwitch(sandbox::policy::switches::kNoSandbox)) {
+    [[maybe_unused]] static const bool checked = [] {
+      CheckSandboxedProcessesCanReadInstallDir();
+      return true;
+    }();
+  }
+#endif
 }
 
 // attempt to get api key from env
@@ -896,6 +955,9 @@ ElectronBrowserClient::GetServiceWorkerStartupData(
 std::unique_ptr<content::VideoOverlayWindow>
 ElectronBrowserClient::CreateWindowForVideoPictureInPicture(
     content::VideoPictureInPictureWindowController* controller) {
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(ELECTRON_MIN_CORE)
+  return nullptr;
+#else
   auto overlay_window = CreateVideoOverlayWindow(controller);
 #if BUILDFLAG(IS_WIN)
   std::wstring app_user_model_id = Browser::Get()->GetAppUserModelID();
@@ -909,6 +971,7 @@ ElectronBrowserClient::CreateWindowForVideoPictureInPicture(
   }
 #endif
   return overlay_window;
+#endif
 }
 
 void ElectronBrowserClient::GetAdditionalAllowedSchemesForFileSystem(
@@ -1316,12 +1379,20 @@ void ElectronBrowserClient::CreateThrottlesForNavigation(
 }
 
 content::MediaObserver* ElectronBrowserClient::GetMediaObserver() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return MediaCaptureDevicesDispatcher::GetInstance();
+#endif
 }
 
 std::unique_ptr<content::DevToolsManagerDelegate>
 ElectronBrowserClient::CreateDevToolsManagerDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(ELECTRON_MIN_CORE)
+  return nullptr;
+#else
   return std::make_unique<DevToolsManagerDelegate>();
+#endif
 }
 
 NotificationPresenter* ElectronBrowserClient::GetNotificationPresenter() {
@@ -1396,10 +1467,12 @@ std::string ElectronBrowserClient::GetProduct() {
   return "Chrome/" CHROME_VERSION_STRING;
 }
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 std::unique_ptr<content::TracingDelegate>
 ElectronBrowserClient::CreateTracingDelegate() {
   return std::make_unique<ElectronTracingDelegate>();
 }
+#endif
 
 std::string ElectronBrowserClient::GetUserAgent() {
   if (user_agent_override_.empty())
@@ -1893,138 +1966,132 @@ void ElectronBrowserClient::OverrideURLLoaderFactoryParams(
 #endif
 }
 
-void ElectronBrowserClient::RegisterAssociatedInterfaceBindersForServiceWorker(
+bool ElectronBrowserClient::BindAssociatedInterfaceForServiceWorker(
     const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
-    blink::AssociatedInterfaceRegistry& associated_registry) {
+    const std::string& interface_name,
+    mojo::ScopedInterfaceEndpointHandle& handle) {
   CHECK(service_worker_version_info.process_id);
-  associated_registry.AddInterface<mojom::ElectronApiIPC>(
-      base::BindRepeating(&ElectronApiSWIPCHandlerImpl::BindReceiver,
-                          service_worker_version_info.process_id,
-                          service_worker_version_info.version_id));
-
+  if (interface_name == mojom::ElectronApiIPC::Name_) {
+    ElectronApiSWIPCHandlerImpl::BindReceiver(
+        service_worker_version_info.process_id,
+        service_worker_version_info.version_id,
+        mojo::PendingAssociatedReceiver<mojom::ElectronApiIPC>(
+            std::move(handle)));
+    return true;
+  }
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
-  associated_registry.AddInterface<extensions::mojom::RendererHost>(
-      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
-                          service_worker_version_info.process_id));
-  associated_registry.AddInterface<extensions::mojom::ServiceWorkerHost>(
-      base::BindRepeating(&extensions::ServiceWorkerHost::BindReceiver,
-                          service_worker_version_info.process_id));
-  // Service workers register their extension event listeners over this
-  // interface; without it the browser never dispatches events to them.
-  associated_registry.AddInterface<extensions::mojom::EventRouter>(
-      base::BindRepeating(&extensions::EventRouter::BindForRenderer,
-                          service_worker_version_info.process_id));
-  // Extension service workers report that their blocking webRequest
-  // listeners are done over this interface; see the comment in
-  // ExposeInterfacesToRenderer().
-  associated_registry.AddInterface<extensions::mojom::WebRequestHost>(
-      base::BindRepeating(&extensions::WebRequestEventRouter::BindForRenderer,
-                          service_worker_version_info.process_id));
+  if (interface_name == extensions::mojom::RendererHost::Name_) {
+    extensions::RendererStartupHelper::BindForRenderer(
+        service_worker_version_info.process_id,
+        mojo::PendingAssociatedReceiver<extensions::mojom::RendererHost>(
+            std::move(handle)));
+    return true;
+  }
+  if (interface_name == extensions::mojom::ServiceWorkerHost::Name_) {
+    extensions::ServiceWorkerHost::BindReceiver(
+        service_worker_version_info.process_id,
+        mojo::PendingAssociatedReceiver<extensions::mojom::ServiceWorkerHost>(
+            std::move(handle)));
+    return true;
+  }
+  if (interface_name == extensions::mojom::EventRouter::Name_) {
+    extensions::EventRouter::BindForRenderer(
+        service_worker_version_info.process_id,
+        mojo::PendingAssociatedReceiver<extensions::mojom::EventRouter>(
+            std::move(handle)));
+    return true;
+  }
+  if (interface_name == extensions::mojom::WebRequestHost::Name_) {
+    extensions::WebRequestEventRouter::BindForRenderer(
+        service_worker_version_info.process_id,
+        mojo::PendingAssociatedReceiver<extensions::mojom::WebRequestHost>(
+            std::move(handle)));
+    return true;
+  }
 #endif
+  return false;
 }
 
-void ElectronBrowserClient::
-    RegisterAssociatedInterfaceBindersForRenderFrameHost(
-        content::RenderFrameHost&
-            render_frame_host,  // NOLINT(runtime/references)
-        blink::AssociatedInterfaceRegistry&
-            associated_registry) {  // NOLINT(runtime/references)
-  auto* contents =
-      content::WebContents::FromRenderFrameHost(&render_frame_host);
-  if (contents) {
-    auto* prefs = WebContentsPreferences::From(contents);
-    if (render_frame_host.GetFrameTreeNodeId() ==
-            contents->GetPrimaryMainFrame()->GetFrameTreeNodeId() ||
-        (prefs && prefs->AllowsNodeIntegrationInSubFrames())) {
-      associated_registry.AddInterface<mojom::ElectronApiIPC>(
-          base::BindRepeating(
-              [](content::RenderFrameHost* render_frame_host,
-                 mojo::PendingAssociatedReceiver<mojom::ElectronApiIPC>
-                     receiver) {
-                ElectronApiIPCHandlerImpl::Create(render_frame_host,
-                                                  std::move(receiver));
-              },
-              &render_frame_host));
+bool ElectronBrowserClient::BindAssociatedInterfaceForFrame(
+    content::RenderFrameHost& render_frame_host,  // NOLINT(runtime/references)
+    mojo::GenericPendingAssociatedReceiver&
+        receiver) {  // NOLINT(runtime/references)
+  if (auto r = receiver.As<mojom::ElectronApiIPC>()) {
+    auto* contents =
+        content::WebContents::FromRenderFrameHost(&render_frame_host);
+    auto* prefs = contents ? WebContentsPreferences::From(contents) : nullptr;
+    // Other frames than the main one have the interface only with
+    // nodeIntegrationInSubFrames. Without it the pipe is closed.
+    if (contents &&
+        (render_frame_host.GetFrameTreeNodeId() ==
+             contents->GetPrimaryMainFrame()->GetFrameTreeNodeId() ||
+         (prefs && prefs->AllowsNodeIntegrationInSubFrames()))) {
+      ElectronApiIPCHandlerImpl::Create(&render_frame_host, std::move(r));
     }
+    return true;
   }
-
-  associated_registry.AddInterface<mojom::ElectronWebContentsUtility>(
-      base::BindRepeating(
-          [](content::RenderFrameHost* render_frame_host,
-             mojo::PendingAssociatedReceiver<mojom::ElectronWebContentsUtility>
-                 receiver) {
-            ElectronWebContentsUtilityHandlerImpl::Create(render_frame_host,
-                                                          std::move(receiver));
-          },
-          &render_frame_host));
-
-  associated_registry.AddInterface<mojom::ElectronAutofillDriver>(
-      base::BindRepeating(
-          [](content::RenderFrameHost* render_frame_host,
-             mojo::PendingAssociatedReceiver<mojom::ElectronAutofillDriver>
-                 receiver) {
-            AutofillDriverFactory::BindAutofillDriver(std::move(receiver),
-                                                      render_frame_host);
-          },
-          &render_frame_host));
+  if (auto r = receiver.As<mojom::ElectronWebContentsUtility>()) {
+    ElectronWebContentsUtilityHandlerImpl::Create(&render_frame_host,
+                                                  std::move(r));
+    return true;
+  }
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+  if (auto r = receiver.As<mojom::ElectronAutofillDriver>()) {
+    AutofillDriverFactory::BindAutofillDriver(std::move(r), &render_frame_host);
+    return true;
+  }
+#endif
 #if BUILDFLAG(ENABLE_PLUGINS)
-  associated_registry.AddInterface<mojom::ElectronPluginInfoHost>(
-      base::BindRepeating(
-          [](content::RenderFrameHost* render_frame_host,
-             mojo::PendingAssociatedReceiver<mojom::ElectronPluginInfoHost>
-                 receiver) {
-            mojo::MakeSelfOwnedAssociatedReceiver(
-                std::make_unique<ElectronPluginInfoHostImpl>(),
-                std::move(receiver));
-          },
-          &render_frame_host));
+  if (auto r = receiver.As<mojom::ElectronPluginInfoHost>()) {
+    mojo::MakeSelfOwnedAssociatedReceiver(
+        std::make_unique<ElectronPluginInfoHostImpl>(), std::move(r));
+    return true;
+  }
 #endif
 #if BUILDFLAG(ENABLE_PRINTING)
-  associated_registry.AddInterface<printing::mojom::PrintManagerHost>(
-      base::BindRepeating(
-          [](content::RenderFrameHost* render_frame_host,
-             mojo::PendingAssociatedReceiver<printing::mojom::PrintManagerHost>
-                 receiver) {
-            PrintViewManagerElectron::BindPrintManagerHost(std::move(receiver),
-                                                           render_frame_host);
-          },
-          &render_frame_host));
+  if (auto r = receiver.As<printing::mojom::PrintManagerHost>()) {
+    PrintViewManagerElectron::BindPrintManagerHost(std::move(r),
+                                                   &render_frame_host);
+    return true;
+  }
 #endif
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
-  content::ChildProcessId render_process_id =
+  const content::ChildProcessId render_process_id =
       render_frame_host.GetProcess()->GetID();
-  associated_registry.AddInterface<extensions::mojom::EventRouter>(
-      base::BindRepeating(&extensions::EventRouter::BindForRenderer,
-                          render_process_id));
-  associated_registry.AddInterface<extensions::mojom::RendererHost>(
-      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
-                          render_process_id));
-  associated_registry.AddInterface<extensions::mojom::LocalFrameHost>(
-      base::BindRepeating(
-          [](content::RenderFrameHost* render_frame_host,
-             mojo::PendingAssociatedReceiver<extensions::mojom::LocalFrameHost>
-                 receiver) {
-            extensions::ExtensionWebContentsObserver::BindLocalFrameHost(
-                std::move(receiver), render_frame_host);
-          },
-          &render_frame_host));
-  associated_registry.AddInterface<guest_view::mojom::GuestViewHost>(
-      base::BindRepeating(&extensions::ExtensionsGuestView::CreateForComponents,
-                          render_frame_host.GetGlobalId()));
-  associated_registry.AddInterface<extensions::mojom::GuestView>(
-      base::BindRepeating(&extensions::ExtensionsGuestView::CreateForExtensions,
-                          render_frame_host.GetGlobalId()));
+  if (auto r = receiver.As<extensions::mojom::EventRouter>()) {
+    extensions::EventRouter::BindForRenderer(render_process_id, std::move(r));
+    return true;
+  }
+  if (auto r = receiver.As<extensions::mojom::RendererHost>()) {
+    extensions::RendererStartupHelper::BindForRenderer(render_process_id,
+                                                       std::move(r));
+    return true;
+  }
+  if (auto r = receiver.As<extensions::mojom::LocalFrameHost>()) {
+    extensions::ExtensionWebContentsObserver::BindLocalFrameHost(
+        std::move(r), &render_frame_host);
+    return true;
+  }
+  if (auto r = receiver.As<guest_view::mojom::GuestViewHost>()) {
+    extensions::ExtensionsGuestView::CreateForComponents(
+        render_frame_host.GetGlobalId(), std::move(r));
+    return true;
+  }
+  if (auto r = receiver.As<extensions::mojom::GuestView>()) {
+    extensions::ExtensionsGuestView::CreateForExtensions(
+        render_frame_host.GetGlobalId(), std::move(r));
+    return true;
+  }
 #endif
 #if BUILDFLAG(ENABLE_PDF_VIEWER)
-  associated_registry.AddInterface<pdf::mojom::PdfHost>(base::BindRepeating(
-      [](content::RenderFrameHost* render_frame_host,
-         mojo::PendingAssociatedReceiver<pdf::mojom::PdfHost> receiver) {
-        pdf::PDFDocumentHelper::BindPdfHost(
-            std::move(receiver), render_frame_host,
-            std::make_unique<ElectronPDFDocumentHelperClient>());
-      },
-      &render_frame_host));
+  if (auto r = receiver.As<pdf::mojom::PdfHost>()) {
+    pdf::PDFDocumentHelper::BindPdfHost(
+        std::move(r), &render_frame_host,
+        std::make_unique<ElectronPDFDocumentHelperClient>());
+    return true;
+  }
 #endif
+  return false;
 }
 
 #if BUILDFLAG(ENABLE_PROMPT_API)
@@ -2205,59 +2272,72 @@ void BindBeforeUnloadControl(
 }  // namespace
 #endif
 
-void ElectronBrowserClient::ExposeInterfacesToRenderer(
-    service_manager::BinderRegistry* registry,
-    blink::AssociatedInterfaceRegistry* associated_registry,
-    content::RenderProcessHost* render_process_host) {
+bool ElectronBrowserClient::BindAssociatedInterfaceForRenderer(
+    content::RenderProcessHost* render_process_host,
+    mojo::GenericPendingAssociatedReceiver& receiver) {
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
-  associated_registry->AddInterface<extensions::mojom::RendererHost>(
-      base::BindRepeating(&extensions::RendererStartupHelper::BindForRenderer,
-                          render_process_host->GetID()));
+  if (auto r = receiver.As<extensions::mojom::RendererHost>()) {
+    extensions::RendererStartupHelper::BindForRenderer(
+        render_process_host->GetID(), std::move(r));
+    return true;
+  }
   // With kWebRequestPerContextEventDispatch (enabled by default), the browser
   // keeps a request blocked until the renderer calls
   // WebRequestHost.EventHandlingDone. Without this binder that call is dropped
   // and requests seen by a blocking chrome.webRequest listener can stall.
-  associated_registry->AddInterface<extensions::mojom::WebRequestHost>(
-      base::BindRepeating(&extensions::WebRequestEventRouter::BindForRenderer,
-                          render_process_host->GetID()));
+  if (auto r = receiver.As<extensions::mojom::WebRequestHost>()) {
+    extensions::WebRequestEventRouter::BindForRenderer(
+        render_process_host->GetID(), std::move(r));
+    return true;
+  }
 #endif
+  return false;
 }
 
-void ElectronBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+bool ElectronBrowserClient::BindBrowserInterfaceForFrame(
     content::RenderFrameHost* render_frame_host,
-    mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
-  map->Add<network_hints::mojom::NetworkHintsHandler>(
-      base::BindRepeating(&BindNetworkHintsHandler));
-  map->Add<blink::mojom::BadgeService>(
-      base::BindRepeating(&badging::BadgeManager::BindFrameReceiver));
-  map->Add<blink::mojom::KeyboardLockService>(base::BindRepeating(
-      &content::KeyboardLockServiceImpl::CreateMojoService));
-  map->Add<media::mojom::OnDeviceSpeechRecognition>(
-      &OnDeviceSpeechRecognitionStub::Bind);
+    mojo::GenericPendingReceiver& receiver) {
+  if (auto r = receiver.As<network_hints::mojom::NetworkHintsHandler>()) {
+    NetworkHintsHandlerImpl::Create(render_frame_host, std::move(r));
+    return true;
+  }
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+  if (auto r = receiver.As<blink::mojom::BadgeService>()) {
+    badging::BadgeManager::BindFrameReceiver(render_frame_host, std::move(r));
+    return true;
+  }
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
+  if (auto r = receiver.As<media::mojom::OnDeviceSpeechRecognition>()) {
+    OnDeviceSpeechRecognitionStub::Bind(render_frame_host, std::move(r));
+    return true;
+  }
+#endif
+#endif
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
-  map->Add<spellcheck::mojom::SpellCheckHost>(base::BindRepeating(
-      [](content::RenderFrameHost* frame_host,
-         mojo::PendingReceiver<spellcheck::mojom::SpellCheckHost> receiver) {
-        SpellCheckHostChromeImpl::Create(
-            frame_host->GetProcess()->GetDeprecatedID(), std::move(receiver));
-      }));
+  if (auto r = receiver.As<spellcheck::mojom::SpellCheckHost>()) {
+    SpellCheckHostChromeImpl::Create(
+        render_frame_host->GetProcess()->GetDeprecatedID(), std::move(r));
+    return true;
+  }
 #endif
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
-  map->Add<extensions::mime_handler::MimeHandlerService>(
-      base::BindRepeating(&BindMimeHandlerService));
-  map->Add<extensions::mime_handler::BeforeUnloadControl>(
-      base::BindRepeating(&BindBeforeUnloadControl));
+  if (auto r = receiver.As<extensions::mime_handler::MimeHandlerService>()) {
+    BindMimeHandlerService(render_frame_host, std::move(r));
+    return true;
+  }
+  if (auto r = receiver.As<extensions::mime_handler::BeforeUnloadControl>()) {
+    BindBeforeUnloadControl(render_frame_host, std::move(r));
+    return true;
+  }
 
-  content::WebContents* web_contents =
-      content::WebContents::FromRenderFrameHost(render_frame_host);
-  if (!web_contents)
-    return;
+  if (!content::WebContents::FromRenderFrameHost(render_frame_host))
+    return false;
 
   const GURL& site = render_frame_host->GetSiteInstance()
                          ->GetSecurityPrincipal()
                          .GetDeprecatedSiteURL();
   if (!site.SchemeIs(extensions::kExtensionScheme))
-    return;
+    return false;
 
   content::BrowserContext* browser_context =
       render_frame_host->GetProcess()->GetBrowserContext();
@@ -2265,15 +2345,21 @@ void ElectronBrowserClient::RegisterBrowserInterfaceBindersForFrame(
                         ->enabled_extensions()
                         .GetByID(site.GetHost());
   if (!extension)
-    return;
-  extensions::ExtensionsBrowserClient::Get()
-      ->RegisterBrowserInterfaceBindersForFrame(map, render_frame_host,
-                                                extension);
-#endif
-
+    return false;
 #if BUILDFLAG(ENABLE_PDF_VIEWER)
-  map->Add<help_bubble::mojom::PdfHelpBubbleHandlerFactory>(
-      &pdf::PdfHelpBubbleHandlerFactory::Create);
+  if (auto r =
+          receiver.As<help_bubble::mojom::PdfHelpBubbleHandlerFactory>()) {
+    pdf::PdfHelpBubbleHandlerFactory::Create(render_frame_host, std::move(r));
+    return true;
+  }
+#endif
+  mojo::BinderMapWithContext<content::RenderFrameHost*> map;
+  extensions::ExtensionsBrowserClient::Get()
+      ->RegisterBrowserInterfaceBindersForFrame(&map, render_frame_host,
+                                                extension);
+  return map.TryBind(render_frame_host, &receiver);
+#else
+  return false;
 #endif
 }
 
@@ -2358,23 +2444,18 @@ ElectronBrowserClient::GetPluginMimeTypesWithExternalHandlers(
 }
 
 content::SerialDelegate* ElectronBrowserClient::GetSerialDelegate() {
-  if (!serial_delegate_)
-    serial_delegate_ = std::make_unique<ElectronSerialDelegate>();
-  return serial_delegate_.get();
+  return nullptr;
 }
 
 content::BluetoothDelegate* ElectronBrowserClient::GetBluetoothDelegate() {
-  if (!bluetooth_delegate_)
-    bluetooth_delegate_ = std::make_unique<ElectronBluetoothDelegate>();
-  return bluetooth_delegate_.get();
+  return nullptr;
 }
 
 content::UsbDelegate* ElectronBrowserClient::GetUsbDelegate() {
-  if (!usb_delegate_)
-    usb_delegate_ = std::make_unique<ElectronUsbDelegate>();
-  return usb_delegate_.get();
+  return nullptr;
 }
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 namespace {
 
 void BindBadgeServiceForServiceWorker(
@@ -2392,14 +2473,18 @@ void BindBadgeServiceForServiceWorker(
 }
 
 }  // namespace
+#endif
 
-void ElectronBrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
-    content::BrowserContext* browser_context,
+bool ElectronBrowserClient::BindBrowserInterfaceForServiceWorker(
     const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
-    mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>*
-        map) {
-  map->Add<blink::mojom::BadgeService>(
-      base::BindRepeating(&BindBadgeServiceForServiceWorker));
+    mojo::GenericPendingReceiver& receiver) {
+#if !BUILDFLAG(IS_MIN_ELECTRON)
+  if (auto r = receiver.As<blink::mojom::BadgeService>()) {
+    BindBadgeServiceForServiceWorker(service_worker_version_info, std::move(r));
+    return true;
+  }
+#endif
+  return false;
 }
 
 #if BUILDFLAG(IS_MAC)
@@ -2434,31 +2519,41 @@ base::FilePath ElectronBrowserClient::GetChildProcessPath(
 
 device::GeolocationSystemPermissionManager*
 ElectronBrowserClient::GetGeolocationSystemPermissionManager() {
+#if BUILDFLAG(IS_MIN_ELECTRON)
+  return nullptr;
+#else
   return device::GeolocationSystemPermissionManager::GetInstance();
+#endif
 }
 #endif
 
 content::HidDelegate* ElectronBrowserClient::GetHidDelegate() {
-  if (!hid_delegate_)
-    hid_delegate_ = std::make_unique<ElectronHidDelegate>();
-  return hid_delegate_.get();
+  return nullptr;
 }
 
 content::WebAuthenticationDelegate*
 ElectronBrowserClient::GetWebAuthenticationDelegate() {
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(ELECTRON_MIN_CORE)
+  return nullptr;
+#else
   if (!web_authentication_delegate_) {
     web_authentication_delegate_ =
         std::make_unique<ElectronWebAuthenticationDelegate>();
   }
   return web_authentication_delegate_.get();
+#endif
 }
 
 #if !BUILDFLAG(IS_ANDROID)
 std::unique_ptr<content::AuthenticatorRequestClientDelegate>
 ElectronBrowserClient::GetWebAuthenticationRequestDelegate(
     content::RenderFrameHost* render_frame_host) {
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(ELECTRON_MIN_CORE)
+  return nullptr;
+#else
   return std::make_unique<ElectronAuthenticatorRequestClientDelegate>(
       render_frame_host);
+#endif
 }
 #endif
 

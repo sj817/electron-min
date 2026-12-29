@@ -72,7 +72,10 @@ export const asyncMethods = new Set([
   'send',
   'sendToFrame',
   'sendInputEvent',
-  'setVisualZoomLevelLimits',
-  'print',
-  'printToPDF'
+  'setVisualZoomLevelLimits'
 ]);
+
+if (process._linkedBinding('electron_common_features').isPrintingEnabled()) {
+  asyncMethods.add('print');
+  asyncMethods.add('printToPDF');
+}

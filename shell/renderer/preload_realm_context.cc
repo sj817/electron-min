@@ -18,7 +18,6 @@
 #include "shell/renderer/service_worker_data.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_state_impl.h"  // nogncheck
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"  // nogncheck
-#include "third_party/blink/renderer/core/inspector/worker_thread_debugger.h"  // nogncheck
 #include "third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.h"  // nogncheck
 #include "third_party/blink/renderer/platform/bindings/script_state.h"  // nogncheck
 #include "third_party/blink/renderer/platform/bindings/v8_dom_wrapper.h"  // nogncheck
@@ -56,7 +55,6 @@ class PreloadRealmLifetimeController
         preload_realm_script_state_(preload_realm_script_state),
         service_worker_data_(service_worker_data) {
     SetContextLifecycleNotifier(initiator_execution_context);
-    RegisterDebugger(initiator_execution_context);
 
     blink::Supplement<blink::ExecutionContext>::ProvideTo(
         *initiator_execution_context, this);
@@ -128,24 +126,6 @@ class PreloadRealmLifetimeController
   }
   v8::Local<v8::Context> realm_context() {
     return preload_realm_script_state_->GetContext();
-  }
-
-  void RegisterDebugger(blink::ExecutionContext* initiator_execution_context) {
-    v8::Isolate* isolate = realm_isolate();
-    v8::Local<v8::Context> context = realm_context();
-
-    blink::WorkerThreadDebugger* debugger =
-        blink::WorkerThreadDebugger::From(isolate);
-    ;
-    const auto* worker_context =
-        To<blink::WorkerOrWorkletGlobalScope>(initiator_execution_context);
-
-    // Override path to make preload realm easier to find in debugger.
-    blink::KURL url_for_debugger(worker_context->Url());
-    url_for_debugger.SetPath("electron-preload-realm");
-
-    debugger->ContextCreated(worker_context->GetThread(), url_for_debugger,
-                             context);
   }
 
   void RunInitScript() {

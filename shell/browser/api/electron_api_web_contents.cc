@@ -40,7 +40,6 @@
 #include "base/values.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/devtools/devtools_eye_dropper.h"
-#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
 #include "chrome/browser/ui/views/eye_dropper/eye_dropper.h"
 #include "chrome/common/pref_names.h"
@@ -91,6 +90,9 @@
 #include "content/public/common/result_codes.h"
 #include "content/public/common/url_constants.h"
 #include "electron/buildflags/buildflags.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+#endif
 #include "electron/mas.h"
 #include "gin/arguments.h"
 #include "gin/data_object_builder.h"
@@ -109,7 +111,6 @@
 #include "printing/buildflags/buildflags.h"
 #include "services/network/public/cpp/web_sandbox_flags.h"
 #include "services/network/public/mojom/web_sandbox_flags.mojom-shared.h"
-#include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "shell/browser/api/electron_api_app.h"
 #include "shell/browser/api/electron_api_browser_window.h"
@@ -129,7 +130,9 @@
 #include "shell/browser/electron_navigation_throttle.h"
 #include "shell/browser/electron_permission_manager.h"
 #include "shell/browser/file_select_helper.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/file_system_access/file_system_access_web_contents_helper.h"
+#endif
 #include "shell/browser/microtasks_runner.h"
 #include "shell/browser/native_window.h"
 #include "shell/browser/osr/osr_render_widget_host_view.h"
@@ -147,6 +150,7 @@
 #include "shell/browser/web_contents_zoom_controller.h"
 #include "shell/browser/web_view_guest_delegate.h"
 #include "shell/browser/web_view_manager.h"
+#include "shell/browser/min_discard_controller.h"
 #include "shell/common/api/api.mojom.h"
 #include "shell/common/api/electron_api_native_image.h"
 #include "shell/common/api/electron_bindings.h"
@@ -179,6 +183,7 @@
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
 #include "shell/common/options_switches.h"
+#include "shell/common/serialized_value.h"
 #include "shell/common/thread_restrictions.h"
 #include "shell/common/v8_util.h"
 #include "storage/browser/file_system/isolated_context.h"
@@ -200,6 +205,7 @@
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/gfx/image/image_skia.h"
+#include "ui/views/background.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 #include "url/url_constants.h"
@@ -821,6 +827,7 @@ struct UserDataLink : public base::SupportsUserData::Data {
 };
 const void* kElectronApiWebContentsKey = &kElectronApiWebContentsKey;
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 const char kRootName[] = "<root>";
 
 struct FileSystem {
@@ -919,6 +926,7 @@ bool IsDevToolsFileSystemAdded(content::WebContents* web_contents,
                                const std::string_view file_system_path) {
   return GetAddedFileSystems(web_contents).contains(file_system_path);
 }
+#endif
 
 content::RenderFrameHost* GetRenderFrameHost(
     content::NavigationHandle* navigation_handle) {
@@ -973,7 +981,8 @@ class WebContents::NativeLifecycle final
       public InspectableWebContentsDelegate,
       public InspectableWebContentsViewDelegate,
       public BackgroundThrottlingSource,
-      public ExclusiveAccessContext {
+      public ExclusiveAccessContext,
+      public DiscardController::Delegate {
  public:
   using content::WebContentsObserver::Observe;
 
@@ -1521,8 +1530,64 @@ class WebContents::NativeLifecycle final
                                          stack_trace);
   }
 
+  // DiscardController::Delegate:
+  std::string_view GetDiscardBlocker() override {
+    auto* contents = contents_.Get();
+    if (!contents)
+      return "it is being closed";
+    // As for setPageFrozen(): the app wants this page to go on when hidden.
+    if (!contents->background_throttling_)
+      return "backgroundThrottling is off";
+    return {};
+  }
+  bool HasWillDiscardListener() override {
+    auto* contents = contents_.Get();
+    v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::Object> wrapper;
+    if (!contents || !contents->GetWrapper(isolate).ToLocal(&wrapper))
+      return false;
+    int listeners = 0;
+    gin::ConvertFromV8(isolate,
+                       gin_helper::CallMethod(isolate, wrapper, "listenerCount",
+                                              "will-discard"),
+                       &listeners);
+    return listeners > 0;
+  }
+  bool ConfirmDiscard(DiscardController::Reason reason,
+                      bool has_user_input) override {
+    auto* contents = contents_.Get();
+    return contents && contents->EmitDiscardEvent(
+                           "will-discard", ToString(reason), has_user_input);
+  }
+  void OnDiscarded(DiscardController::Reason reason) override {
+    if (auto* contents = contents_.Get()) {
+      contents->EmitDiscardEvent("did-discard", ToString(reason),
+                                 std::nullopt);
+    }
+  }
+  void OnDiscardRefused(DiscardController::Reason reason,
+                        std::string_view why) override {
+    if (auto* contents = contents_.Get()) {
+      contents->EmitDiscardEvent("discard-refused", ToString(reason),
+                                 std::nullopt, why);
+    }
+  }
+  // The page's view goes away with its renderer, which would uncover the
+  // window's own background colour, white by default.
+  void SetPlaceholderColor(std::optional<SkColor> color) override {
+    if (inspectable_web_contents_ && inspectable_web_contents_->GetView()) {
+      inspectable_web_contents_->GetView()->SetBackground(
+          color ? views::CreateSolidBackground(*color) : nullptr);
+    }
+  }
+
  private:
   friend class WebContents;
+
+  static constexpr std::string_view ToString(DiscardController::Reason reason) {
+    return reason == DiscardController::Reason::kApi ? "api" : "hidden";
+  }
 
   void DisposeWebFrames() {
     if (auto* contents = web_contents())
@@ -1615,13 +1680,19 @@ class WebContents::NativeLifecycle final
     weak_factory_.InvalidateWeakPtrs();
     MicrotasksRunner::RemoveObserver(this);
     DetachCallbacks();
+    // Calls into this object, and observes the contents and the window.
+    discard_controller_.reset();
     if (!contents_.Get())
       load_url_promises_.DidStopLoading();
     // These helpers observe the inspectable contents or its views.
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
     draggable_region_debugger_.reset();
+#endif
     frame_subscriber_.reset();
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
     devtools_context_menu_.reset();
     eye_dropper_.reset();
+#endif
     if (web_contents() && (externally_owned_ || !inspectable_web_contents_))
       DisposeWebFrames();
     // Attached guests and extension background pages have an external owner.
@@ -1647,13 +1718,17 @@ class WebContents::NativeLifecycle final
   std::unique_ptr<FrameSubscriber> frame_subscriber_;
   std::unique_ptr<ExclusiveAccessManager> exclusive_access_manager_ =
       std::make_unique<ExclusiveAccessManager>(this);
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   std::unique_ptr<DevToolsEyeDropper> eye_dropper_;
   std::unique_ptr<DevToolsContextMenu> devtools_context_menu_;
   std::unique_ptr<DraggableRegionDebugger> draggable_region_debugger_;
+#endif
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   std::unique_ptr<extensions::ScriptExecutor> script_executor_;
 #endif
   base::WeakPtr<NativeWindow> owner_window_;
+  // Null for contents that do not fill (part of) a window of their own.
+  std::unique_ptr<DiscardController> discard_controller_;
   base::ScopedClosureRunner background_throttling_registration_;
   raw_ptr<content::RenderFrameHost> fullscreen_frame_ = nullptr;
   bool caret_browsing_counted_ = false;
@@ -1788,8 +1863,9 @@ WebContents::WebContents(v8::Isolate* isolate,
   options.Get("embedder", &embedder);
   embedder_ = embedder;
 
-  // Whether to enable DevTools.
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   options.Get("devTools", &enable_devtools_);
+#endif
 
   const bool initially_shown = options.ValueOrDefault(options::kShow, true);
 
@@ -1987,6 +2063,12 @@ void WebContents::InitWithSessionAndOptions(
 
   SetUserAgent(GetBrowserContext()->GetUserAgent());
 
+  if (type_ == Type::kBrowserWindow || type_ == Type::kBrowserView) {
+    native_lifecycle_->discard_controller_ =
+        std::make_unique<DiscardController>(web_contents(),
+                                            native_lifecycle_.get());
+  }
+
   if (is_guest()) {
     NativeWindow* owner_window = nullptr;
     if (auto* embedder = this->embedder()) {
@@ -2038,7 +2120,9 @@ void WebContents::InitWithWebContents(
   // As the delegate we route permission checks through this helper, so every
   // adopted WebContents (including extension background pages) needs one.
   WebContentsPermissionHelper::CreateForWebContents(web_contents.get());
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   FileSystemAccessWebContentsHelper::CreateForWebContents(web_contents.get());
+#endif
 
   // A <webview> guest is created with a copy of its embedder's renderer
   // preferences, so caret browsing may already be enabled. Every path that
@@ -2090,9 +2174,11 @@ void WebContents::set_fullscreen_frame(content::RenderFrameHost* frame) {
   native_lifecycle_->fullscreen_frame_ = frame;
 }
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 DraggableRegionDebugger* WebContents::draggable_region_debugger() const {
   return native_lifecycle_->draggable_region_debugger_.get();
 }
+#endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
 extensions::ScriptExecutor* WebContents::script_executor() {
@@ -2121,17 +2207,23 @@ void WebContents::Dispose() {
   weak_factory_.Invalidate();
   DetachNativeCallbacks();
   // Stop observing the inspectable contents' views before destroying them.
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   native_lifecycle_->draggable_region_debugger_.reset();
+#endif
   native_lifecycle_->frame_subscriber_.reset();
 
   // Internal notification that native WebContents teardown is beginning.
   if (native_lifecycle_->inspectable_web_contents_ && !destroyed_)
     Emit("will-destroy");
+  if (native_lifecycle_->discard_controller_)
+    native_lifecycle_->discard_controller_->CancelCallbacks();
 
   native_lifecycle_->DisposeNative();
   WebContentsDestroyed();
   session_ = nullptr;
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   debugger_ = nullptr;
+#endif
   embedder_ = nullptr;
   devtools_web_contents_.Reset();
   pending_child_web_preferences_.Reset();
@@ -2165,10 +2257,18 @@ void WebContents::Close(std::optional<gin_helper::Dictionary> options) {
   if (dispatch_beforeunload &&
       web_contents()->NeedToFireBeforeUnloadOrUnloadEvents()) {
     NotifyUserActivation();
-    web_contents()->DispatchBeforeUnload(false /* auto_cancel */);
+    DispatchBeforeUnload();
   } else {
     web_contents()->Close();
   }
+}
+
+void WebContents::DispatchBeforeUnload() {
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && discard->DeferClose()) {
+    return;
+  }
+  web_contents()->DispatchBeforeUnload(false /* auto_cancel */);
 }
 
 void WebContents::OnDidAddMessageToConsole(
@@ -2544,6 +2644,13 @@ void WebContents::OpenURLInNewWebContents(
 void WebContents::BeforeUnloadFired(content::WebContents* tab,
                                     bool proceed,
                                     bool* proceed_to_fire_unload) {
+  // Asked before a discard, not to close anything.
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && discard->OnBeforeUnloadFired(proceed)) {
+    *proceed_to_fire_unload = false;
+    return;
+  }
+
   // Note that Chromium does not emit this for navigations.
 
   // Only the types a user may be looking at get to veto the unload; every
@@ -2810,6 +2917,7 @@ void WebContents::RendererResponsive(
 
 bool WebContents::HandleContextMenu(content::RenderFrameHost& render_frame_host,
                                     const content::ContextMenuParams& params) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   // A WebContents hosting a DevTools frontend directly (e.g. one passed to
   // webContents.setDevToolsWebContents()) keeps its own delegate, so menu
   // requests from InspectorFrontendHost.showContextMenuAtPoint() arrive here
@@ -2831,6 +2939,7 @@ bool WebContents::HandleContextMenu(content::RenderFrameHost& render_frame_host,
             web_contents()->GetNativeView()));
     return true;
   }
+#endif
 
   ui::Clipboard::GetForCurrentThread()->ReadAvailableTypes(
       ui::ClipboardBuffer::kCopyPaste, std::nullopt,
@@ -3040,6 +3149,13 @@ void WebContents::HandleNewRenderFrame(
   auto* web_preferences = WebContentsPreferences::From(web_contents());
   if (web_preferences)
     SetBackgroundColor(web_preferences->GetBackgroundColor());
+  // A discarded page that is loading again keeps its colour until it paints.
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && discard->placeholder_color() &&
+      !render_frame_host->GetParent()) {
+    static_cast<content::RenderWidgetHostViewBase*>(rwhv)
+        ->SetContentBackgroundColor(*discard->placeholder_color());
+  }
 
   if (!background_throttling_)
     render_frame_host->GetRenderViewHost()->SetSchedulerThrottling(false);
@@ -3173,6 +3289,12 @@ void WebContents::RenderViewDeleted(content::RenderViewHost* render_view_host) {
 
 void WebContents::PrimaryMainFrameRenderProcessGone(
     base::TerminationStatus status) {
+  // Expected; the app gets 'did-discard'.
+  if (DiscardController::IsDiscardedDocument(
+          web_contents()->GetPrimaryMainFrame())) {
+    return;
+  }
+
   // This fires while RenderProcessHostImpl is still notifying observers of
   // the process death. Emit asynchronously so app code (e.g. a synchronous
   // reload() in the handler) can't re-launch the renderer from inside that
@@ -3270,6 +3392,9 @@ void WebContents::OnWebContentsLostFocus(
 
 void WebContents::DOMContentLoaded(
     content::RenderFrameHost* render_frame_host) {
+  if (DiscardController::IsDiscardedDocument(render_frame_host))
+    return;
+
   auto* web_frame = WebFrameMain::FromRenderFrameHost(render_frame_host);
   if (web_frame)
     web_frame->DOMContentLoaded();
@@ -3280,6 +3405,13 @@ void WebContents::DOMContentLoaded(
 
 void WebContents::DidFinishLoad(content::RenderFrameHost* render_frame_host,
                                 const GURL& validated_url) {
+  if (DiscardController::IsDiscardedDocument(render_frame_host))
+    return;
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && render_frame_host == web_contents()->GetPrimaryMainFrame()) {
+    discard->OnLoadFinished();
+  }
+
   bool is_main_frame = !render_frame_host->GetParent();
   int32_t frame_process_id =
       render_frame_host->GetProcess()->GetID().GetUnsafeValue();
@@ -3336,10 +3468,20 @@ void WebContents::EmitDidFailLoad(int error_code,
 }
 
 void WebContents::DidStartLoading() {
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && discard->SuppressLoadEvent()) {
+    return;
+  }
   Emit("did-start-loading");
 }
 
 void WebContents::DidStopLoading() {
+  if (auto* discard = native_lifecycle_->discard_controller_.get()) {
+    if (discard->SuppressLoadEvent())
+      return;
+    discard->OnLoadFinished();
+  }
+
   auto* web_preferences = WebContentsPreferences::From(web_contents());
   if (web_preferences && web_preferences->ShouldUsePreferredSizeMode())
     web_contents()->GetRenderViewHost()->EnablePreferredSizeMode();
@@ -3438,6 +3580,10 @@ void WebContents::OnFirstNonEmptyLayout(
 void WebContents::DraggableRegionsChanged(
     const std::vector<blink::mojom::DraggableRegionPtr>& regions,
     content::WebContents* contents) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  if (!owner_window() || !owner_window()->has_frame())
+    draggable_region_.emplace(DraggableRegionsToSkRegion(regions));
+#else
   if (!native_lifecycle_->draggable_region_debugger_ &&
       DraggableRegionDebugger::IsEnabled()) {
     views::View* contents_view = nullptr;
@@ -3465,6 +3611,7 @@ void WebContents::DraggableRegionsChanged(
     native_lifecycle_->draggable_region_debugger_->OnRegionsChanged(
         regions, &*draggable_region_, timer->Elapsed());
   }
+#endif
 }
 
 #if BUILDFLAG(ENABLE_PRINTING)
@@ -3823,6 +3970,8 @@ void WebContents::SetOwnerWindow(content::WebContents* web_contents,
     native_lifecycle_->owner_window_ = nullptr;
     web_contents->RemoveUserData(NativeWindowRelay::UserDataKey());
   }
+  if (native_lifecycle_->discard_controller_)
+    native_lifecycle_->discard_controller_->SetOwnerWindow(owner_window);
   auto* osr_wcv = GetOffScreenWebContentsView();
   if (osr_wcv)
     osr_wcv->SetNativeWindow(owner_window);
@@ -3928,8 +4077,93 @@ bool WebContents::GetBackgroundThrottling() const {
   return background_throttling_;
 }
 
+bool WebContents::SetPageFrozen(bool frozen) {
+  auto* contents = web_contents();
+  auto* discard = native_lifecycle_->discard_controller_.get();
+  if (!contents || contents->IsCrashed() || (discard && discard->IsAway()))
+    return false;
+  // BrowserWindow::OnWindowHide uses WasOccluded, even for an explicit
+  // hide(). Distinguish that case from a visible window covered by another.
+  const auto visibility = contents->GetVisibility();
+  if (visibility == content::Visibility::VISIBLE ||
+      (visibility == content::Visibility::OCCLUDED &&
+       (!native_lifecycle_->owner_window_ ||
+        native_lifecycle_->owner_window_->IsVisible()))) {
+    return false;
+  }
+  // Capture, PiP and initially hidden windows may still need compositor
+  // frames. Always allow an explicit thaw of a previously frozen hidden page.
+  if (frozen) {
+    auto* impl = static_cast<content::WebContentsImpl*>(contents);
+    if (!background_throttling_ || contents->IsLoading() ||
+        contents->IsCurrentlyAudible() || contents->IsBeingCaptured() ||
+        impl->GetPageVisibilityState() !=
+            content::PageVisibilityState::kHidden) {
+      return false;
+    }
+  }
+  contents->SetPageFrozen(frozen);
+  if (discard)
+    discard->set_page_frozen(frozen);
+  return true;
+}
+
+v8::Local<v8::Promise> WebContents::Discard(v8::Isolate* isolate) {
+  gin_helper::Promise<bool> promise(isolate);
+  v8::Local<v8::Promise> handle = promise.GetHandle();
+  if (auto* discard = native_lifecycle_->discard_controller_.get()) {
+    discard->Discard(base::BindOnce(
+        [](gin_helper::Promise<bool> promise, bool discarded) {
+          promise.Resolve(discarded);
+        },
+        std::move(promise)));
+  } else {
+    promise.Resolve(false);
+  }
+  return handle;
+}
+
+bool WebContents::IsDiscarded() const {
+  return native_lifecycle_->discard_controller_ &&
+         native_lifecycle_->discard_controller_->IsDiscarded();
+}
+
+bool WebContents::RestoreDiscarded() {
+  if (!IsDiscarded())
+    return false;
+  native_lifecycle_->discard_controller_->Restore();
+  return true;
+}
+
+// Returns whether the app let it happen.
+bool WebContents::EmitDiscardEvent(std::string_view name,
+                                   std::string_view reason,
+                                   std::optional<bool> has_user_input,
+                                   std::string_view message) {
+  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
+  v8::HandleScope handle_scope(isolate);
+  gin_helper::internal::Event* event =
+      gin_helper::internal::Event::New(isolate);
+  v8::Local<v8::Object> event_object =
+      event->GetWrapper(isolate).ToLocalChecked();
+  gin_helper::Dictionary dict(isolate, event_object);
+  dict.Set("reason", reason);
+  if (has_user_input)
+    dict.Set("hasUserInput", *has_user_input);
+  if (!message.empty())
+    dict.Set("message", message);
+  EmitWithoutEvent(name, event_object);
+  return !event->GetDefaultPrevented();
+}
+
 void WebContents::SetBackgroundThrottling(bool allowed) {
+  // Restore the page scheduler before forcing a hidden renderer visible.
+  if (!allowed && background_throttling_)
+    SetPageFrozen(false);
   background_throttling_ = allowed;
+  // Nor can a page run in the background without a renderer.
+  if (!allowed)
+    RestoreDiscarded();
 
   if (native_lifecycle_->owner_window_) {
     native_lifecycle_->owner_window_->UpdateBackgroundThrottlingState();
@@ -4543,8 +4777,15 @@ std::string WebContents::GetMediaSourceID(
 }
 
 std::string WebContents::GetOrCreateDevToolsTargetId() {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  return web_contents()
+      ->GetPrimaryMainFrame()
+      ->GetDevToolsFrameToken()
+      .ToString();
+#else
   auto agent_host = content::DevToolsAgentHost::GetOrCreateFor(web_contents());
   return agent_host->GetId();
+#endif
 }
 
 bool WebContents::IsCrashed() const {
@@ -4666,6 +4907,8 @@ void WebContents::ShowDevToolsNow(const std::optional<std::string>& mode,
                                   const std::string& title) {
   if (type_ == Type::kRemote || !enable_devtools_)
     return;
+
+  RestoreDiscarded();
 
   std::string state;
   if (type_ == Type::kWebView || type_ == Type::kBackgroundPage ||
@@ -5207,24 +5450,6 @@ v8::Local<v8::Promise> WebContents::PrintToPDF(gin::Arguments* args) {
 // static: does not need the WebContents, destroyed or not.
 v8::Local<v8::Promise> WebContents::GetPrintersAsync(v8::Isolate* isolate) {
   return GetPrinterListAsync(isolate);
-}
-#else
-void WebContents::Print(gin::Arguments* args) {
-  LOG(ERROR) << "Error: Printing feature is disabled.";
-}
-
-// static
-v8::Local<v8::Promise> WebContents::PrintToPDF(gin::Arguments* args) {
-  gin_helper::Promise<v8::Local<v8::Value>> promise(args->isolate());
-  v8::Local<v8::Promise> handle = promise.GetHandle();
-  promise.RejectWithErrorMessage("Printing feature is disabled");
-  return handle;
-}
-
-// static
-v8::Local<v8::Promise> WebContents::GetPrintersAsync(v8::Isolate* isolate) {
-  LOG(ERROR) << "Error: Printing feature is disabled.";
-  return gin_helper::Promise<std::vector<int>>::ResolvedPromise(isolate, {});
 }
 #endif
 
@@ -5808,6 +6033,7 @@ v8::Local<v8::Value> WebContents::DevToolsWebContents(v8::Isolate* isolate) {
     return devtools_web_contents_.Get(isolate);
 }
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 v8::Local<v8::Value> WebContents::Debugger(v8::Isolate* isolate) {
   if (!debugger_) {
     debugger_ = electron::api::Debugger::Create(isolate, web_contents());
@@ -5819,6 +6045,7 @@ v8::Local<v8::Value> WebContents::Debugger(v8::Isolate* isolate) {
   }
   return v8::Local<v8::Value>::New(isolate, wrapper);
 }
+#endif
 
 content::RenderFrameHost* WebContents::MainFrame() {
   return web_contents()->GetPrimaryMainFrame();
@@ -5908,6 +6135,12 @@ void WebContents::RunBeforeUnloadDialog(content::WebContents* web_contents,
                                         content::RenderFrameHost* rfh,
                                         bool is_reload,
                                         DialogClosedCallback callback) {
+  if (auto* discard = native_lifecycle_->discard_controller_.get();
+      discard && discard->TakeLateBeforeUnload()) {
+    std::move(callback).Run(false, std::u16string());
+    return;
+  }
+
   bool default_prevented = Emit("will-prevent-unload");
 
   if (pending_unload_url_.has_value() && !default_prevented) {
@@ -5987,11 +6220,7 @@ v8::Local<v8::Promise> WebContents::GetProcessMemoryInfo(gin::Arguments* args) {
   }
 
   auto pid = process->GetProcess().Pid();
-  memory_instrumentation::MemoryInstrumentation::GetInstance()
-      ->RequestGlobalDumpForPid(
-          pid, std::vector<std::string>(),
-          base::BindOnce(&ElectronBindings::DidReceiveMemoryDump,
-                         std::move(promise), pid));
+  ElectronBindings::ResolveProcessMemoryInfo(std::move(promise), pid);
   return handle;
 }
 
@@ -6061,6 +6290,32 @@ void WebContents::PostMessage(v8::Isolate* isolate,
                               const std::string& channel,
                               v8::Local<v8::Value> message,
                               std::optional<v8::Local<v8::Value>> transfer) {
+  if (auto* discard = native_lifecycle_->discard_controller_.get()) {
+    if (discard->IsAway()) {
+      // What WebFrameMain::PostMessage() does, up to where it needs the frame.
+      blink::TransferableMessage transferable_message;
+      if (!electron::SerializeV8Value(isolate, message, &transferable_message))
+        return;
+      v8::LocalVector<v8::Value> wrapped_ports(isolate);
+      if (transfer && !transfer.value()->IsUndefined() &&
+          !gin::ConvertFromV8(isolate, *transfer, &wrapped_ports)) {
+        gin_helper::ErrorThrower(isolate).ThrowError(
+            "Invalid value for transfer");
+        return;
+      }
+      bool threw_exception = false;
+      transferable_message.ports = MessagePort::DisentanglePorts(
+          isolate, wrapped_ports, &threw_exception);
+      if (threw_exception)
+        return;
+      discard->RunWhenBack(base::BindOnce(&WebContents::DeliverPostMessage,
+                                          WeakRef(), channel,
+                                          std::move(transferable_message)));
+      return;
+    }
+    discard->OnActivity();
+  }
+
   content::RenderFrameHost* const rfh = web_contents()->GetPrimaryMainFrame();
   WebFrameMain* const frame = rfh ? WebFrameMain::From(isolate, rfh) : nullptr;
   if (!frame) {
@@ -6076,11 +6331,29 @@ void WebContents::SendInternal(gin::Arguments* args) {
 }
 
 void WebContents::SendImpl(bool internal, gin::Arguments* args) {
-  v8::Isolate* isolate = args->isolate();
   std::string channel;
   electron::SerializedValue message;
   if (!ReadIPCSendArguments(args, "webContents", &channel, &message))
     return;
+  if (auto* discard = native_lifecycle_->discard_controller_.get()) {
+    if (discard->IsAway()) {
+      discard->RunWhenBack(base::BindOnce(&WebContents::DeliverMessage,
+                                          WeakRef(), internal, channel,
+                                          std::move(message)));
+      return;
+    }
+    discard->OnActivity();
+  }
+  DeliverMessage(internal, channel, std::move(message));
+}
+
+void WebContents::DeliverMessage(bool internal,
+                                 const std::string& channel,
+                                 SerializedValue message) {
+  if (!web_contents())
+    return;
+  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
+  v8::HandleScope handle_scope(isolate);
   content::RenderFrameHost* const rfh = web_contents()->GetPrimaryMainFrame();
   WebFrameMain* const frame = rfh ? WebFrameMain::From(isolate, rfh) : nullptr;
   if (!frame) {
@@ -6092,9 +6365,29 @@ void WebContents::SendImpl(bool internal, gin::Arguments* args) {
                         std::move(message));
 }
 
+void WebContents::DeliverPostMessage(const std::string& channel,
+                                     blink::TransferableMessage message) {
+  if (!web_contents())
+    return;
+  v8::Isolate* isolate = JavascriptEnvironment::GetIsolate();
+  v8::HandleScope handle_scope(isolate);
+  content::RenderFrameHost* const rfh = web_contents()->GetPrimaryMainFrame();
+  WebFrameMain* const frame = rfh ? WebFrameMain::From(isolate, rfh) : nullptr;
+  if (frame && frame->HasRenderFrame()) {
+    frame->GetRendererApi()->ReceivePostMessage(channel, std::move(message));
+  }
+}
+
 mojom::ElectronFrame* WebContents::MainFrameRenderer(
     v8::Isolate* isolate,
     gin_helper::PromiseBase& promise) {
+  if (auto* discard = native_lifecycle_->discard_controller_.get()) {
+    if (discard->IsDiscarded()) {
+      promise.RejectWithErrorMessage("The page is discarded");
+      return nullptr;
+    }
+    discard->OnActivity();
+  }
   content::RenderFrameHost* rfh = web_contents()->GetPrimaryMainFrame();
   WebFrameMain* frame = rfh ? WebFrameMain::From(isolate, rfh) : nullptr;
   mojom::ElectronFrame* api = frame ? frame->GetFrameApi() : nullptr;
@@ -6262,7 +6555,11 @@ bool WebContents::CanOverscrollContent() {
 std::unique_ptr<content::EyeDropper> WebContents::OpenEyeDropper(
     content::RenderFrameHost* frame,
     content::EyeDropperListener* listener) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  return nullptr;
+#else
   return ShowEyeDropper(frame, listener);
+#endif
 }
 
 void WebContents::RunFileChooser(
@@ -6313,12 +6610,18 @@ bool WebContents::TakeFocus(content::WebContents* source, bool reverse) {
 
 content::PictureInPictureResult WebContents::EnterPictureInPicture(
     content::WebContents* web_contents) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  return content::WebContentsDelegate::EnterPictureInPicture(web_contents);
+#else
   return PictureInPictureWindowManager::GetInstance()
       ->EnterVideoPictureInPicture(web_contents);
+#endif
 }
 
 void WebContents::ExitPictureInPicture() {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   PictureInPictureWindowManager::GetInstance()->ExitPictureInPicture();
+#endif
 }
 
 bool WebContents::ShouldFocusPageAfterCrash(content::WebContents* source) {
@@ -6333,6 +6636,7 @@ void WebContents::DevToolsSaveToFile(const std::string& url,
                                      const std::string& content,
                                      bool save_as,
                                      bool is_base64) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   const base::FilePath* path = nullptr;
 
   if (!save_as)
@@ -6365,10 +6669,12 @@ void WebContents::DevToolsSaveToFile(const std::string& url,
       base::Value{path->AsUTF8Unsafe()});
   file_task_runner_->PostTask(
       FROM_HERE, base::BindOnce(&WriteToFile, *path, content, is_base64));
+#endif
 }
 
 void WebContents::DevToolsAppendToFile(const std::string& url,
                                        const std::string& content) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   auto it = saved_files_.find(url);
   if (it == saved_files_.end())
     return;
@@ -6378,9 +6684,11 @@ void WebContents::DevToolsAppendToFile(const std::string& url,
       "DevToolsAPI", "appendedToURL", base::Value(url));
   file_task_runner_->PostTask(
       FROM_HERE, base::BindOnce(&AppendToFile, it->second, content));
+#endif
 }
 
 void WebContents::DevToolsRequestFileSystems() {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   const std::string empty_str;
   content::WebContents* const dtwc = GetDevToolsWebContents();
   const base::DictValue& added_paths = GetAddedFileSystems(dtwc);
@@ -6397,11 +6705,13 @@ void WebContents::DevToolsRequestFileSystems() {
 
   native_lifecycle_->inspectable_web_contents_->CallClientFunction(
       "DevToolsAPI", "fileSystemsLoaded", base::Value{std::move(filesystems)});
+#endif
 }
 
 void WebContents::DevToolsAddFileSystem(
     const std::string& type,
     const base::FilePath& file_system_path) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   base::FilePath path = file_system_path;
   if (path.empty()) {
     std::vector<base::FilePath> paths;
@@ -6431,10 +6741,12 @@ void WebContents::DevToolsAddFileSystem(
   native_lifecycle_->inspectable_web_contents_->CallClientFunction(
       "DevToolsAPI", "fileSystemAdded", base::Value(error),
       base::Value(std::move(file_system_value)));
+#endif
 }
 
 void WebContents::DevToolsRemoveFileSystem(
     const base::FilePath& file_system_path) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (!native_lifecycle_->inspectable_web_contents_)
     return;
 
@@ -6448,12 +6760,14 @@ void WebContents::DevToolsRemoveFileSystem(
 
   native_lifecycle_->inspectable_web_contents_->CallClientFunction(
       "DevToolsAPI", "fileSystemRemoved", base::Value(path));
+#endif
 }
 
 void WebContents::DevToolsIndexPath(
     int request_id,
     const std::string& file_system_path,
     const std::string& excluded_folders_message) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (!IsDevToolsFileSystemAdded(GetDevToolsWebContents(), file_system_path)) {
     OnDevToolsIndexingDone(request_id, file_system_path);
     return;
@@ -6482,14 +6796,17 @@ void WebContents::DevToolsIndexPath(
                           native_lifecycle, request_id, file_system_path),
       base::BindRepeating(&NativeLifecycle::OnDevToolsIndexingDone,
                           native_lifecycle, request_id, file_system_path));
+#endif
 }
 
 void WebContents::DevToolsStopIndexing(int request_id) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   auto it = devtools_indexing_jobs_.find(request_id);
   if (it == devtools_indexing_jobs_.end())
     return;
   it->second->Stop();
   devtools_indexing_jobs_.erase(it);
+#endif
 }
 
 void WebContents::DevToolsOpenInNewTab(const std::string& url) {
@@ -6503,6 +6820,7 @@ void WebContents::DevToolsOpenSearchResultsInNewTab(const std::string& query) {
 void WebContents::DevToolsSearchInPath(int request_id,
                                        const std::string& file_system_path,
                                        const std::string& query) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (!IsDevToolsFileSystemAdded(GetDevToolsWebContents(), file_system_path)) {
     OnDevToolsSearchCompleted(request_id, file_system_path,
                               std::vector<std::string>());
@@ -6513,9 +6831,11 @@ void WebContents::DevToolsSearchInPath(int request_id,
       base::BindRepeating(&NativeLifecycle::OnDevToolsSearchCompleted,
                           native_lifecycle_->GetWeakPtr(), request_id,
                           file_system_path));
+#endif
 }
 
 void WebContents::DevToolsSetEyeDropperActive(bool active) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   auto* web_contents = GetWebContents();
   if (!web_contents)
     return;
@@ -6527,6 +6847,7 @@ void WebContents::DevToolsSetEyeDropperActive(bool active) {
   } else {
     native_lifecycle_->eye_dropper_.reset();
   }
+#endif
 }
 
 void WebContents::ColorPickedInEyeDropper(int r, int g, int b, int a) {
@@ -6572,10 +6893,12 @@ void WebContents::OnDevToolsIndexingWorked(int request_id,
 
 void WebContents::OnDevToolsIndexingDone(int request_id,
                                          const std::string& file_system_path) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   devtools_indexing_jobs_.erase(request_id);
   native_lifecycle_->inspectable_web_contents_->CallClientFunction(
       "DevToolsAPI", "indexingDone", base::Value(request_id),
       base::Value(file_system_path));
+#endif
 }
 
 void WebContents::OnDevToolsSearchCompleted(
@@ -6676,6 +6999,10 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
           "getBackgroundThrottling")
       .SetMethod<&WebContents::SetBackgroundThrottling>(
           "setBackgroundThrottling")
+      .SetMethod<&WebContents::SetPageFrozen>("setPageFrozen")
+      .SetMethod<&WebContents::Discard>("discard")
+      .SetMethod<&WebContents::IsDiscarded>("isDiscarded")
+      .SetMethod<&WebContents::RestoreDiscarded>("_restoreDiscarded")
       .SetProperty<&WebContents::GetBackgroundThrottling,
                    &WebContents::SetBackgroundThrottling>(
           "backgroundThrottling")
@@ -6797,9 +7124,11 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
       .SetMethod<&WebContents::InspectSharedWorkerById>(
           "inspectSharedWorkerById")
       .SetMethod<&WebContents::GetAllSharedWorkers>("getAllSharedWorkers")
+#if BUILDFLAG(ENABLE_PRINTING)
       .SetMethod<&WebContents::Print>("print")
       .SetMethod<&WebContents::PrintToPDF>("printToPDF")
       .SetMethod<&WebContents::GetPrintersAsync>("getPrintersAsync")
+#endif
       .SetMethod<&WebContents::SetNextChildWebPreferences>(
           "_setNextChildWebPreferences")
       .SetMethod<&WebContents::AddWorkSpace>("addWorkSpace")
@@ -6835,7 +7164,9 @@ void WebContents::FillObjectTemplate(v8::Isolate* isolate,
       .SetProperty<&WebContents::Session>("session")
       .SetProperty<&WebContents::HostWebContents>("hostWebContents")
       .SetProperty<&WebContents::DevToolsWebContents>("devToolsWebContents")
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
       .SetProperty<&WebContents::Debugger>("debugger")
+#endif
       .SetProperty<&WebContents::MainFrame>("mainFrame")
       .SetProperty<&WebContents::Opener>("opener")
       .SetProperty<&WebContents::FocusedFrame>("focusedFrame")
@@ -6857,7 +7188,9 @@ const char* WebContents::GetHumanReadableName() const {
 void WebContents::Trace(cppgc::Visitor* visitor) const {
   gin::Wrappable<WebContents>::Trace(visitor);
   visitor->Trace(session_);
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   visitor->Trace(debugger_);
+#endif
   visitor->Trace(embedder_);
   visitor->Trace(devtools_web_contents_);
   visitor->Trace(pending_child_web_preferences_);
@@ -7078,9 +7411,19 @@ void WebContentsFromFrame(gin::Arguments* args, WebFrameMain* web_frame) {
 
 void WebContentsFromDevToolsTargetID(gin::Arguments* args,
                                      std::string target_id) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  WebContents* contents = nullptr;
+  for (const auto& candidate : WebContents::GetWebContentsList()) {
+    if (candidate->GetOrCreateDevToolsTargetId() == target_id) {
+      contents = candidate.Get();
+      break;
+    }
+  }
+#else
   auto agent_host = content::DevToolsAgentHost::GetForId(target_id);
   WebContents* contents =
       agent_host ? WebContents::From(agent_host->GetWebContents()) : nullptr;
+#endif
   if (contents)
     args->Return(contents);
 }

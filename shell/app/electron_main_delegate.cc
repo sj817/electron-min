@@ -21,6 +21,8 @@
 #include "base/files/memory_mapped_file.h"
 #include "base/logging.h"
 #include "base/metrics/field_trial.h"
+#include "base/metrics/record_histogram_checker.h"
+#include "base/metrics/statistics_recorder.h"
 #include "base/path_service.h"
 #include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
@@ -28,7 +30,6 @@
 #include "base/time/time.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_switches.h"
-#include "chrome/common/profiler/process_type.h"
 #include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/memory_system/initializer.h"
 #include "components/memory_system/parameters.h"
@@ -45,6 +46,9 @@
 #include "services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.h"
 #include "shell/app/command_line_args.h"
 #include "shell/app/electron_content_client.h"
+#include "shell/app/min_heap_profile.h"
+#include "shell/app/min_memory_preset.h"
+#include "shell/app/min_read_only_heap.h"
 #include "shell/browser/electron_browser_client.h"
 #include "shell/browser/electron_gpu_client.h"
 #include "shell/browser/feature_list.h"
@@ -52,6 +56,7 @@
 #include "shell/common/electron_paths.h"
 #include "shell/common/logging.h"
 #include "shell/common/process_util.h"
+#include "shell/common/min_constant_wasm.h"
 #include "shell/renderer/electron_renderer_client.h"
 #include "shell/renderer/electron_sandboxed_renderer_client.h"
 #include "shell/utility/electron_content_utility_client.h"
@@ -70,6 +75,9 @@
 
 #include "base/win/win_util.h"
 #include "chrome/child/v8_crashpad_support_win.h"
+#include "shell/common/loop_wakeup_win.h"
+#include "shell/common/min_cold_memory.h"
+#include "shell/common/min_constant_strings.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -97,6 +105,15 @@ namespace electron {
 namespace {
 
 constexpr std::string_view kRelauncherProcess = "relauncher";
+
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+// Histograms are only good for being uploaded, which Electron does not do.
+// Those that are not recorded all share one dummy.
+class RecordNoHistograms final : public base::RecordHistogramChecker {
+ public:
+  bool ShouldRecord(uint32_t histogram_hash) const override { return false; }
+};
+#endif
 
 constexpr base::cstring_view kElectronDisableSandbox{
     "ELECTRON_DISABLE_SANDBOX"};
@@ -236,8 +253,25 @@ std::optional<int> ElectronMainDelegate::BasicStartupComplete() {
   if (env->HasVar(kElectronDisableSandbox))
     command_line->AppendSwitch(sandbox::policy::switches::kNoSandbox);
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   tracing_sampler_profiler_ =
       tracing::TracingSamplerProfiler::CreateOnMainThread();
+#else
+  // Before the first of some hundred histograms every process would create.
+  base::StatisticsRecorder::SetRecordChecker(
+      std::make_unique<RecordNoHistograms>());
+  // Before V8, the feature list and any child process are set up.
+  if (IsBrowserProcess())
+    ApplyElectronMinMemoryPreset(command_line);
+#endif
+
+#if BUILDFLAG(IS_WIN)
+  MaybeInitializeColdMemoryPacking(*command_line);
+
+  // Both call WakeLoopsAfterResume().
+  if (IsBrowserProcess() || IsRendererProcess())
+    KeepLoopsFromDetectingWakeup();
+#endif
 
   chrome::RegisterPathProvider();
   electron::RegisterPathProvider();
@@ -294,6 +328,18 @@ void ElectronMainDelegate::PreSandboxStartup() {
     base::PathService::OverrideAndCreateIfNeeded(chrome::DIR_USER_DATA,
                                                  user_data_dir, false, true);
   }
+
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  if (process_type.empty() || process_type == ::switches::kRendererProcess ||
+      process_type == ::switches::kUtilityProcess) {
+    SetUpElectronMinReadOnlyHeap();
+  }
+#if BUILDFLAG(IS_WIN)
+  if (process_type.empty() || process_type == ::switches::kRendererProcess)
+    SetUpElectronMinConstantStrings(process_type);
+#endif
+  SetUpElectronMinConstantWasm();
+#endif
 
 #if !BUILDFLAG(IS_WIN)
   // For windows we call InitLogging later, after the sandbox is initialized.
@@ -427,14 +473,24 @@ void ElectronMainDelegate::InitializeMemorySystem() {
   const std::string process_type =
       command_line->GetSwitchValueASCII(::switches::kProcessType);
 
-  // PoissonAllocationSampler is necessary for heap profiling.
+  using Sampler =
+      memory_system::DispatcherParameters::PoissonAllocationSamplerInclusion;
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  // The allocation sampler is only wired up for diagnostic heap profiles.
+  const auto sampling = ElectronMinHeapProfileRequested() ? Sampler::kEnforce
+                                                       : Sampler::kIgnore;
+#else
+  constexpr auto sampling = Sampler::kEnforce;
+#endif
   memory_system::Initializer()
-      .SetDispatcherParameters(memory_system::DispatcherParameters::
-                                   PoissonAllocationSamplerInclusion::kEnforce,
+      .SetDispatcherParameters(sampling,
                                memory_system::DispatcherParameters::
                                    AllocationTraceRecorderInclusion::kIgnore,
                                process_type)
       .Initialize(memory_system_);
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  MaybeStartElectronMinHeapProfile();
+#endif
 }
 
 content::ContentClient* ElectronMainDelegate::CreateContentClient() {
@@ -457,7 +513,12 @@ content::ContentRendererClient*
 ElectronMainDelegate::CreateContentRendererClient() {
   auto* command_line = base::CommandLine::ForCurrentProcess();
 
-  if (IsSandboxEnabled(command_line)) {
+  // --single-process: the renderer reads the browser's command line, which
+  // never carries the per-renderer --enable-sandbox, and Node cannot be set up
+  // a second time in this process anyway. Use the sandboxed client, so
+  // sandboxed preloads (the default) work; nodeIntegration does not.
+  if (IsSandboxEnabled(command_line) ||
+      command_line->HasSwitch(::switches::kSingleProcess)) {
     renderer_client_ = std::make_unique<ElectronSandboxedRendererClient>();
   } else {
     renderer_client_ = std::make_unique<ElectronRendererClient>();

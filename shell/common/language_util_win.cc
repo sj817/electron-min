@@ -8,11 +8,45 @@
 #include <windows.system.userprofile.h>
 #include <wrl.h>
 
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "base/i18n/win/preferred_languages.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/win/core_winrt_util.h"
+#include "base/win/registry.h"
 
 namespace electron {
+
+namespace {
+
+// The list that GlobalizationPreferences reads, from where the settings keep it.
+// Asking the WinRT class loads Windows.Globalization.dll and bcp47langs.dll.
+bool GetPreferredLanguagesFromRegistry(std::vector<std::wstring>* languages) {
+  base::win::RegKey key;
+  std::vector<std::wstring> values;
+  if (key.Open(HKEY_CURRENT_USER,
+               L"Control Panel\\International\\User Profile",
+               KEY_QUERY_VALUE) != ERROR_SUCCESS ||
+      key.ReadValues(L"Languages", &values) != ERROR_SUCCESS ||
+      values.empty()) {
+    return false;
+  }
+  for (const std::wstring& value : values) {
+    // Anything but a plain tag, such as one with a sort order, is left to the
+    // system.
+    if (value.empty() || value.size() >= LOCALE_NAME_MAX_LENGTH ||
+        !::IsValidLocaleName(value.c_str()) ||
+        value.find_first_of(L"_,;") != std::wstring::npos) {
+      return false;
+    }
+  }
+  *languages = std::move(values);
+  return true;
+}
+
+}  // namespace
 
 bool GetPreferredLanguagesUsingGlobalization(
     std::vector<std::wstring>* languages) {
@@ -55,7 +89,8 @@ std::vector<std::string> GetPreferredLanguages() {
 
   // Attempt to use API available on Windows 10 or later, which
   // returns the full list of language preferences.
-  if (GetPreferredLanguagesUsingGlobalization(&languages16)) {
+  if (GetPreferredLanguagesFromRegistry(&languages16) ||
+      GetPreferredLanguagesUsingGlobalization(&languages16)) {
     for (const auto& language : languages16) {
       languages.push_back(base::SysWideToUTF8(language));
     }

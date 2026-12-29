@@ -229,6 +229,7 @@ void WebContentsPreferences::Clear() {
   v8_cache_options_ = blink::mojom::V8CacheOptions::kDefault;
   focus_on_navigation_ = true;
   disable_wake_locks_ = false;
+  discard_when_hidden_ = base::Value();
   default_minimum_page_scale_factor_ = std::nullopt;
   default_maximum_page_scale_factor_ = std::nullopt;
 
@@ -312,6 +313,8 @@ void WebContentsPreferences::SetFromDictionary(
   web_preferences.Get(options::kFocusOnNavigation, &focus_on_navigation_);
 
   web_preferences.Get(options::kDisableWakeLocks, &disable_wake_locks_);
+
+  web_preferences.Get("discardWhenHidden", &discard_when_hidden_);
 
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
   web_preferences.Get(options::kSpellcheck, &spellcheck_);

@@ -14,6 +14,7 @@
 #include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
+#include "base/files/memory_mapped_file.h"
 #include "base/synchronization/lock.h"
 #include "base/thread_annotations.h"
 #include "base/values.h"
@@ -76,6 +77,10 @@ class Archive {
 
   // Read and parse the header.
   bool Init();
+  bool is_initialized() const { return index_ != nullptr; }
+
+  // Whether both archives have the same file on disk open.
+  bool IsSameFile(const Archive& other) const;
 
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   std::optional<IntegrityPayload> HeaderIntegrity() const;
@@ -114,6 +119,25 @@ class Archive {
   // the app is running).
   bool ReadFileAt(uint64_t offset, base::span<uint8_t> buf);
 
+  // A read-only view of |size| bytes at |offset| of the archive, from a
+  // mapping of the whole file made on first use. The pages are file-backed and
+  // shared, so callers can hand them to V8 as external string data instead of
+  // keeping private copies. Valid for the lifetime of this Archive. Empty if
+  // the range is out of bounds or the file cannot be mapped.
+  base::span<const uint8_t> MappedBytes(uint64_t offset, uint32_t size);
+
+  // The view that MappedBytes() returns for the first file in the archive that
+  // has exactly the bytes in |pieces|. Empty if there is none, and for archives
+  // whose files have to be checked when they are read.
+  base::span<const uint8_t> FindMappedBytes(
+      base::span<const base::span<const uint8_t>> pieces);
+
+  // Maps |bytes|, which must be part of what MappedBytes() returned, once more.
+  // The new view can be written to, which copies the page and leaves the file as
+  // it is. Null if it fails.
+  std::unique_ptr<base::MemoryMappedFile> MapWritableCopy(
+      base::span<const uint8_t> bytes);
+
   // Returns a duplicate of the archive's retained file handle, for consumers
   // that need exclusive ownership of a base::File (e.g. concurrent streaming
   // reads). The duplicate refers to the same underlying file as |file_|, so
@@ -126,15 +150,18 @@ class Archive {
   // for integrity validation after this fd is handed over.
   int GetUnsafeFD() const;
 
+  // Compact, read-only form of the JSON header (defined in archive.cc).
+  struct Index;
+
  private:
   // Resolves |path|, following at most a bounded number of chained "link"
   // entries so that a cyclic link in the header cannot recurse forever.
   bool GetFileInfo(std::string_view path, FileInfo* info, int depth) const;
 
-  // GetNodeFromPath() through a per-archive memo. The header never changes
-  // after Init(), so both hits and misses are remembered; module resolution
-  // in particular asks about the same handful of paths many times over.
-  const base::DictValue* LookupNode(std::string_view path) const;
+  // Returns the node index for |path| or UINT32_MAX. Children are sorted, so
+  // this is one binary search per component; a memo of looked-up paths cost
+  // more memory (0.4 MiB) than the index itself.
+  uint32_t LookupNode(std::string_view path) const;
 
   bool initialized_ = false;
   bool header_validated_ = false;
@@ -143,11 +170,13 @@ class Archive {
   int fd_ = -1;
   uint32_t header_size_ = 0;
   uint64_t file_size_ = 0;
-  std::optional<base::DictValue> header_;
+  // The header is not kept as base::Value: a generic dictionary costs about
+  // four times the JSON size per process (6.3 MiB for a 1.6 MB header).
+  std::unique_ptr<const Index> index_;
 
-  mutable base::Lock node_cache_lock_;
-  mutable absl::flat_hash_map<std::string, const base::DictValue*> node_cache_
-      GUARDED_BY(node_cache_lock_);
+  base::Lock mapping_lock_;
+  bool mapping_tried_ GUARDED_BY(mapping_lock_) = false;
+  std::unique_ptr<base::MemoryMappedFile> mapping_ GUARDED_BY(mapping_lock_);
 
   // Cached external temporary files.
   base::Lock external_files_lock_;

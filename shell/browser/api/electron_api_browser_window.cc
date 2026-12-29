@@ -197,7 +197,7 @@ void BrowserWindow::OnCloseButtonClicked(bool* prevent_default) {
   api_web_contents->NotifyUserActivation();
 
   if (contents->NeedToFireBeforeUnloadOrUnloadEvents()) {
-    contents->DispatchBeforeUnload(false /* auto_cancel */);
+    api_web_contents->DispatchBeforeUnload();
   } else {
     contents->Close();
   }

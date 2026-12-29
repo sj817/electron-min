@@ -1,5 +1,3 @@
-import LanguageModelUtility from '@electron/internal/utility/api/language-model-utility';
-
 import { EventEmitter } from 'events';
 import { pathToFileURL } from 'url';
 
@@ -16,12 +14,15 @@ v8Util.setHiddenValue(
   'isReadableStream',
   (val: unknown) => val instanceof (require('stream/web') as typeof import('stream/web')).ReadableStream
 );
-v8Util.setHiddenValue(global, 'isLanguageModel', (val: unknown) => val instanceof LanguageModelUtility);
-v8Util.setHiddenValue(
-  global,
-  'isLanguageModelClass',
-  (val: any) => Object.is(val, LanguageModelUtility) || val?.prototype instanceof LanguageModelUtility || false
-);
+if (process._linkedBinding('electron_common_features').isPromptAPIEnabled()) {
+  const LanguageModelUtility = require('./api/language-model-utility').default;
+  v8Util.setHiddenValue(global, 'isLanguageModel', (val: unknown) => val instanceof LanguageModelUtility);
+  v8Util.setHiddenValue(
+    global,
+    'isLanguageModelClass',
+    (val: any) => Object.is(val, LanguageModelUtility) || val?.prototype instanceof LanguageModelUtility || false
+  );
+}
 
 // Import common settings.
 require('@electron/internal/common/init');

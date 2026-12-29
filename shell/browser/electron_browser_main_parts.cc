@@ -21,7 +21,17 @@
 #include "base/threading/watchdog.h"
 #include "base/time/time.h"
 #include "chrome/browser/icon_manager.h"
+#include "electron/buildflags/buildflags.h"
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+#include "chrome/browser/ui/color/chrome_color_id.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_mixer.h"
+#include "ui/color/color_provider.h"
+#include "ui/color/color_recipe.h"
+#include "ui/color/color_transform.h"
+#elif !BUILDFLAG(IS_MIN_ELECTRON)
 #include "chrome/browser/ui/color/chrome_color_mixers.h"
+#endif
 #include "chrome/common/chrome_switches.h"
 #include "content/public/browser/browser_child_process_host_delegate.h"
 #include "content/public/browser/browser_main_runner.h"
@@ -32,7 +42,6 @@
 #include "content/public/browser/web_ui_controller_factory.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/result_codes.h"
-#include "electron/buildflags/buildflags.h"
 #include "electron/fuses.h"
 #include "media/base/localized_strings.h"
 #include "services/network/public/cpp/features.h"
@@ -44,11 +53,15 @@
 #include "shell/browser/browser_process_impl.h"
 #include "shell/browser/electron_browser_client.h"
 #include "shell/browser/electron_browser_context.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/electron_web_ui_controller_factory.h"
+#endif
 #include "shell/browser/feature_list.h"
 #include "shell/browser/javascript_environment.h"
 #include "shell/browser/media/media_capture_devices_dispatcher.h"
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
 #include "shell/browser/ui/devtools_manager_delegate.h"
+#endif
 #include "shell/browser/ui/menu_highlight_colors.h"
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/application_info.h"
@@ -79,9 +92,10 @@
 
 #include "base/environment.h"
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
-#include "device/bluetooth/bluetooth_adapter_factory.h"
+#if !BUILDFLAG(IS_MIN_ELECTRON)
 #include "device/bluetooth/dbus/bluez_dbus_manager.h"
 #include "device/bluetooth/dbus/dbus_bluez_manager_wrapper_linux.h"
+#endif
 #include "electron/electron_gtk_stubs.h"
 #include "ui/base/cursor/cursor_factory.h"
 #include "ui/base/ime/linux/linux_input_method_context_factory.h"
@@ -97,7 +111,9 @@
 
 #include "chrome/browser/win/chrome_select_file_dialog_factory.h"
 #include "components/os_crypt/async/browser/os_crypt_win.h"
-#include "shell/browser/win/install_dir_access.h"
+#include "shell/common/loop_wakeup_win.h"
+#include "shell/common/min_cold_memory.h"
+#include "shell/common/min_constant_strings.h"
 #include "ui/base/l10n/l10n_util_win.h"
 #include "ui/gfx/system_fonts_win.h"
 #include "ui/shell_dialogs/select_file_dialog_factory.h"
@@ -109,6 +125,9 @@
 #include "shell/browser/ui/cocoa/views_delegate_mac.h"
 #else
 #include "shell/browser/ui/views/electron_views_delegate.h"
+#if BUILDFLAG(IS_WIN)
+#include "shell/browser/min_working_set_trimmer.h"
+#endif
 #endif
 
 #if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
@@ -136,6 +155,32 @@
 namespace electron {
 
 namespace {
+
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+// Black or white, whichever Windows itself would draw on |background|.
+ui::ColorTransform CaptionButtonForeground(ui::ColorTransform background) {
+  return base::BindRepeating(
+      [](ui::ColorTransform background, SkColor input,
+         const ui::ColorMixer& mixer) {
+        const SkColor color = background.Run(input, mixer);
+        const float luma = 0.25f * SkColorGetR(color) +
+                           0.625f * SkColorGetG(color) +
+                           0.125f * SkColorGetB(color);
+        return luma <= 128.0f ? SK_ColorWHITE : SK_ColorBLACK;
+      },
+      std::move(background));
+}
+
+// The two colors of Chrome's set of about a thousand that this runtime uses.
+void AddCaptionButtonColorMixer(ui::ColorProvider* provider,
+                                const ui::ColorProviderKey& key) {
+  ui::ColorMixer& mixer = provider->AddMixer();
+  mixer[kColorCaptionButtonForegroundActive] =
+      CaptionButtonForeground(ui::kColorFrameActive);
+  mixer[kColorCaptionButtonForegroundInactive] =
+      CaptionButtonForeground(ui::kColorFrameInactive);
+}
+#endif  // BUILDFLAG(ELECTRON_MIN_CORE)
 
 #if BUILDFLAG(IS_LINUX)
 class LinuxUiGetterImpl : public ui::LinuxUiGetter {
@@ -269,8 +314,13 @@ int ElectronBrowserMainParts::PreEarlyInitialization() {
   }
 #endif
 
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  ui::ColorProviderManager::Get().AppendColorProviderInitializer(
+      base::BindRepeating(AddCaptionButtonColorMixer));
+#elif !BUILDFLAG(IS_MIN_ELECTRON)
   ui::ColorProviderManager::Get().AppendColorProviderInitializer(
       base::BindRepeating(AddChromeColorMixers));
+#endif
 #if BUILDFLAG(IS_WIN)
   // Must run after the Chromium mixers so app-supplied colors take priority.
   ui::ColorProviderManager::Get().AppendColorProviderInitializer(
@@ -407,11 +457,6 @@ int ElectronBrowserMainParts::PreCreateThreads() {
     layout_provider_ = std::make_unique<views::LayoutProvider>();
   }
 
-#if BUILDFLAG(IS_WIN)
-  // Before the first sandboxed child (the GPU process) is launched.
-  CheckSandboxedProcessesCanReadInstallDir();
-#endif
-
   // Fetch the system locale for Electron.
 #if BUILDFLAG(IS_MAC)
   fake_browser_process_->SetSystemLocale(GetCurrentSystemLocale());
@@ -478,8 +523,10 @@ int ElectronBrowserMainParts::PreCreateThreads() {
   }
 #endif
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   // Force MediaCaptureDevicesDispatcher to be created on UI thread.
   MediaCaptureDevicesDispatcher::GetInstance();
+#endif
 
 #if BUILDFLAG(IS_MAC)
   ui::InitIdleMonitor();
@@ -495,9 +542,11 @@ int ElectronBrowserMainParts::PreCreateThreads() {
 }
 
 int ElectronBrowserMainParts::PostCreateThreads() {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   content::GetIOThreadTaskRunner({})->PostTask(
       FROM_HERE,
       base::BindOnce(&tracing::TracingSamplerProfiler::CreateOnChildThread));
+#endif
 #if BUILDFLAG(ENABLE_PLUGINS)
   // PluginService can only be used on the UI thread
   // and ContentClient::AddPlugins gets called for both browser and render
@@ -509,6 +558,9 @@ int ElectronBrowserMainParts::PostCreateThreads() {
   for (const auto& plugin : plugins)
     plugin_service->RegisterInternalPlugin(plugin);
 #endif
+#if BUILDFLAG(IS_WIN)
+  MaybeStartColdMemoryPacking();
+#endif
   return 0;
 }
 
@@ -517,8 +569,7 @@ void ElectronBrowserMainParts::PostDestroyThreads() {
   extensions_browser_client_.reset();
   extensions::ExtensionsBrowserClient::Set(nullptr);
 #endif
-#if BUILDFLAG(IS_LINUX)
-  device::BluetoothAdapterFactory::Shutdown();
+#if BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MIN_ELECTRON)
   bluez::DBusBluezManagerWrapperLinux::Shutdown();
 #endif
   fake_browser_process_->PostDestroyThreads();
@@ -581,6 +632,11 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   node_bindings_->PrepareEmbedThread();
   node_bindings_->StartPolling();
 
+#if BUILDFLAG(IS_WIN)
+  WakeLoopsAfterResume();
+  MaybeRecordElectronMinConstantStrings(js_env_->isolate());
+#endif
+
   // url::Add*Scheme are not threadsafe, this helps prevent data races.
   url::LockSchemeRegistries();
 
@@ -602,10 +658,15 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
   SpellcheckServiceFactory::GetInstance();
 #endif
 
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   content::WebUIControllerFactory::RegisterFactory(
       ElectronWebUIControllerFactory::GetInstance());
+#endif
 
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS) || BUILDFLAG(IS_LINUX)
   auto* command_line = base::CommandLine::ForCurrentProcess();
+#endif
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   if (command_line->HasSwitch(switches::kRemoteDebuggingPipe)) {
     // --remote-debugging-pipe
     auto on_disconnect = base::BindOnce([]() {
@@ -618,6 +679,7 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
     // --remote-debugging-port
     DevToolsManagerDelegate::StartHttpHandler();
   }
+#endif
 
 #if BUILDFLAG(IS_LINUX)
   // Read by media/audio/pulse in this process and inherited by the audio
@@ -643,6 +705,7 @@ int ElectronBrowserMainParts::PreMainMessageLoopRun() {
 #if BUILDFLAG(IS_WIN)
   select_file_dialog_factory_ =
       std::make_unique<ChromeSelectFileDialogFactory>();
+  working_set_trimmer_ = WorkingSetTrimmer::MaybeCreate();
 #endif
 
   return GetExitCode();
@@ -683,8 +746,10 @@ void ElectronBrowserMainParts::PostCreateMainMessageLoop() {
   dbus_thread_linux::Initialize(
       base::BindRepeating(&ElectronBrowserMainParts::ExitOnSessionLoss));
 
+#if !BUILDFLAG(IS_MIN_ELECTRON)
   if (!bluez::BluezDBusManager::IsInitialized())
     bluez::DBusBluezManagerWrapperLinux::Initialize();
+#endif
 #endif
 #if BUILDFLAG(IS_MAC)
   std::string app_name = electron::Browser::Get()->GetName();
@@ -700,6 +765,9 @@ void ElectronBrowserMainParts::PostCreateMainMessageLoop() {
 }
 
 void ElectronBrowserMainParts::PostMainMessageLoopRun() {
+#if BUILDFLAG(IS_WIN)
+  working_set_trimmer_.reset();
+#endif
 #if BUILDFLAG(IS_MAC)
   FreeAppDelegate();
 #endif
@@ -736,8 +804,10 @@ void ElectronBrowserMainParts::PostMainMessageLoopRun() {
   ElectronBrowserContext::DestroyAllContexts();
 
   fake_browser_process_->PostMainMessageLoopRun();
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   content::DevToolsAgentHost::StopRemoteDebuggingPipeHandler();
   content::DevToolsAgentHost::StopRemoteDebuggingServer();
+#endif
 
 #if BUILDFLAG(IS_LINUX)
   ui::OzonePlatform::GetInstance()->PostMainMessageLoopRun();

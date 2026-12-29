@@ -105,9 +105,6 @@ void NetworkContextService::ConfigureNetworkContextParams(
     network_context_params->file_paths->http_server_properties_file_name =
         base::FilePath(chrome::kNetworkPersistentStateFilename);
 
-    network_context_params->file_paths->trust_token_database_name =
-        base::FilePath(chrome::kTrustTokenFilename);
-
     network_context_params->restore_old_session_cookies = false;
     network_context_params->persist_session_cookies = false;
 

@@ -6,10 +6,12 @@
 #include "net/base/filename_util.h"
 #include "url/gurl.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -124,7 +126,18 @@ std::shared_ptr<Archive> GetOrCreateAsarArchive(const base::FilePath& path) {
 
   // if we can create it, return it
   auto archive = std::make_shared<Archive>(path);
-  if (archive->Init()) {
+  // Another spelling of an archive that is already open (separators, case, a
+  // long-path prefix) shares it instead of indexing the file again. Not with
+  // integrity checks on: those are keyed by path, so each path does its own.
+  if (!electron::fuses::IsEmbeddedAsarIntegrityValidationEnabled()) {
+    for (const auto& [other_path, other] : map) {
+      if (archive->IsSameFile(*other)) {
+        archive = other;
+        break;
+      }
+    }
+  }
+  if (archive->is_initialized() || archive->Init()) {
     map.try_emplace(lower, path, archive);
     // The file just opened is the archive for this path from now on; a
     // directory swapped in after the open must not be read in its place.
@@ -136,6 +149,28 @@ std::shared_ptr<Archive> GetOrCreateAsarArchive(const base::FilePath& path) {
 
   // didn't have it, couldn't create it
   return nullptr;
+}
+
+base::span<const uint8_t> FindMappedBytes(
+    base::span<const base::span<const uint8_t>> pieces,
+    std::shared_ptr<Archive>* archive) {
+  std::vector<std::shared_ptr<Archive>> archives;
+  {
+    base::AutoLock auto_lock(GetArchiveCacheLock());
+    for (const auto& [path, other] : GetArchiveCache()) {
+      if (std::ranges::find(archives, other) == archives.end())
+        archives.push_back(other);
+    }
+  }
+  for (std::shared_ptr<Archive>& candidate : archives) {
+    const base::span<const uint8_t> bytes = candidate->FindMappedBytes(pieces);
+    if (!bytes.empty()) {
+      if (archive)
+        *archive = std::move(candidate);
+      return bytes;
+    }
+  }
+  return {};
 }
 
 bool GetAsarArchivePath(const base::FilePath& full_path,

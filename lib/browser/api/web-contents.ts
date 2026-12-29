@@ -42,7 +42,9 @@ WebContents.prototype.sendToFrame = function (frameId, channel, ...args) {
 };
 
 const waitTillCanExecuteJavaScript = async (webContents: Electron.WebContents) => {
-  if (webContents.getURL() && !webContents.isLoadingMainFrame()) return;
+  // A discarded page is loaded again to run the code.
+  const restoring = webContents._restoreDiscarded();
+  if (!restoring && webContents.getURL() && !webContents.isLoadingMainFrame()) return;
 
   return new Promise<void>((resolve) => {
     webContents.once('did-stop-loading', () => {

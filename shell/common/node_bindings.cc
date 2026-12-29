@@ -63,21 +63,36 @@
 #include "shell/common/v8_oom_diagnostics.h"
 #endif
 
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+#define ELECTRON_TRACING_BINDINGS(V)
+#else
+#define ELECTRON_TRACING_BINDINGS(V) V(electron_browser_content_tracing)
+#endif
+
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+#define WV3_DESKTOP_CAPTURER_BINDING(V)
+#define WV3_MSIX_UPDATER_BINDING(V)
+#define WV3_IN_APP_PURCHASE_BINDING(V)
+#else
+#define WV3_DESKTOP_CAPTURER_BINDING(V) V(electron_browser_desktop_capturer)
+#define WV3_MSIX_UPDATER_BINDING(V) V(electron_browser_msix_updater)
+#define WV3_IN_APP_PURCHASE_BINDING(V) V(electron_browser_in_app_purchase)
+#endif
 #define ELECTRON_BROWSER_BINDINGS(V)      \
   V(electron_browser_app)                 \
   V(electron_browser_auto_updater)        \
-  V(electron_browser_content_tracing)     \
+  ELECTRON_TRACING_BINDINGS(V)            \
   V(electron_browser_crash_reporter)      \
-  V(electron_browser_desktop_capturer)    \
+  WV3_DESKTOP_CAPTURER_BINDING(V)    \
   V(electron_browser_dialog)              \
   V(electron_browser_event_emitter)       \
   V(electron_browser_ipc_dispatch)        \
   V(electron_browser_global_shortcut)     \
   V(electron_browser_image_view)          \
-  V(electron_browser_in_app_purchase)     \
+  WV3_IN_APP_PURCHASE_BINDING(V)          \
   V(electron_browser_menu)                \
   V(electron_browser_message_port)        \
-  V(electron_browser_msix_updater)        \
+  WV3_MSIX_UPDATER_BINDING(V)        \
   V(electron_browser_native_theme)        \
   V(electron_browser_notification)        \
   V(electron_browser_power_monitor)       \
@@ -721,7 +736,11 @@ void NodeBindings::Initialize(v8::Isolate* const isolate,
   uint64_t process_flags =
       node::ProcessInitializationFlags::kNoInitializeCppgc |
       node::ProcessInitializationFlags::kNoInitializeV8 |
-      node::ProcessInitializationFlags::kNoInitializeNodeV8Platform;
+      node::ProcessInitializationFlags::kNoInitializeNodeV8Platform |
+      // Node would serialize every built-in module that it compiles without a
+      // build-time code cache and keep the copy for later worker threads:
+      // 0.7 MiB in the main process of massCode, 0.5 MiB in its renderer.
+      node::ProcessInitializationFlags::kNoHarvestBuiltinCodeCache;
 
   // We do not want the child processes spawned from the utility process
   // to inherit the custom stdio handles created for the parent.

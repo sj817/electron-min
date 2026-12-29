@@ -123,7 +123,13 @@ void MicrotasksRunner::DidProcessTask(const base::PendingTask& pending_task) {
   // handle the checkpoint in the browser process.
   {
     v8::HandleScope handle_scope(isolate_);
-    node::CallbackScope microtasks_scope(isolate_, v8::Object::New(isolate_),
+    // Without an asynchronous context, executionAsyncResource() of Node.js is
+    // the same object every time as well. A new one for every task of the UI
+    // thread adds up to 0.5 MiB of garbage in an idle process, which allocates
+    // too little for a GC.
+    if (resource_.IsEmpty())
+      resource_.Reset(isolate_, v8::Object::New(isolate_));
+    node::CallbackScope microtasks_scope(isolate_, resource_.Get(isolate_),
                                          {0, 0});
   }
 }

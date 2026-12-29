@@ -44,16 +44,6 @@ PreloadRealmGlobalScope::GetTaskRunner(TaskType task_type) {
   return initiator_execution_context_->GetTaskRunner(task_type);
 }
 
-// Preload scripts are app code, so their feature usage is not counted as the
-// initiator's.
-void PreloadRealmGlobalScope::CountUse(mojom::blink::WebFeature feature) {}
-
-void PreloadRealmGlobalScope::CountDeprecation(
-    mojom::blink::WebFeature feature) {}
-
-void PreloadRealmGlobalScope::CountWebDXFeature(
-    mojom::blink::WebDXFeature feature) {}
-
 // Return true so V8ScriptValueDeserializer::ExecutionContextExposesInterface
 // allows structuredClone() of DOMException in preload realms without patching
 // dom_exception.idl.

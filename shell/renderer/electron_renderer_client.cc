@@ -9,18 +9,19 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
-#include "components/cdm/renderer/key_system_support_update.h"
 #include "content/public/renderer/render_frame.h"
 #include "net/http/http_request_headers.h"
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/event_emitter_caller.h"
+#include "shell/common/loop_wakeup_win.h"
 #include "shell/common/node_bindings.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
 #include "shell/renderer/electron_api_service_impl.h"
 #include "shell/renderer/electron_render_frame_observer.h"
 #include "shell/renderer/web_worker_observer.h"
+#include "shell/renderer/min_mapped_resources.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/platform/web_content_settings_client.h"
 #include "third_party/blink/public/web/web_document.h"
@@ -69,9 +70,20 @@ ElectronRendererClient::ElectronRendererClient()
           NodeBindings::Create(NodeBindings::BrowserEnvironment::kRenderer,
                                uv_default_loop())},
       electron_bindings_{
-          std::make_unique<ElectronBindings>(node_bindings_->uv_loop())} {}
+          std::make_unique<ElectronBindings>(node_bindings_->uv_loop())} {
+  // This client is only used where the sandbox does not keep the renderer from
+  // opening the archive.
+  UseMappedAsarResources();
+}
 
 ElectronRendererClient::~ElectronRendererClient() = default;
+
+#if BUILDFLAG(IS_WIN)
+void ElectronRendererClient::RenderThreadStarted() {
+  RendererClientBase::RenderThreadStarted();
+  WakeLoopsAfterResume();
+}
+#endif
 
 void ElectronRendererClient::PostIOThreadCreated(
     base::SingleThreadTaskRunner* io_thread_task_runner) {
@@ -133,9 +145,8 @@ std::unique_ptr<media::KeySystemSupportRegistration>
 ElectronRendererClient::GetSupportedKeySystems(
     content::RenderFrame* render_frame,
     media::GetSupportedKeySystemsCB cb) {
-  return cdm::GetSupportedKeySystemsUpdates(render_frame,
-                                            /*can_persist_data=*/true,
-                                            std::move(cb));
+  std::move(cb).Run({}, {});
+  return nullptr;
 }
 
 void ElectronRendererClient::DidCreateScriptContext(

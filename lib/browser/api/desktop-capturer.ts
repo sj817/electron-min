@@ -1,8 +1,16 @@
 import { BaseWindow } from 'electron/main';
 
-const { createDesktopCapturer, isDisplayMediaSystemPickerAvailable, getRestoreToken } = process._linkedBinding(
-  'electron_browser_desktop_capturer'
-);
+let capturerBinding: any;
+try {
+  capturerBinding = process._linkedBinding('electron_browser_desktop_capturer');
+} catch {
+  capturerBinding = {
+    createDesktopCapturer: () => null,
+    isDisplayMediaSystemPickerAvailable: () => false,
+    getRestoreToken: () => ''
+  };
+}
+const { createDesktopCapturer, isDisplayMediaSystemPickerAvailable, getRestoreToken } = capturerBinding;
 
 const deepEqual = (a: ElectronInternal.GetSourcesOptions, b: ElectronInternal.GetSourcesOptions) =>
   JSON.stringify(a) === JSON.stringify(b);
@@ -74,6 +82,10 @@ export async function getSources(args: Electron.SourcesOptions) {
   currentlyRunning.push({ options, getSources });
 
   let capturer: ElectronInternal.DesktopCapturer | null = createDesktopCapturer();
+  if (!capturer) {
+    currentlyRunning = currentlyRunning.filter((running) => running.options !== options);
+    return [];
+  }
 
   const stopRunning = () => {
     if (capturer) {

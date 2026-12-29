@@ -25,6 +25,12 @@ struct IntegrityPayload;
 // Gets or creates and caches a new Archive from the path.
 std::shared_ptr<Archive> GetOrCreateAsarArchive(const base::FilePath& path);
 
+// Archive::FindMappedBytes() for all archives that are open. They stay open and
+// mapped until the process ends. |archive| gets the one that has the bytes.
+base::span<const uint8_t> FindMappedBytes(
+    base::span<const base::span<const uint8_t>> pieces,
+    std::shared_ptr<Archive>* archive = nullptr);
+
 // Separates the path to Archive out.
 bool GetAsarArchivePath(const base::FilePath& full_path,
                         base::FilePath* asar_path,

@@ -17,8 +17,33 @@ const envNoAsar = process.env.ELECTRON_NO_ASAR && process.type !== 'browser' && 
 const isAsarDisabled = () => process.noAsar || envNoAsar;
 
 // realm.js is a script, not a module, so its loader exports have no type.
-const { internalBinding } = require('internal/bootstrap/realm') as {
+const { internalBinding, BuiltinModule } = require('internal/bootstrap/realm') as {
   internalBinding: (name: string) => any;
+  BuiltinModule: { map: Map<string, any> };
+};
+
+// Runs |hook| on a builtin's exports once, right after the builtin is first
+// compiled and before anyone receives them -- through require(), import or
+// another builtin alike. Lets a patch of e.g. child_process stay unloaded (and
+// keep net/dgram unloaded) in processes that never use it. Hooks on the same
+// builtin run in registration order.
+export const onBuiltinLoaded = (id: string, hook: (exports: any) => void) => {
+  const mod = BuiltinModule.map.get(id);
+  if (!mod) return;
+  if (mod.loaded) {
+    hook(mod.exports);
+    return;
+  }
+  const compile = mod.compileForInternalLoader;
+  mod.compileForInternalLoader = function (this: any) {
+    if (this.loaded || this.loading) return compile.call(this);
+    const exports = compile.call(this);
+    if (this.loaded) {
+      delete this.compileForInternalLoader;
+      hook(exports);
+    }
+    return exports;
+  };
 };
 
 const nextTick = (functionToCall: Function, args: any[] = []) => {
@@ -1365,6 +1390,10 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     return promisifiedReadFileAsar(pathArgument, options);
   };
 
+  // Below this an external string saves less than its bookkeeping costs (about
+  // 150 bytes in the heap, the external pointer table and malloc).
+  const kMinExternalSize = 512;
+
   function readFileFromArchiveSync(
     pathInfo: { asarPath: string; filePath: string },
     options: any
@@ -1383,6 +1412,18 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     if (info.size === 0) return encoding ? '' : Buffer.alloc(0);
     if (info.unpacked) {
       return fs.readFileSync(getUnpackedPath(asarPath, filePath), options);
+    }
+
+    // Text that is pure ASCII (source files, mostly) comes back as an external
+    // string over the archive's file-backed mapping, so the module loaders'
+    // long-lived source strings cost no private memory. Files covered by
+    // integrity checks keep the validated copy below.
+    if ((encoding === 'utf8' || encoding === 'utf-8') && !info.integrity && info.size >= kMinExternalSize) {
+      const text = archive.readExternalAsciiString(info.offset, info.size);
+      if (text !== undefined) {
+        logASARAccess(asarPath, filePath, info.offset);
+        return text;
+      }
     }
 
     const fd = archive.getFdAndValidateIntegrityLater();
@@ -2647,9 +2688,8 @@ export const wrapFsWithAsar = (fs: Record<string, any>) => {
     overrideAPISync(childProcess, 'execFileSync');
   };
 
-  // `lib/node/init.ts` requires child_process straight after this runs (to
-  // hook `fork`), so there is nothing to gain from deferring this behind a
-  // Module._load hook -- and such a hook taxes every require() and is never
-  // reached by `import ... from 'node:child_process'`.
-  overrideChildProcess(require('child_process'));
+  // Deferred until child_process is first loaded; unlike a Module._load hook
+  // this costs nothing per require() and also covers
+  // `import ... from 'node:child_process'`.
+  onBuiltinLoaded('child_process', overrideChildProcess);
 };

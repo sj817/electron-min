@@ -120,8 +120,6 @@ class Session final : public gin::Wrappable<Session>,
   v8::Local<v8::Promise> SetProxy(gin::Arguments* args);
   v8::Local<v8::Promise> ForceReloadProxyConfig();
   void SetDownloadPath(const base::FilePath& path);
-  void EnableNetworkEmulation(const gin_helper::Dictionary& options);
-  void DisableNetworkEmulation();
   void SetCertVerifyProc(v8::Local<v8::Value> proc, gin::Arguments* args);
   void SetPermissionRequestHandler(v8::Local<v8::Value> val,
                                    gin::Arguments* args);
@@ -156,22 +154,28 @@ class Session final : public gin::Wrappable<Session>,
   v8::Local<v8::Promise> ClearSharedDictionaryCacheForIsolationKey(
       const gin_helper::Dictionary& options);
   api::Cookies* Cookies(v8::Isolate* isolate);
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   api::Extensions* Extensions(v8::Isolate* isolate);
+#endif
   api::Protocol* Protocol();
   api::ServiceWorkerContext* ServiceWorkerContext();
   WebRequest* WebRequest(v8::Isolate* isolate);
   api::NetLog* NetLog(v8::Isolate* isolate);
+#if BUILDFLAG(ENABLE_PROMPT_API)
   api::UtilityProcessWrapper* LocalAIHandler();
   base::CallbackListSubscription AddAIHandlerChangedCallback(
       base::RepeatingClosure callback);
+#endif
   void Preconnect(const gin_helper::Dictionary& options, gin::Arguments* args);
   v8::Local<v8::Promise> CloseAllConnections();
   v8::Local<v8::Value> GetPath(v8::Isolate* isolate);
   void SetCodeCachePath(gin::Arguments* args);
   v8::Local<v8::Promise> ClearCodeCaches(const gin_helper::Dictionary& options);
   v8::Local<v8::Value> ClearData(gin::Arguments* args);
+#if BUILDFLAG(ENABLE_PROMPT_API)
   void RegisterLocalAIHandler(gin_helper::ErrorThrower thrower,
                               v8::Local<v8::Value> val);
+#endif
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
   base::Value GetSpellCheckerLanguages();
   void SetSpellCheckerLanguages(gin_helper::ErrorThrower thrower,
@@ -208,23 +212,22 @@ class Session final : public gin::Wrappable<Session>,
                                      gin::Arguments* args);
 
   cppgc::Member<api::Cookies> cookies_;
+#if BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS)
   cppgc::Member<api::Extensions> extensions_;
+#endif
   cppgc::Member<api::Protocol> protocol_;
   cppgc::Member<api::NetLog> net_log_;
   cppgc::Member<api::ServiceWorkerContext> service_worker_context_;
   cppgc::Member<api::WebRequest> web_request_;
+#if BUILDFLAG(ENABLE_PROMPT_API)
   cppgc::WeakMember<api::UtilityProcessWrapper> local_ai_handler_;
+#endif
 
   raw_ptr<v8::Isolate> isolate_;
 
+#if BUILDFLAG(ENABLE_PROMPT_API)
   base::RepeatingClosureList local_ai_handler_changed_callbacks_;
-
-  // The profile id to enable the network throttler.
-  base::UnguessableToken network_emulation_token_;
-
-  // The client id for the network throttler, identifying this Session as
-  // the throttling client.
-  base::UnguessableToken network_emulation_client_id_;
+#endif
 
   raw_ptr<ElectronBrowserContext> browser_context_;
 

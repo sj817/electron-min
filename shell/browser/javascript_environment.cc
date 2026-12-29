@@ -4,6 +4,7 @@
 
 #include "shell/browser/javascript_environment.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -14,12 +15,15 @@
 #include "base/containers/span.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/task/current_thread.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool/initialization_util.h"
+#include "content/public/common/content_switches.h"
 #include "electron/snapshot_checksum.h"
 #include "gin/array_buffer.h"
 #include "gin/per_isolate_data.h"
+#include "gin/public/cppgc.h"
 #include "gin/public/isolate_holder.h"
 #include "gin/v8_initializer.h"
 #include "partition_alloc/partition_alloc.h"
@@ -31,6 +35,7 @@
 #include "shell/common/node_util.h"
 #include "shell/common/process_util.h"
 #include "third_party/blink/public/common/switches.h"
+#include "third_party/blink/renderer/bindings/modules/v8/v8_context_snapshot_impl.h"  // nogncheck
 #include "third_party/electron_node/src/node_snapshot_builder.h"
 #include "third_party/electron_node/src/node_wasm_web_api.h"
 #include "v8/include/v8-initialization.h"
@@ -46,6 +51,31 @@ v8::Isolate* g_isolate;
 namespace electron {
 
 namespace {
+
+// --single-process: Blink's isolates run in this process but are not Node's.
+// Answer for them the way gin::V8Platform does, through gin's per-isolate
+// task runners (Blink creates every isolate through gin::IsolateHolder).
+std::shared_ptr<v8::TaskRunner> ForeignForegroundTaskRunner(
+    v8::Isolate* isolate,
+    v8::TaskPriority priority) {
+  gin::PerIsolateData* data = gin::PerIsolateData::From(isolate);
+  CHECK(data);
+  if (priority == v8::TaskPriority::kBestEffort &&
+      data->best_effort_task_runner()) {
+    return data->best_effort_task_runner();
+  }
+  if (priority != v8::TaskPriority::kUserBlocking &&
+      data->user_visible_task_runner()) {
+    return data->user_visible_task_runner();
+  }
+  return data->task_runner();
+}
+
+bool ForeignIdleTasksEnabled(v8::Isolate* isolate) {
+  gin::PerIsolateData* data = gin::PerIsolateData::From(isolate);
+  CHECK(data);
+  return data->task_runner()->IdleTasksEnabled();
+}
 
 #if defined(V8_ENABLE_SANDBOX)
 // The ArrayBuffer allocator of every JavascriptEnvironment isolate (browser
@@ -172,6 +202,13 @@ const node::SnapshotData* NodeSnapshotForThisProcess() {
       []() -> const node::SnapshotData* {
     if (!electron::IsBrowserProcess() && !electron::IsUtilityProcess())
       return nullptr;
+    // --single-process puts Blink's isolates in this process too, and they
+    // are created from the v8 context snapshot. V8 keeps one read-only heap
+    // per process, so every isolate here must come from that same blob.
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            ::switches::kSingleProcess)) {
+      return nullptr;
+    }
     // --no-node-snapshot, as node::Start() honors it. Only ELECTRON_RUN_AS_NODE
     // has parsed Node's options by now (shell/app/node_main.cc); the browser
     // process and the node service parse them after creating their
@@ -301,14 +338,40 @@ v8::Isolate* JavascriptEnvironment::Initialize(
 
   // The V8Platform of gin relies on Chromium's task schedule, which has not
   // been started at this point, so we have to rely on Node's V8Platform.
+  // electron-min: --min-lean-threads=N also caps Node's V8 worker threads
+  // (concurrent GC and compilation for the browser isolate).
+  size_t v8_workers =
+      base::RecommendedMaxNumberOfThreadsInThreadGroup(3, 8, 0.1, 0);
+  if (size_t cap; base::StringToSizeT(
+                      cmd->GetSwitchValueASCII("min-lean-threads"), &cap) &&
+                  cap > 0) {
+    v8_workers = std::min(v8_workers, cap);
+  }
   platform_ = node::MultiIsolatePlatform::Create(
-      base::RecommendedMaxNumberOfThreadsInThreadGroup(3, 8, 0.1, 0),
-      tracing_controller, gin::V8Platform::Get()->GetPageAllocator());
+      static_cast<int>(v8_workers), tracing_controller,
+      gin::V8Platform::Get()->GetPageAllocator());
 
+  if (cmd->HasSwitch(::switches::kSingleProcess)) {
+    node::SetForeignIsolateHooks(
+        {&ForeignForegroundTaskRunner, &ForeignIdleTasksEnabled});
+  }
   v8::V8::InitializePlatform(platform_.get());
+  // Go through gin's reference count. Otherwise V8::Initialize initializes
+  // cppgc behind gin's back and Blink's own InitializeCppgcFromV8Platform()
+  // CHECK-fails when the renderer runs in this process (--single-process).
+  gin::InitializeCppgcFromV8Platform();
+  // --single-process: this isolate, created first, sets up the process-wide
+  // read-only heap from the v8 context snapshot (see
+  // NodeSnapshotForThisProcess()), so it must resolve that blob's external
+  // references with Blink's table, as Blink's own isolates do. Otherwise the
+  // shared read-only objects point Blink's API callbacks at a crash stub.
+  const intptr_t* reference_table =
+      cmd->HasSwitch(::switches::kSingleProcess)
+          ? blink::V8ContextSnapshotImpl::GetReferenceTable()
+          : nullptr;
   gin::IsolateHolder::Initialize(
       gin::IsolateHolder::kNonStrictMode, GetIsolateArrayBufferAllocator(),
-      nullptr /* external_reference_table */, js_flags,
+      reference_table, js_flags,
       false /* disallow_v8_feature_flag_overrides */,
       nullptr /* fatal_error_callback */, nullptr /* oom_error_callback */,
       false /* create_v8_platform */);

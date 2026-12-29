@@ -16,6 +16,7 @@
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "electron/buildflags/buildflags.h"
 #include "gin/arguments.h"
 #include "gin/object_template_builder.h"
 #include "shell/common/gin_converters/value_converter.h"
@@ -215,6 +216,9 @@ void Debugger::EmitProtocolMessage(const std::string& method,
 }
 
 void Debugger::Attach(gin::Arguments* args) {
+#if !BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
+  args->ThrowTypeError("Debugging is disabled in this build");
+#else
   std::string protocol_version;
   args->GetNext(&protocol_version);
 
@@ -246,6 +250,7 @@ void Debugger::Attach(gin::Arguments* args) {
 
   if (!agent_host_lifecycle_->Attach(std::move(agent_host)))
     args->ThrowTypeError("Failed to attach debugger to the target");
+#endif
 }
 
 bool Debugger::IsAttached() {

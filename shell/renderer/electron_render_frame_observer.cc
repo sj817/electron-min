@@ -24,6 +24,7 @@
 #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
 #include "third_party/blink/public/platform/web_isolated_world_info.h"
 #include "third_party/blink/public/web/web_document.h"
+#include "third_party/blink/public/web/web_document_loader.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_script_source.h"
 #include "third_party/blink/public/web/web_view.h"
@@ -73,6 +74,13 @@ class DeferMicrotasksScope {
   v8::MicrotasksScope depth_;
 };
 
+// webContents.discard() replaces the page with an empty document just before
+// its process exits. Neither preload scripts nor Node.js may start in that one.
+bool IsDiscardedDocument(content::RenderFrame* render_frame) {
+  const auto* loader = render_frame->GetWebFrame()->GetDocumentLoader();
+  return loader && loader->IsForDiscard();
+}
+
 }  // namespace
 
 ElectronRenderFrameObserver::ElectronRenderFrameObserver(
@@ -99,6 +107,9 @@ void ElectronRenderFrameObserver::SetIsolatedWorldCreatedCallback(
 }
 
 void ElectronRenderFrameObserver::DidClearWindowObject() {
+  if (IsDiscardedDocument(render_frame_))
+    return;
+
   auto* web_frame =
       static_cast<blink::WebLocalFrameImpl*>(render_frame_->GetWebFrame());
   v8::Isolate* isolate = web_frame->GetAgentGroupScheduler()->Isolate();
@@ -124,6 +135,9 @@ void ElectronRenderFrameObserver::DidClearWindowObject() {
 void ElectronRenderFrameObserver::DidInstallConditionalFeatures(
     v8::Local<v8::Context> context,
     int world_id) {
+  if (IsDiscardedDocument(render_frame_))
+    return;
+
   DeferMicrotasksScope defer_microtasks(v8::Isolate::GetCurrent(),
                                         context->GetMicrotaskQueue());
 

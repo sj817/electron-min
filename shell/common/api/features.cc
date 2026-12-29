@@ -18,8 +18,16 @@ bool IsPDFViewerEnabled() {
   return BUILDFLAG(ENABLE_PDF_VIEWER);
 }
 
+bool IsExtensionsEnabled() {
+  return BUILDFLAG(ENABLE_ELECTRON_EXTENSIONS);
+}
+
 bool IsPrintingEnabled() {
   return BUILDFLAG(ENABLE_PRINTING);
+}
+
+bool IsContentTracingEnabled() {
+  return !BUILDFLAG(ELECTRON_MIN_CORE);
 }
 
 bool IsPromptAPIEnabled() {
@@ -46,7 +54,9 @@ void Initialize(v8::Local<v8::Object> exports,
   gin_helper::Dictionary dict{isolate, exports};
   dict.SetMethod<&IsBuiltinSpellCheckerEnabled>("isBuiltinSpellCheckerEnabled");
   dict.SetMethod<&IsPDFViewerEnabled>("isPDFViewerEnabled");
+  dict.SetMethod<&IsExtensionsEnabled>("isExtensionsEnabled");
   dict.SetMethod<&IsPrintingEnabled>("isPrintingEnabled");
+  dict.SetMethod<&IsContentTracingEnabled>("isContentTracingEnabled");
   dict.SetMethod<&IsPromptAPIEnabled>("isPromptAPIEnabled");
   dict.SetMethod<&IsComponentBuild>("isComponentBuild");
   dict.SetMethod<&IsRunAsNodeEnabled>("isRunAsNodeEnabled");

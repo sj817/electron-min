@@ -10,7 +10,6 @@
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
-#include "services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom-forward.h"
 #include "shell/common/node_bindings.h"
 #include "shell/common/uv_includes.h"
 
@@ -23,10 +22,6 @@ class Dictionary;
 template <typename T>
 class Promise;
 }  // namespace gin_helper
-
-namespace memory_instrumentation {
-class GlobalMemoryDump;
-}
 
 namespace node {
 class Environment;
@@ -55,11 +50,9 @@ class ElectronBindings {
 
   static void Crash();
 
-  static void DidReceiveMemoryDump(
+  static void ResolveProcessMemoryInfo(
       gin_helper::Promise<gin_helper::Dictionary> promise,
-      base::ProcessId target_pid,
-      memory_instrumentation::mojom::RequestOutcome outcome,
-      std::unique_ptr<memory_instrumentation::GlobalMemoryDump> dump);
+      base::ProcessId target_pid);
 
  private:
   static void Hang();

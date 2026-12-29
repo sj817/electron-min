@@ -5,6 +5,8 @@
 
 #include "shell/browser/ui/inspectable_web_contents.h"
 
+#include "electron/buildflags/buildflags.h"
+
 #include <algorithm>
 #include <memory>
 #include <string_view>
@@ -105,9 +107,9 @@ constexpr std::string_view kDevToolsZoomPref = "electron.devtools.zoom";
 constexpr std::string_view kDevToolsPreferences =
     "electron.devtools.preferences";
 
-constexpr std::string_view kFrontendHostId = "id";
-constexpr std::string_view kFrontendHostMethod = "method";
-constexpr std::string_view kFrontendHostParams = "params";
+[[maybe_unused]] constexpr std::string_view kFrontendHostId = "id";
+[[maybe_unused]] constexpr std::string_view kFrontendHostMethod = "method";
+[[maybe_unused]] constexpr std::string_view kFrontendHostParams = "params";
 constexpr std::string_view kTitleFormat = "Developer Tools - %s";
 
 // Links a managed DevTools frontend to the InspectableWebContents that owns it.
@@ -199,7 +201,7 @@ GURL GetRemoteBaseURL() {
                               CHROMIUM_GIT_REVISION));
 }
 
-GURL GetDevToolsURL(bool can_dock) {
+[[maybe_unused]] GURL GetDevToolsURL(bool can_dock) {
   auto url_string = absl::StrFormat(
       kChromeUIDevToolsURL, GetRemoteBaseURL().spec(), can_dock ? "true" : "");
   return GURL(url_string);
@@ -489,6 +491,9 @@ void InspectableWebContents::SetDevToolsWebContents(
 }
 
 void InspectableWebContents::ShowDevTools(bool activate) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  return;
+#else
   if (embedder_message_dispatcher_) {
     if (managed_devtools_web_contents_)
       view_->ShowDevTools(activate);
@@ -554,6 +559,7 @@ void InspectableWebContents::ShowDevTools(bool activate) {
   GetDevToolsWebContents()->GetController().LoadURL(
       GetDevToolsURL(can_dock_), content::Referrer(),
       ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
+#endif
 }
 
 void InspectableWebContents::CloseDevTools() {
@@ -584,6 +590,8 @@ std::u16string InspectableWebContents::GetDevToolsTitle() {
 void InspectableWebContents::AttachTo(
     scoped_refptr<content::DevToolsAgentHost> host) {
   Detach();
+  if (!host)
+    return;
   agent_host_ = std::move(host);
   // We could use ForceAttachClient here if problem arises with
   // devtools multiple session support.
@@ -855,6 +863,7 @@ void InspectableWebContents::OpenSearchResultsInNewTab(
 
 void InspectableWebContents::ShowItemInFolder(
     const std::string& file_system_path) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (file_system_path.empty())
     return;
 
@@ -875,6 +884,7 @@ void InspectableWebContents::ShowItemInFolder(
     return;
 
   platform_util::ShowItemInFolder(path);
+#endif
 }
 
 void InspectableWebContents::SaveToFile(const std::string& url,
@@ -1139,6 +1149,9 @@ void InspectableWebContents::RegisterExtensionsAPI(const std::string& origin,
 
 void InspectableWebContents::HandleMessageFromDevToolsFrontend(
     base::DictValue message) {
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  return;
+#else
   // TODO(alexeykuzmin): Should we expect it to exist?
   if (!embedder_message_dispatcher_) {
     return;
@@ -1161,6 +1174,7 @@ void InspectableWebContents::HandleMessageFromDevToolsFrontend(
       base::BindRepeating(&InspectableWebContents::SendMessageAck,
                           weak_factory_.GetWeakPtr(), id),
       *method, params_list);
+#endif
 }
 
 void InspectableWebContents::DispatchProtocolMessage(
@@ -1201,12 +1215,14 @@ void InspectableWebContents::AgentHostClosed(
 void InspectableWebContents::RenderFrameHostChanged(
     content::RenderFrameHost* old_host,
     content::RenderFrameHost* new_host) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (new_host->GetParent())
     return;
   frontend_host_ = content::DevToolsFrontendHost::Create(
       new_host, base::BindRepeating(
                     &InspectableWebContents::HandleMessageFromDevToolsFrontend,
                     weak_factory_.GetWeakPtr()));
+#endif
 }
 
 void InspectableWebContents::WebContentsDestroyed() {
@@ -1402,6 +1418,7 @@ void InspectableWebContents::OnWebContentsFocused(
 
 void InspectableWebContents::ReadyToCommitNavigation(
     content::NavigationHandle* navigation_handle) {
+#if !BUILDFLAG(ELECTRON_MIN_CORE)
   if (navigation_handle->IsInPrimaryMainFrame()) {
     if (navigation_handle->GetRenderFrameHost() ==
             GetDevToolsWebContents()->GetPrimaryMainFrame() &&
@@ -1434,6 +1451,7 @@ void InspectableWebContents::ReadyToCommitNavigation(
                       base::Uuid::GenerateRandomV4().AsLowercaseString());
   content::DevToolsFrontendHost::SetupExtensionsAPI(
       navigation_handle->GetRenderFrameHost(), script);
+#endif
 }
 
 void InspectableWebContents::SendMessageAck(int request_id,

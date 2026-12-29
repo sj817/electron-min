@@ -9,8 +9,11 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui_controller.h"
 #include "content/public/common/url_constants.h"
+#include "electron/buildflags/buildflags.h"
+
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
 #include "shell/browser/ui/devtools_ui.h"
-#include "shell/browser/ui/webui/accessibility_ui.h"
+#endif
 
 namespace electron {
 
@@ -27,16 +30,13 @@ content::WebUI::TypeID ElectronWebUIControllerFactory::GetWebUIType(
     content::BrowserContext* browser_context,
     const GURL& url) {
   const std::string_view host = url.host();
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   if (host == chrome::kChromeUIDevToolsHost &&
       (url.SchemeIs(content::kChromeDevToolsScheme) ||
        url.SchemeIs(content::kChromeUIScheme))) {
     return this;
   }
-  if (host == chrome::kChromeUIAccessibilityHost &&
-      url.SchemeIs(content::kChromeUIScheme)) {
-    return this;
-  }
-
+#endif
   return content::WebUI::kNoWebUI;
 }
 
@@ -56,13 +56,12 @@ ElectronWebUIControllerFactory::CreateWebUIControllerForURL(
   }
   const std::string_view host = url.host();
 
+#if BUILDFLAG(ENABLE_ELECTRON_DEVTOOLS)
   if (host == chrome::kChromeUIDevToolsHost) {
     auto* browser_context = web_ui->GetWebContents()->GetBrowserContext();
     return std::make_unique<DevToolsUI>(browser_context, web_ui);
   }
-
-  if (host == chrome::kChromeUIAccessibilityHost)
-    return std::make_unique<ElectronAccessibilityUI>(web_ui);
+#endif
 
   return {};
 }

@@ -36,8 +36,7 @@ bool IsPooledWorkletContext(v8::Local<v8::Context> context) {
   auto* ec = blink::ExecutionContext::From(context);
   if (!ec)
     return false;
-  return ec->IsAudioWorkletGlobalScope() || ec->IsPaintWorkletGlobalScope() ||
-         ec->IsAnimationWorkletGlobalScope();
+  return ec->IsAudioWorkletGlobalScope() || ec->IsPaintWorkletGlobalScope();
 }
 
 }  // namespace
@@ -297,8 +296,8 @@ void WebWorkerObserver::ContextWillDestroy(v8::Local<v8::Context> context) {
     // For non-pooled worker contexts (e.g., dedicated workers) Blink does
     // not reuse the worker thread, so tear down the observer completely.
     //
-    // For pooled worklet contexts (AudioWorklet, PaintWorklet,
-    // AnimationWorklet — see blink::WorkletThreadHolder) the same
+    // For pooled worklet contexts (AudioWorklet, PaintWorklet — see
+    // blink::WorkletThreadHolder) the same
     // NodeBindings must be reused
     // for the next context on the thread because Node.js cannot be
     // re-initialized on the same thread. Keep the observer alive and let

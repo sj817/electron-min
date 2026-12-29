@@ -209,7 +209,6 @@ auto MakeDefaultFontCopier() {
 
   WP defaults;
 
-  std::set<std::string> fonts_with_defaults;
   UScriptCode browser_script =
       GetScriptOfBrowserLocale(g_browser_process->GetApplicationLocale());
   // Populate `defaults`'s ScriptFontFamilyMaps with the values from
@@ -259,25 +258,13 @@ auto MakeDefaultFontCopier() {
         FamilyMap& family_map = defaults.**family_map_ptr;
         family_map[std::string{script}] = base::UTF8ToUTF16(value);
       }
-      fonts_with_defaults.insert(pref_name);
     }
   }
 
-  // Register an empty default for every per-script font pref that has no
-  // explicit default above, e.g. "webkit.webprefs.fonts.serif.Hant".
-  for (const auto [family, family_map_ptr] : FamilyMapByName) {
-    FamilyMap& family_map = defaults.*family_map_ptr;
-    for (const prefs::FontScriptCode& script_arr :
-         prefs::kWebKitScriptsForFontFamilyMaps) {
-      const std::string_view script(script_arr.data());
-      const std::string pref_name = base::StrCat({family, ".", script});
-      if (!fonts_with_defaults.contains(pref_name)) {
-        // We haven't already set a default value for this font preference, so
-        // set an empty string as the default.
-        family_map[std::string{script}] = std::u16string();
-      }
-    }
-  }
+  // Scripts without a default are left out. Blink treats an empty name like a
+  // missing one (GenericFontFamilySettings::SetGenericFontFamilyMap()), and
+  // Chrome does not send them either. There are about 740 of them in each of
+  // the WebPreferences copies that both processes keep.
 
   // Lambda that copies all of `default`'s fonts into `prefs`
   auto copy_default_fonts_to_web_prefs = [defaults](WP* prefs) {

@@ -122,6 +122,8 @@ class MicrotasksRunner : public base::TaskObserver {
   void PruneDeadWrappableObservers();
 
   raw_ptr<v8::Isolate> isolate_;
+  // See DidProcessTask().
+  v8::Global<v8::Object> resource_;
   std::vector<Observation> observers_;
 };
 
