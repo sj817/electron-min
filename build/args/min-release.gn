@@ -1,0 +1,169 @@
+# Windows x64 electron-min runtime.
+import("//electron/build/args/release.gn")
+
+target_cpu = "x64"
+override_electron_version = "47.0.0-min.1"
+is_min_electron_build = false
+electron_min_core = true
+content_internal_pages = false
+content_devtools_transport = false
+enable_webui_generate_code_cache = false
+is_debug = false
+dcheck_always_on = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+v8_enable_debugging_features = false
+# The code of an application is trusted. Without the sandbox V8 needs no table
+# of trusted pointers, and native modules can share memory with JavaScript.
+v8_enable_sandbox = false
+enable_electron_devtools = false
+node_enable_inspector = false
+node_use_amaro = false
+node_builtin_shareable_builtins = []
+chrome_pgo_phase = 2
+use_thin_lto = true
+use_remoteexec = false
+generate_chromium_licenses = false
+
+# WebRequest uses Chromium's URL patterns, resource types and frame IDs.
+# Omit the extension system, PDFium, preview and printing.
+enable_electron_extensions = false
+enable_pdf_viewer = false
+enable_pdf = false
+enable_pdf_ink2 = false
+enable_printing = false
+enable_print_preview = false
+
+# Browser profile and account integration do not belong in the embedder.
+use_official_google_api_keys = false
+enable_bound_session_credentials = false
+enable_webui_ntp = false
+enable_webui_bookmarks = false
+enable_webui_downloads = false
+enable_webui_history = false
+enable_webui_certificate_viewer = false
+enable_background_contents = false
+enable_background_mode = false
+enable_session_service = false
+enable_service_discovery = false
+enable_compose = false
+enable_builtin_spellchecker = false
+enable_plugins = false
+enable_paint_preview = false
+enable_compute_pressure = false
+enable_speech_service = false
+
+# Use ANGLE D3D11 and Skia Ganesh. No second GPU stack or software Vulkan.
+use_dawn = false
+skia_use_dawn = false
+enable_swiftshader = false
+angle_enable_swiftshader = false
+angle_enable_vulkan = false
+angle_enable_gl = false
+enable_openxr = false
+enable_vr = false
+
+# No local model bridge, screen analysis or WebNN fallback interpreters.
+enable_prompt_api = false
+enable_screen_ai_service = false
+webnn_use_tflite = false
+webnn_use_litert = false
+
+# electron-min uses local media playback, without RTC or video encoding.
+enable_libaom = false
+media_use_openh264 = false
+media_use_rust_openh264 = false
+media_use_iamf_tools = false
+
+# Keep video decoding and rendering.
+enable_widevine = false
+enable_library_cdms = false
+enable_media_remoting = false
+enable_vrp_flags = false  # flags for bug bounty testers
+enable_platform_encrypted_dolby_vision = false
+enable_platform_dolby_vision = false
+enable_hls_demuxer = false
+
+# Windows resolves names. Keep TLS verification, HSTS and web sessions.
+net_system_dns_only = true
+enable_mdns = false
+enable_reporting = false
+include_transport_security_state_preload_list = false
+chrome_key_pinning_supported = false
+enable_device_bound_sessions = false
+enable_disk_cache_sql_backend = false
+enable_on_device_translation = false
+
+# No microphone, loopback, speaker or audio utility process.
+enable_device_audio = false
+chrome_wide_echo_cancellation_supported = false
+
+# No native Lottie player or browser automation mapper.
+skia_support_skottie = false
+enable_bidi_mapper = false
+enable_supervised_users = false
+
+# Memory (script/min/memory-report.md).
+v8_support_la57 = false  # 16 instead of 32 bytes per JS dispatch table entry
+# Space for the app's constant strings (v8/include/v8-constant-strings.h).
+v8_contiguous_compressed_ro_space_size_mb = 32
+electron_min_memory_preset = 1  # default: V8 young generation of at most 1 MiB per half
+win_cfg_link = false  # B1: no /guard:cf, drops the per-process CFG bitmap
+enable_backup_ref_ptr_support = false  # B2: no BRP in-slot ref counts
+electron_min_data_order_file = "//electron/build/min/data_order.txt"  # B3
+# JavaScript runs in the interpreter until TurboFan compiles it. The two
+# compilers in between cost 5 MiB of code and metadata in an app.
+v8_enable_sparkplug = false
+v8_enable_etw_stack_walking = false  # no JavaScript stacks in Windows Performance Analyzer
+v8_enable_temporal_support = false  # C2: drop Temporal API and Rust temporal_rs (~0.74 MiB)
+v8_use_checked_in_generated_headers = false  # v8/src/gen no longer matches: classes and builtins were removed
+
+# Traces are protobufs; nothing converts them to JSON, so the trace processor
+# is not linked.
+use_perfetto_trace_processor = false
+v8_use_perfetto_json_export = false
+
+# One text shaper: HarfBuzz, as in Blink.
+enable_harfrust = false
+
+# DirectWrite and Fontations draw the fonts. FreeType is for PDFs.
+enable_freetype = false
+
+# A sampling search for memory errors that Electron never starts.
+enable_gwp_asan_malloc = false
+enable_gwp_asan_partitionalloc = false
+
+# B1: drop JPEG XL image decoder and Rust jxl/jxl_transforms (~1.95 MiB).
+enable_jxl_decoder = false
+
+# v0.2.0 size cuts (zero hot-path speed loss; Win10 1903+ / Win11 x64 baseline).
+win_enable_cfg_guards = false
+use_alloc_token = false
+enable_ubsan_hardening = false
+optional_trace_events_enabled = false
+node_use_sqlite = false
+skia_enable_graphite = false
+media_use_symphonia = false
+media_use_symphonia_decoder = false
+enable_bluetooth_emulation = false
+
+# v0.3.0 deep size cuts: omit high-entropy precompiled V8 bytecode caches
+# (V8 heap snapshots remain active; cold JS builtins parse on demand in <1 ms).
+node_use_node_code_cache = false
+electron_generate_js2c_code_cache = false
+
+# v0.4.0 ultra cuts: disable WebNN ChromeML runtime & installer delegates.
+webnn_use_chrome_ml_api = false
+webnn_install_runtime_in_chrome_installer = false
+
+# v0.5.0 surgical dead-feature excision (zero perf/CSS loss).
+node_use_perfetto_sdk = false
+proprietary_codecs = false
+media_use_ffmpeg = false
+media_use_libvpx = false
+enable_dav1d_decoder = false
+enable_av1_decoder = false
+enable_hevc_parser_and_hw_decoder = false
+enable_platform_hevc = false
+enable_mse_mpeg2ts_stream_parser = false

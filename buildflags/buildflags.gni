@@ -3,6 +3,23 @@
 # found in the LICENSE file.
 
 declare_args() {
+  # Selects the strict first-pass min-electron dependency allowlist.
+  is_min_electron_build = false
+
+  # Windows embedder without Chrome desktop surfaces.
+  electron_min_core = false
+
+  # electron-min build-default memory preset (shell/app/min_memory_preset.h):
+  # 0 off, 1 default, 2 balanced, 3 lean. Apps override it at run time.
+  electron_min_memory_preset = 0
+
+  # Link order file that packs globals written at startup into few .data
+  # pages (electron-min only, Windows). Empty to disable.
+  electron_min_data_order_file = ""
+
+  # Ship the DevTools frontend and expose local and remote debugging.
+  enable_electron_devtools = true
+
   enable_pdf_viewer = true
 
   # Enable Chrome extensions support.

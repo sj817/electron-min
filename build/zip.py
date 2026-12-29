@@ -28,6 +28,13 @@ PATHS_TO_SKIP = [
   'angledata',
   # //electron:electron_wer ships this as <exe name>_wer.dll.
   './crashpad_wer.dll',
+  './electron_wer.dll',
+  './d3dcompiler_47.dll',
+  './ffmpeg.dll',
+  './vk_swiftshader.dll',
+  './vk_swiftshader_icd.json',
+  './vulkan-1.dll',
+  './LICENSES.chromium.html',
   # Skip because ANGLE is statically linked; these are dummy stubs
   # that upstream generates only for Chromium bot infrastructure and nothing
   # loads them at runtime. See the TODO(crbug.com/514229803) in ui/gl/BUILD.gn.
@@ -81,7 +88,7 @@ def skip_path(dep, dist_zip, target_cpu, has_v8_context_snapshot=False):
   # Outputs of a secondary toolchain live under $root_out_dir/<toolchain>/
   # (e.g. clang_x64_v8_arm64/gen/...), so match PATHS_TO_SKIP against the
   # path relative to that toolchain dir too.
-  candidates = [dep]
+  candidates = [dep, dep.removeprefix('./'), './' + dep.removeprefix('./')]
   if dep.startswith('clang_') and '/' in dep:
     toolchain_relative_dep = dep.split('/', 1)[1]
     candidates += [toolchain_relative_dep, './' + toolchain_relative_dep]
@@ -141,6 +148,9 @@ def main(argv):
     with zipfile.ZipFile(
       dist_zip, 'w', zipfile.ZIP_DEFLATED, allowZip64=True
     ) as z:
+      # electron-min v0.6.0: optionally include companion min_webgl.dll if built.
+      if dist_zip == "dist.zip" and os.path.exists("min_webgl.dll") and "./min_webgl.dll" not in dist_files and "min_webgl.dll" not in dist_files:
+        dist_files.add("min_webgl.dll")
       written = set()
       for dep in dist_files:
         if os.path.isdir(dep):
