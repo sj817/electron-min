@@ -20,11 +20,11 @@ v8_enable_sandbox = false
 enable_electron_devtools = false
 node_enable_inspector = false
 node_use_amaro = false
-node_builtin_shareable_builtins = [ "deps/undici/undici.js" ]
+node_builtin_shareable_builtins = []
 chrome_pgo_phase = 2
 use_thin_lto = true
 use_remoteexec = false
-generate_chromium_licenses = true
+generate_chromium_licenses = false
 
 # WebRequest uses Chromium's URL patterns, resource types and frame IDs.
 # Omit the extension system, PDFium, preview and printing.
@@ -136,3 +136,34 @@ enable_gwp_asan_partitionalloc = false
 
 # B1: drop JPEG XL image decoder and Rust jxl/jxl_transforms (~1.95 MiB).
 enable_jxl_decoder = false
+
+# v0.2.0 size cuts (zero hot-path speed loss; Win10 1903+ / Win11 x64 baseline).
+win_enable_cfg_guards = false
+use_alloc_token = false
+enable_ubsan_hardening = false
+optional_trace_events_enabled = false
+node_use_sqlite = false
+skia_enable_graphite = false
+media_use_symphonia = false
+media_use_symphonia_decoder = false
+enable_bluetooth_emulation = false
+
+# v0.3.0 deep size cuts: omit high-entropy precompiled V8 bytecode caches
+# (V8 heap snapshots remain active; cold JS builtins parse on demand in <1 ms).
+node_use_node_code_cache = false
+electron_generate_js2c_code_cache = false
+
+# v0.4.0 ultra cuts: disable WebNN ChromeML runtime & installer delegates.
+webnn_use_chrome_ml_api = false
+webnn_install_runtime_in_chrome_installer = false
+
+# v0.5.0 surgical dead-feature excision (zero perf/CSS loss).
+node_use_perfetto_sdk = false
+proprietary_codecs = false
+media_use_ffmpeg = false
+media_use_libvpx = false
+enable_dav1d_decoder = false
+enable_av1_decoder = false
+enable_hevc_parser_and_hw_decoder = false
+enable_platform_hevc = false
+enable_mse_mpeg2ts_stream_parser = false

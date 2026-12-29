@@ -69,21 +69,30 @@
 #define ELECTRON_TRACING_BINDINGS(V) V(electron_browser_content_tracing)
 #endif
 
+#if BUILDFLAG(WEBVIEW3_CORE)
+#define WV3_DESKTOP_CAPTURER_BINDING(V)
+#define WV3_MSIX_UPDATER_BINDING(V)
+#define WV3_IN_APP_PURCHASE_BINDING(V)
+#else
+#define WV3_DESKTOP_CAPTURER_BINDING(V) V(electron_browser_desktop_capturer)
+#define WV3_MSIX_UPDATER_BINDING(V) V(electron_browser_msix_updater)
+#define WV3_IN_APP_PURCHASE_BINDING(V) V(electron_browser_in_app_purchase)
+#endif
 #define ELECTRON_BROWSER_BINDINGS(V)      \
   V(electron_browser_app)                 \
   V(electron_browser_auto_updater)        \
   ELECTRON_TRACING_BINDINGS(V)            \
   V(electron_browser_crash_reporter)      \
-  V(electron_browser_desktop_capturer)    \
+  WV3_DESKTOP_CAPTURER_BINDING(V)    \
   V(electron_browser_dialog)              \
   V(electron_browser_event_emitter)       \
   V(electron_browser_ipc_dispatch)        \
   V(electron_browser_global_shortcut)     \
   V(electron_browser_image_view)          \
-  V(electron_browser_in_app_purchase)     \
+  WV3_IN_APP_PURCHASE_BINDING(V)          \
   V(electron_browser_menu)                \
   V(electron_browser_message_port)        \
-  V(electron_browser_msix_updater)        \
+  WV3_MSIX_UPDATER_BINDING(V)        \
   V(electron_browser_native_theme)        \
   V(electron_browser_notification)        \
   V(electron_browser_power_monitor)       \

@@ -66,7 +66,7 @@
 #include "extensions/browser/extension_navigation_ui_data.h"
 #include "extensions/common/extension_id.h"
 #include "ipc/constants.mojom.h"
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(WEBVIEW3_CORE)
 #include "media/mojo/mojom/speech_recognizer.mojom.h"
 #endif
 #include "mojo/public/cpp/bindings/binder_map.h"
@@ -110,7 +110,7 @@
 #if BUILDFLAG(ENABLE_PLUGINS)
 #include "shell/browser/electron_plugin_info_host_impl.h"
 #endif
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/electron_speech_recognition_manager_delegate.h"
 #endif
 #include "shell/browser/electron_web_contents_utility_handler_impl.h"
@@ -150,7 +150,7 @@
 #endif
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_contents_preferences.h"
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
 #include "shell/browser/webauthn/electron_authenticator_request_delegate.h"
 #endif
@@ -294,6 +294,10 @@ using content::BrowserThread;
 
 namespace electron {
 
+#if BUILDFLAG(WEBVIEW3_CORE)
+class ElectronWebAuthenticationDelegate {};
+#endif
+
 namespace {
 
 // A GPU cache directory under sessionData, or empty when that path is not
@@ -320,7 +324,7 @@ void SetApplicationLocaleOnIOThread(const std::string& locale) {
   *g_io_thread_application_locale = locale;
 }
 
-#if !BUILDFLAG(IS_MIN_ELECTRON)
+#if !BUILDFLAG(IS_MIN_ELECTRON) && !BUILDFLAG(WEBVIEW3_CORE)
 // On-device speech recognition is not supported; bind a stub that says so, as
 // an unbound frame interface is a bad message that kills the renderer.
 class OnDeviceSpeechRecognitionStub final
@@ -542,7 +546,7 @@ void ElectronBrowserClient::RenderProcessWillLaunch(
 
 content::SpeechRecognitionManagerDelegate*
 ElectronBrowserClient::CreateSpeechRecognitionManagerDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   return new ElectronSpeechRecognitionManagerDelegate;
@@ -2302,10 +2306,12 @@ bool ElectronBrowserClient::BindBrowserInterfaceForFrame(
     badging::BadgeManager::BindFrameReceiver(render_frame_host, std::move(r));
     return true;
   }
+#if !BUILDFLAG(WEBVIEW3_CORE)
   if (auto r = receiver.As<media::mojom::OnDeviceSpeechRecognition>()) {
     OnDeviceSpeechRecognitionStub::Bind(render_frame_host, std::move(r));
     return true;
   }
+#endif
 #endif
 #if BUILDFLAG(ENABLE_BUILTIN_SPELLCHECKER)
   if (auto r = receiver.As<spellcheck::mojom::SpellCheckHost>()) {
@@ -2527,7 +2533,7 @@ content::HidDelegate* ElectronBrowserClient::GetHidDelegate() {
 
 content::WebAuthenticationDelegate*
 ElectronBrowserClient::GetWebAuthenticationDelegate() {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   if (!web_authentication_delegate_) {
@@ -2542,7 +2548,7 @@ ElectronBrowserClient::GetWebAuthenticationDelegate() {
 std::unique_ptr<content::AuthenticatorRequestClientDelegate>
 ElectronBrowserClient::GetWebAuthenticationRequestDelegate(
     content::RenderFrameHost* render_frame_host) {
-#if BUILDFLAG(IS_MIN_ELECTRON)
+#if BUILDFLAG(IS_MIN_ELECTRON) || BUILDFLAG(WEBVIEW3_CORE)
   return nullptr;
 #else
   return std::make_unique<ElectronAuthenticatorRequestClientDelegate>(

@@ -444,8 +444,18 @@ static_library("chrome") {
     sources -= filter_include(sources, [
                                "//chrome/browser/devtools/devtools_eye_dropper.*",
                                "//chrome/browser/devtools/devtools_file_system_indexer.*",
+                               "//chrome/browser/file_system_access/*",
+                               "//chrome/browser/media/webrtc/desktop_capturer_wrapper.*",
+                               "//chrome/browser/media/webrtc/desktop_media_list.*",
+                               "//chrome/browser/media/webrtc/desktop_media_list_base.*",
+                               "//chrome/browser/media/webrtc/desktop_media_list_observer.*",
+                               "//chrome/browser/media/webrtc/native_desktop_media_list.*",
+                               "//chrome/browser/media/webrtc/thumbnail_capturer.*",
+                               "//chrome/browser/media/webrtc/window_icon_util.*",
+                               "//chrome/browser/media/webrtc/window_icon_util_win.*",
                                "//chrome/browser/picture_in_picture/*",
                                "//chrome/browser/ui/color/chrome_color_mixers.*",
+                               "//chrome/browser/ui/views/eye_dropper/*",
                                "//chrome/browser/ui/views/overlay/*",
                                "//chrome/browser/ui/views/picture_in_picture/*",
                              ])
@@ -474,6 +484,7 @@ static_library("chrome") {
       "//components/enterprise/obfuscation/core:enterprise_obfuscation",
       "//components/safe_browsing/core/browser/db:safebrowsing_proto",
     ]
+    deps -= filter_include(deps, [ "//components/eye_dropper" ])
   }
 
   if (enable_printing) {
@@ -595,11 +606,15 @@ static_library("chrome") {
       "//extensions/browser/extensions_browser_client.h",
       "//extensions/browser/guest_view/web_view/web_view_renderer_state.cc",
       "//extensions/browser/guest_view/web_view/web_view_renderer_state.h",
+      "//extensions/common/url_pattern.cc",
+      "//extensions/common/url_pattern.h",
       "web_request_no_extensions.cc",
     ]
 
     public_deps += [
       "//extensions/browser/api/declarative_net_request/flat:extension_ruleset",
+      "//extensions/common:common_constants",
+      "//extensions/common:extension_features",
     ]
   }
 

@@ -274,10 +274,8 @@ v8::Local<v8::Value> ImportedSharedTextureWrapper::CreateVideoFrame(
 
   raw_frame->set_color_space(si->color_space());
 
-  blink::VideoFrame* frame = blink::MakeGarbageCollected<blink::VideoFrame>(
-      raw_frame, current_execution_context);
-  return blink::ToV8Traits<blink::VideoFrame>::ToV8(current_script_state,
-                                                    frame);
+  // WebView3 v0.6.0: blink::VideoFrame removed with webcodecs module.
+  return v8::Undefined(isolate);
 }
 
 v8::Local<v8::Value> ImportedSharedTexture::StartTransferSharedTexture(

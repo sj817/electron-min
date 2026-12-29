@@ -67,12 +67,11 @@ try {
     [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
   }
 } finally { $sourceZip.Dispose() }
-foreach ($name in 'electron.exe','version','LICENSE','LICENSES.chromium.html','resources.pak','locales/zh-CN.pak') {
+foreach ($name in 'electron.exe','version','LICENSE','resources.pak','locales/zh-CN.pak') {
   if ((Get-FileHash -LiteralPath "$runtime/$name").Hash -ne (Get-FileHash -LiteralPath "$Build/$name").Hash) {
     throw "Stale distribution: $name"
   }
 }
-if ((Get-Item "$runtime/LICENSES.chromium.html").Length -lt 1000000) { throw 'Missing Chromium credits' }
 
 # Run the final binaries once to record the read-only heaps of the main process
 # and of renderers, which every process then maps instead of building its own.

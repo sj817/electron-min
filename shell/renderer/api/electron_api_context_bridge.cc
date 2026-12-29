@@ -424,6 +424,8 @@ v8::MaybeLocal<v8::Value> PassValueToOtherContextInner(
       return v8::MaybeLocal<v8::Value>(blob.ToV8Value(isolate));
     }
 
+    // WebView3 v0.6.0: blink::VideoFrame removed with webcodecs module.
+#if 0
     // Custom logic to "clone" VideoFrame references
     blink::VideoFrame* video_frame =
         blink::V8VideoFrame::ToWrappable(isolate, value);
@@ -435,6 +437,7 @@ v8::MaybeLocal<v8::Value> PassValueToOtherContextInner(
           blink::ToV8Traits<blink::VideoFrame>::ToV8(script_state,
                                                      video_frame));
     }
+#endif
   }
 
   // Proxy all objects

@@ -29,6 +29,7 @@ const { internalBinding, BuiltinModule } = require('internal/bootstrap/realm') a
 // builtin run in registration order.
 export const onBuiltinLoaded = (id: string, hook: (exports: any) => void) => {
   const mod = BuiltinModule.map.get(id);
+  if (!mod) return;
   if (mod.loaded) {
     hook(mod.exports);
     return;

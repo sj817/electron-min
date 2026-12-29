@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "shell/browser/electron_browser_context.h"
+#include "electron/buildflags/buildflags.h"
 
 #include <algorithm>
 #include <memory>
@@ -49,7 +50,9 @@
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/originating_process_id.h"
 #include "services/network/public/cpp/wrapper_shared_url_loader_factory.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/api/electron_api_desktop_capturer.h"
+#endif
 #include "shell/browser/browser_process_impl.h"
 #include "shell/browser/cookie_change_notifier.h"
 #include "shell/browser/electron_browser_client.h"
@@ -57,7 +60,9 @@
 #include "shell/browser/electron_download_manager_delegate.h"
 #include "shell/browser/electron_permission_manager.h"
 #include "shell/browser/electron_preconnect_manager_delegate.h"
+#if !BUILDFLAG(WEBVIEW3_CORE)
 #include "shell/browser/file_system_access/file_system_access_permission_context_factory.h"
+#endif
 #include "shell/browser/media/media_device_id_salt.h"
 #include "shell/browser/net/asar/asar_url_loader_factory.h"
 #include "shell/browser/net/resolve_proxy_helper.h"
@@ -65,7 +70,6 @@
 #include "shell/browser/protocol_registry.h"
 #include "shell/browser/special_storage_policy.h"
 #include "shell/browser/ui/inspectable_web_contents.h"
-#include "electron/buildflags/buildflags.h"
 #include "shell/browser/web_contents_permission_helper.h"
 #include "shell/browser/web_view_manager.h"
 #include "shell/browser/zoom_level_delegate.h"
@@ -737,7 +741,11 @@ ElectronBrowserContext::GetStorageNotificationService() {
 
 content::FileSystemAccessPermissionContext*
 ElectronBrowserContext::GetFileSystemAccessPermissionContext() {
+#if BUILDFLAG(WEBVIEW3_CORE)
+  return nullptr;
+#else
   return FileSystemAccessPermissionContextFactory::GetForBrowserContext(this);
+#endif
 }
 
 ResolveProxyHelper* ElectronBrowserContext::GetResolveProxyHelper() {

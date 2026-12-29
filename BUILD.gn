@@ -858,11 +858,24 @@ source_set("electron_lib") {
   }
 
   if (webview3_core) {
+    sources -= [
+      "shell/browser/api/electron_api_desktop_capturer.cc",
+      "shell/browser/api/electron_api_desktop_capturer.h",
+      "shell/browser/api/electron_api_msix_updater.cc",
+      "shell/browser/api/electron_api_msix_updater.h",
+      "shell/browser/file_system_access/file_system_access_permission_context.cc",
+      "shell/browser/file_system_access/file_system_access_permission_context.h",
+      "shell/browser/file_system_access/file_system_access_permission_context_factory.cc",
+      "shell/browser/file_system_access/file_system_access_permission_context_factory.h",
+      "shell/browser/file_system_access/file_system_access_web_contents_helper.cc",
+      "shell/browser/file_system_access/file_system_access_web_contents_helper.h",
+    ]
     assert(is_win && !enable_electron_devtools && !enable_electron_extensions &&
            !enable_pdf_viewer && !enable_printing && !enable_plugins &&
            !is_min_electron_build)
     sources -= filter_include(sources, [
                                "shell/browser/electron_web_ui_controller_factory.*",
+                               "shell/browser/electron_speech_recognition_manager_delegate.*",
                                "shell/browser/ui/devtools_*",
                                "shell/browser/ui/draggable_region_debugger.*",
                                "shell/browser/api/electron_api_debugger.*",
@@ -870,10 +883,14 @@ source_set("electron_lib") {
                                "shell/browser/plugins/plugin_utils.*",
                                "shell/browser/metrics/*",
                                "shell/browser/tracing/*",
+                               "shell/browser/webauthn/*",
                                "shell/browser/api/electron_api_content_tracing.cc",
                              ])
     deps -= [
       "//components/tracing:tracing_metrics",
+      "//device/fido",
+      "//device/fido/strings",
+      "//media/mojo/mojom:web_speech_recognition",
       "//third_party/blink/public:blink_devtools_inspector_resources",
     ]
   }
@@ -1220,7 +1237,7 @@ if (electron_generate_js2c_code_cache) {
       flags = "--enable-sharedarraybuffer-per-context --rehash-snapshot " +
               "--no-freeze-flags-after-init " +
               "--external-memory-max-reasonable-size=0"
-      node_builtins = true
+      node_builtins = !webview3_core
     },
     {
       name = "utility"
@@ -1347,22 +1364,25 @@ if (current_toolchain == default_toolchain) {
 # Resource allowlisting (slimmed locale paks + the completeness check) is
 # wired up for Linux and macOS: Windows still needs PDB-based extraction.
 electron_use_resource_allowlist =
-    enable_resource_allowlist_generation && (is_linux || is_mac)
+    enable_resource_allowlist_generation &&
+    (is_linux || is_mac || (is_win && webview3_core))
 
 if (electron_use_resource_allowlist) {
   # The list of grit resource IDs actually referenced by the link inputs of
   # the electron executable (the Electron Framework on macOS), extracted from
   # the ui::AllowlistedResource<id> markers that --allowlist-support plants at
   # every resource-macro use. Used to repack only reachable strings into the
-  # locale .pak files.
+  # locale .pak files (and resources.pak on WebView3 Windows).
   electron_resource_allowlist_file =
       "$target_gen_dir/electron_resource_allowlist.txt"
 
-  # On macOS this target is defined with the framework below.
-  if (!is_mac) {
-    # TODO: on Windows this should extract from electron.exe.pdb instead of the
-    # inputs pseudo-link (and the executable must then stop depending on
-    # :packed_resources to avoid a dependency cycle).
+  if (is_win && webview3_core) {
+    generate_resource_allowlist("electron_resource_allowlist") {
+      deps = [ ":electron_app" ]
+      inputs = [ "$root_out_dir/${electron_project_name}.exe.pdb" ]
+      output = electron_resource_allowlist_file
+    }
+  } else if (!is_mac) {
     generate_resource_allowlist("electron_resource_allowlist") {
       deps = [ ":electron_resource_allowlist_inputs" ]
       inputs = [
@@ -1381,15 +1401,16 @@ electron_paks("packed_resources") {
     output_dir = root_out_dir
   }
   if (electron_use_resource_allowlist) {
-    # locale_deps rather than deps: only the locale repacks consume the
-    # allowlist, so the other .pak repacks need not wait for it (it is
-    # derived from the binary's link inputs, i.e. all native compilation).
     locale_allowlist = electron_resource_allowlist_file
     locale_deps = [ ":electron_resource_allowlist" ]
+    if (is_win && webview3_core) {
+      extra_allowlist = electron_resource_allowlist_file
+      extra_deps = [ ":electron_resource_allowlist" ]
+    }
   }
 }
 
-if (electron_use_resource_allowlist) {
+if (electron_use_resource_allowlist && !(is_win && webview3_core)) {
   # Asserts that every grit resource the binary can request is present in one
   # of the shipped .pak files, so a missing string/.grd fails the build
   # instead of rendering as an empty string at runtime.
@@ -1998,7 +2019,10 @@ if (is_mac) {
       ]
     }
     include_dirs = [ "." ]
-    deps = electron_app_link_deps + [ ":packed_resources" ]
+    deps = electron_app_link_deps
+    if (!(is_win && webview3_core && electron_use_resource_allowlist)) {
+      deps += [ ":packed_resources" ]
+    }
 
     data = []
     data_deps = []
@@ -2035,9 +2059,11 @@ if (is_mac) {
         "//components/crash/core/app:run_as_crashpad_handler",
       ]
 
-      # Ship the WER runtime exception helper next to the executable so that
-      # crashpad can register it; see :electron_wer.
-      data_deps += [ ":electron_wer" ]
+      if (!webview3_core) {
+        # Ship the WER runtime exception helper next to the executable so that
+        # crashpad can register it; see :electron_wer.
+        data_deps += [ ":electron_wer" ]
+      }
 
       ldflags = [
         # Not needed in renderers.
@@ -2303,6 +2329,9 @@ dist_zip("electron_dist_zip") {
     ":electron_version_file",
     ":licenses",
   ]
+  if (is_win && webview3_core) {
+    data_deps += [ "//gpu/webview3_webgl:webview3_webgl" ]
+  }
   if (is_linux) {
     if (is_official_build) {
       data_deps += [
@@ -2317,7 +2346,9 @@ dist_zip("electron_dist_zip") {
     data_deps += [ "//sandbox/linux:chrome_sandbox" ]
   }
   deps = data_deps
-  if (electron_use_resource_allowlist) {
+  if (is_win && webview3_core && electron_use_resource_allowlist) {
+    build_deps = [ ":packed_resources" ]
+  } else if (electron_use_resource_allowlist) {
     build_deps = [ ":electron_resource_allowlist_check" ]
   }
   outputs = [ "$root_build_dir/dist.zip" ]
@@ -2484,6 +2515,15 @@ group("min_electron") {
 
 group("electron") {
   public_deps = [ ":electron_app" ]
+  if (is_win && webview3_core && electron_use_resource_allowlist) {
+    public_deps += [ ":packed_resources" ]
+  }
+  if (is_win && webview3_core && electron_use_resource_allowlist) {
+    public_deps += [ ":packed_resources" ]
+  }
+  if (is_win && webview3_core && electron_use_resource_allowlist) {
+    public_deps += [ ":packed_resources" ]
+  }
   if (is_debug || dcheck_always_on) {
     data_deps = [ ":v8_code_cache_spec_assets" ]
   }

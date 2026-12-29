@@ -19,8 +19,10 @@ def check_node_slice(build):
     with js.open(encoding="utf-8") as stream:
         ids = {line.split('BuiltinSource{ "', 1)[1].split('"', 1)[0]
                for line in stream if 'BuiltinSource{ "' in line}
-    require({"fs", "module", "internal/modules/esm/loader",
-             "internal/deps/undici/undici"} <= ids, "Missing Node runtime modules")
+    require({"fs", "module", "internal/modules/esm/loader"} <= ids,
+            "Missing Node runtime modules")
+    for removed in ("internal/deps/undici/undici", "repl"):
+        require(removed not in ids, f"Unexpected excised Node module {removed}")
     for name in ids:
         require(name not in {"bench", "test", "internal/v8_prof_polyfill",
                              "internal/main/inspect", "internal/main/prof_process",
@@ -29,7 +31,8 @@ def check_node_slice(build):
                 and not name.startswith(("bench/", "test/", "internal/deps/amaro/",
                                          "internal/deps/v8/tools/", "internal/test/",
                                          "internal/test_runner/", "internal/bench_runner/",
-                                         "internal/debugger/", "internal/inspector/")),
+                                         "internal/debugger/", "internal/inspector/",
+                                         "internal/http2/")),
                 f"Unexpected development module {name}")
 
 
@@ -40,7 +43,7 @@ def check_video_slice(build):
     for header, flags in (
         ("media/media_buildflags.h",
          {"ENABLE_LIBAOM": 0, "ENABLE_OPENH264": 0, "ENABLE_RUST_OPENH264": 0,
-          "ENABLE_LIBVPX": 1, "ENABLE_DAV1D_DECODER": 1, "ENABLE_AV1_DECODER": 1}),
+          "ENABLE_LIBVPX": 0, "ENABLE_DAV1D_DECODER": 0, "ENABLE_AV1_DECODER": 0}),
     ):
         generated = (build / "gen" / header).read_text()
         for name, value in flags.items():
@@ -52,10 +55,9 @@ def check_video_slice(build):
                   "/rtc_internal_video_codecs.lib",
                   "/rtc_audio_video.lib", "/rtc_pc.lib",
                   "/vpx_video_encoder.obj", "/d3d12_video_encode_accelerator.obj",
-                  "/media_foundation_video_encode_accelerator_win.obj"):
-        require(token not in link, f"Unexpected RTC or encoder dependency {token}")
-    for token in ("/dav1d_video_decoder.obj", "/libvpx.lib"):
-        require(token in link, f"Missing playback dependency {token}")
+                  "/media_foundation_video_encode_accelerator_win.obj",
+                  "/dav1d_video_decoder.obj", "/libvpx.lib"):
+        require(token not in link, f"Unexpected media dependency {token}")
 
 
 def check(build, runtime):
@@ -136,6 +138,7 @@ def check(build, runtime):
             ids = ReadDataPack(str(path)).resources.keys()
             require(ids and not resources.keys() & ids, f"Unexpected resources: {pack}")
             excluded[path.name] = len(ids)
+    require(not (runtime / "ffmpeg.dll").exists(), "Unexpected runtime file ffmpeg.dll")
     for file in runtime.rglob("*"):
         if file.is_file():
             require(file.suffix.lower() in {
