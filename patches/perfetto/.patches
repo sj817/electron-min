@@ -1,0 +1,2 @@
+perf_do_not_describe_trace_categories_to_the_service.patch
+perf_perfetto_trim_non-desktop_tracing_service_buffers_and.patch

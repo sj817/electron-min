@@ -1,1 +1,2 @@
 link_with_loader_path.patch
+build_ffmpeg_optimize_windows_component_build_flags_for.patch

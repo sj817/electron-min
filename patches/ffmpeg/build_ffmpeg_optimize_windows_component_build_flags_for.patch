@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:59:26 +0800
+Subject: build(ffmpeg): optimize Windows component build flags for
+ electron-min
+
+
+diff --git a/BUILD.gn b/BUILD.gn
+index bc7f307171af571045f707db194bec0c89348248..ed3e6ea630baadeafe65490b80e71b09da56e780 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -302,7 +302,11 @@ target(link_target_type, "ffmpeg_internal") {
+   # that are under "if (0)" style sections.  Which lead to link time errors
+   # when for example it tries to link an ARM symbol on X86.
+   configs -= [ "//build/config/compiler:default_optimization" ]
+-  configs += [ "//build/config/compiler:optimize_max" ]
++  if (is_win) {
++    configs += [ "//build/config/compiler:optimize_size_win" ]
++  } else {
++    configs += [ "//build/config/compiler:optimize_max" ]
++  }
+ 
+   if (ffmpeg_use_unsafe_atomics) {
+     if (is_posix || is_fuchsia) {
