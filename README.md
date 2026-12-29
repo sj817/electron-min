@@ -1,6 +1,6 @@
 # electron-min
 
-`Up to 14.2x Lower Memory · 3.45x Smaller Runtime · 31.5 MiB .7z` · **`v47.0.0-min.1`** · Windows x64
+`Up to 14.2x Lower Memory · 3.45x Smaller Runtime · 31.5 MiB .7z` · **`v0.0.1-beta.1`** · Windows x64
 
 English · [简体中文](README.zh-CN.md)
 

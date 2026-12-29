@@ -1,6 +1,6 @@
 # electron-min
 
-`内存最高直降 14.2x · 体积缩减 3.45x · 31.5 MiB .7z` · **`v47.0.0-min.1`** · Windows x64
+`内存最高直降 14.2x · 体积缩减 3.45x · 31.5 MiB .7z` · **`v0.0.1-beta.1`** · Windows x64
 
 [English](README.md) · 简体中文
 
