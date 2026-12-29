@@ -9,9 +9,7 @@ export const browserModuleList: ElectronInternal.ModuleEntry[] = [
   { name: 'BrowserWindow', loader: () => require('./browser-window') },
   { name: 'clipboard', loader: () => require('./clipboard') },
   { name: 'ClipboardItem', loader: () => require('./clipboard-item') },
-  ...(process._linkedBinding('electron_common_features').isContentTracingEnabled()
-    ? [{ name: 'contentTracing', loader: () => require('./content-tracing') }]
-    : []),
+  { name: 'contentTracing', loader: () => require('./content-tracing') },
   { name: 'crashReporter', loader: () => process._linkedBinding('electron_browser_crash_reporter') },
   { name: 'desktopCapturer', loader: () => require('./desktop-capturer') },
   { name: 'dialog', loader: () => require('./dialog') },

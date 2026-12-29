@@ -222,6 +222,12 @@ int NodeMain() {
     // automatic NUL detection.
     if (base::CommandLine::ForCurrentProcess()->HasSwitch("no-stdio-init"))
       std::erase(args, "--no-stdio-init");
+    // Strip Chromium's --js-flags=... switch (e.g. injected by WebView3 memory
+    // preset) if it leaked into ELECTRON_RUN_AS_NODE child processes via
+    // execArgv; Node.js rejects it with exit code 9 ("bad option: --js-flags").
+    std::erase_if(args, [](const std::string& arg) {
+      return arg.starts_with("--js-flags=");
+    });
     // Match the other process types (see NodeBindings::ParseNodeCliFlags); an
     // explicit --js-source-phase-imports later on the command line still wins.
     // Kept out of process.execArgv below so fork() does not accumulate it.
