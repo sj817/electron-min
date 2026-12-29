@@ -1,0 +1,1007 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:42:25 +0800
+Subject: perf(snapshot): enable Brotli-packed cold builtins, node_snapshot and
+ desktop compatibility shims
+
+
+diff --git a/src/node_builtins.cc b/src/node_builtins.cc
+index 0479029913b068a32a810a5360ac91bd46caa741..2c0b79f1ea21d9cb04d556af12d549aabb85d67e 100644
+--- a/src/node_builtins.cc
++++ b/src/node_builtins.cc
+@@ -8,6 +8,7 @@
+ #include "node_errors.h"
+ #include "node_external_reference.h"
+ #include "node_internals.h"
++#include "node_packed_builtin.h"
+ #include "node_threadsafe_cow-inl.h"
+ #include "quic/guard.h"
+ #include "simdutf.h"
+@@ -16,6 +17,10 @@
+ 
+ namespace node {
+ 
++void EvictUnpackedBuiltinSources() {
++  builtins::PackedBuiltinBase::EvictAll();
++}
++
+ using loader::HostDefinedOptions;
+ using v8::Boolean;
+ using v8::Context;
+@@ -95,8 +100,15 @@ void BuiltinLoader::SetHarvestCodeCache(bool on) {
+ 
+ BuiltinLoader::BuiltinLoader()
+     : config_(GetConfig()), code_cache_(std::make_shared<BuiltinCodeCache>()) {
+-  LoadJavaScriptSource();
+-  LoadEmbedderJavaScriptSource();
++  // electron-min: the two generated maps and the merged one in each loader were
++  // separate copies, about 70 KiB each. All loaders share one now; source_ is
++  // copied on write if a loader adds something.
++  static const ThreadsafeCopyOnWrite<BuiltinSourceMap> all_sources = [this] {
++    LoadJavaScriptSource();
++    LoadEmbedderJavaScriptSource();
++    return ThreadsafeCopyOnWrite<BuiltinSourceMap>(std::as_const(source_));
++  }();
++  source_ = all_sources;
+   // Electron: seed with the embedder's process-wide build-time cache, if any.
+   if (g_process_default_code_cache != nullptr &&
+       !g_process_default_code_cache->empty()) {
+@@ -202,6 +214,9 @@ BuiltinLoader::BuiltinCategories BuiltinLoader::GetBuiltinCategories() const {
+ #if !HAVE_FFI
+         "internal/ffi-shared-buffer", "internal/ffi/fast-api",
+ #endif                  // !HAVE_FFI
++#if defined(NODE_ELECTRON_MIN_RUNTIME)
++        "http2", "internal/http2/core", "internal/http2/compat", "repl",
++#endif                  // defined(NODE_ELECTRON_MIN_RUNTIME)
+         "bench",        // Experimental.
+         "bench/reporters",  // Experimental.
+         "dtls",             // Experimental.
+@@ -355,11 +370,8 @@ MaybeLocal<Data> BuiltinLoader::LookupAndCompile(
+     // there is a syntax error during bootstrap (because the fatal exception
+     // handler is invoked, which may load built-in modules).
+     RwLock::ScopedLock lock(code_cache_->mutex);
+-    auto cache_it = code_cache_->map.find(builtin_source->id);
+-    if (cache_it != code_cache_->map.end()) {
+-      // Transfer ownership to ScriptCompiler::Source later.
+-      cached_data = cache_it->second;
+-    }
++    // Transfer ownership to ScriptCompiler::Source later.
++    cached_data = code_cache_->Find(builtin_source->id);
+   }
+ 
+   const bool has_cache = cached_data.data != nullptr;
+@@ -551,9 +563,7 @@ MaybeLocal<Function> BuiltinLoader::LookupAndCompileFunction(
+   BuiltinCodeCacheData cached_data{};
+   {
+     RwLock::ScopedLock lock(code_cache_->mutex);
+-    auto it = code_cache_->map.find(builtin_source->id);
+-    if (it != code_cache_->map.end())
+-      cached_data = it->second;
++    cached_data = code_cache_->Find(builtin_source->id);
+   }
+   const bool has_cache = cached_data.data != nullptr;
+   ScriptCompiler::CachedData* cached_data_ptr =
+@@ -695,14 +705,29 @@ bool BuiltinLoader::CompileAllBuiltinsAndCopyCodeCache(
+       all_succeeded = false;
+       PrintCaughtException(Isolate::GetCurrent(), context, bootstrapCatch);
+     } else {
+-      // This is used by the snapshot builder, so save the code cache
+-      // unconditionally.
+-      SaveCodeCache(id, data.ToLocalChecked());
++      // electron-min: omit high-entropy V8 bytecode cache in node_snapshot for
++      // rarely-used heavy builtins; they compile on demand in <1ms if required.
++      const bool is_cold_builtin =
++          id.starts_with("internal/deps/") ||
++          id.starts_with("internal/webstreams/") ||
++          id.starts_with("internal/readline/") ||
++          id.starts_with("internal/repl/") ||
++          id.starts_with("internal/http2/") ||
++          id.starts_with("internal/quic/") ||
++          id.starts_with("internal/vm/") ||
++          id.starts_with("internal/cluster/") ||
++          id == "repl" || id.starts_with("readline") || id == "vm" ||
++          id == "wasi" || id == "http2" || id == "dgram" || id == "cluster" ||
++          id == "v8" || id == "perf_hooks" || id == "trace_events" ||
++          id == "diagnostics_channel" || id == "domain" || id == "punycode";
++      if (!is_cold_builtin) {
++        SaveCodeCache(id, data.ToLocalChecked());
++      }
+     }
+   }
+ 
+   RwLock::ScopedReadLock lock(code_cache_->mutex);
+-  for (const auto& [id, data] : code_cache_->map) {
++  for (const auto& [id, data] : code_cache_->GetAll()) {
+     out->push_back({id, data});
+   }
+   return all_succeeded;
+@@ -714,13 +739,36 @@ void BuiltinLoader::RefreshCodeCache(const std::vector<CodeCacheInfo>& in) {
+   // the snapshot and then by an embedder with caches it built for additional
+   // (or the same) builtin ids against this isolate: merge, and let the entry
+   // supplied last win for an id present in both.
+-  code_cache_->map.reserve(code_cache_->map.size() + in.size());
+-  for (auto const& [id, data] : in) {
+-    code_cache_->map.insert_or_assign(id, data);
++  if (!code_cache_->map.empty()) {
++    for (auto const& [id, data] : in) {
++      code_cache_->map.erase(id);
++    }
+   }
++  std::erase(code_cache_->constant, &in);
++  code_cache_->constant.push_back(&in);
+   code_cache_->has_code_cache = true;
+ }
+ 
++BuiltinCodeCacheData BuiltinLoader::BuiltinCodeCache::Find(
++    const std::string& id) const {
++  if (auto it = map.find(id); it != map.end()) return it->second;
++  for (const auto* entries : std::views::reverse(constant)) {
++    for (const CodeCacheInfo& entry : *entries) {
++      if (entry.id == id) return entry.data;
++    }
++  }
++  return BuiltinCodeCacheData{};
++}
++
++BuiltinCodeCacheMap BuiltinLoader::BuiltinCodeCache::GetAll() const {
++  BuiltinCodeCacheMap all;
++  for (const auto* entries : constant) {
++    for (const auto& [id, data] : *entries) all.insert_or_assign(id, data);
++  }
++  for (const auto& [id, data] : map) all.insert_or_assign(id, data);
++  return all;
++}
++
+ void BuiltinLoader::GetBuiltinCategories(
+     Local<Name> property, const PropertyCallbackInfo<Value>& info) {
+   Environment* env = Environment::GetCurrent(info);
+diff --git a/src/node_builtins.h b/src/node_builtins.h
+index bd0e49259ee772327b6bd67198bef6780f41467e..b12ab45bc85c55e6f11f80a792347462f82cce13 100644
+--- a/src/node_builtins.h
++++ b/src/node_builtins.h
+@@ -138,7 +138,8 @@ class NODE_EXTERN_PRIVATE BuiltinLoader {
+       std::vector<CodeCacheInfo>* out);
+   // Adds the given code cache entries, replacing existing entries with the
+   // same id. Can be called more than once (e.g. with the snapshot's code cache
+-  // and then with caches an embedder built for further builtin ids).
++  // and then with caches an embedder built for further builtin ids). Refers to
++  // `in`, which must outlive the loader and what shares its cache.
+   void RefreshCodeCache(const std::vector<CodeCacheInfo>& in);
+   // Electron: a process-wide code cache every BuiltinLoader constructed
+   // afterwards starts out with (the Environment's, the thread_local one that
+@@ -253,8 +254,16 @@ class NODE_EXTERN_PRIVATE BuiltinLoader {
+   std::unordered_set<std::string> to_eager_compile_;
+ 
+   struct BuiltinCodeCache {
++    // Without data if there is none for `id`. The caller holds the lock.
++    BuiltinCodeCacheData Find(const std::string& id) const;
++    BuiltinCodeCacheMap GetAll() const;
++
+     RwLock mutex;
++    // What this process added.
+     BuiltinCodeCacheMap map;
++    // What RefreshCodeCache() was called with. A copy in the map takes 45 KiB
++    // for each loader, and a process has up to three.
++    std::vector<const std::vector<CodeCacheInfo>*> constant;
+     bool has_code_cache = false;
+   };
+   std::shared_ptr<BuiltinCodeCache> code_cache_;
+diff --git a/src/node_metadata.cc b/src/node_metadata.cc
+index 0f3a76105a163f5b382e459ba862b8b3b5e38655..58266a78b6f4f9b8fe780a6203a748b92e16fda5 100644
+--- a/src/node_metadata.cc
++++ b/src/node_metadata.cc
+@@ -3,11 +3,17 @@
+ #include "ada.h"
+ #include "amaro_version.h"
+ #include "ares.h"
++#ifdef NODE_ELECTRON_MIN_RUNTIME
++#include "brotli/decode.h"
++#else
+ #include "brotli/encode.h"
++#endif
+ #include "llhttp.h"
+ #include "merve.h"
+ #include "nbytes.h"
++#ifndef NODE_ELECTRON_MIN_RUNTIME
+ #include "nghttp2/nghttp2ver.h"
++#endif
+ #include "node.h"
+ #include "quic/guard.h"
+ #include "simdjson.h"
+@@ -21,7 +27,9 @@
+ #include "undici_version.h"
+ #include "util.h"
+ #include "uv.h"
++#ifndef NODE_ELECTRON_MIN_RUNTIME
+ #include "uvwasi.h"
++#endif
+ #include "v8.h"
+ #include "zstd.h"
+ 
+@@ -115,7 +123,11 @@ Metadata::Versions::Versions() {
+ #endif  // NODE_BUNDLED_ZLIB
+   ares = ARES_VERSION_STR;
+   modules = NODE_STRINGIFY(NODE_MODULE_VERSION);
++#ifdef NODE_ELECTRON_MIN_RUNTIME
++  nghttp2 = "0.0.0";
++#else
+   nghttp2 = NGHTTP2_VERSION;
++#endif
+   napi = NODE_STRINGIFY(NODE_API_SUPPORTED_VERSION_MAX);
+ 
+ #if HAVE_LIEF
+@@ -131,19 +143,32 @@ Metadata::Versions::Versions() {
+       "."
+       NODE_STRINGIFY(LLHTTP_VERSION_PATCH);
+ 
++#ifdef NODE_ELECTRON_MIN_RUNTIME
++  brotli =
++    std::to_string(BrotliDecoderVersion() >> 24) +
++    "." +
++    std::to_string((BrotliDecoderVersion() & 0xFFF000) >> 12) +
++    "." +
++    std::to_string(BrotliDecoderVersion() & 0xFFF);
++#else
+   brotli =
+     std::to_string(BrotliEncoderVersion() >> 24) +
+     "." +
+     std::to_string((BrotliEncoderVersion() & 0xFFF000) >> 12) +
+     "." +
+     std::to_string(BrotliEncoderVersion() & 0xFFF);
++#endif
+ #ifndef NODE_SHARED_BUILTIN_UNDICI_UNDICI_PATH
+   undici = UNDICI_VERSION;
+ #endif
+ 
+   acorn = ACORN_VERSION;
+   merve = MERVE_VERSION;
++#ifdef NODE_ELECTRON_MIN_RUNTIME
++  uvwasi = "0.0.0";
++#else
+   uvwasi = UVWASI_VERSION_STRING;
++#endif
+   zstd = ZSTD_VERSION_STRING;
+ 
+ #ifndef NODE_SHARED_BUILTIN_AMARO_DIST_INDEX_PATH
+diff --git a/src/node_min_stubs.cc b/src/node_min_stubs.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..032bccecc358344cadffe62d4daf969e37dd0b17
+--- /dev/null
++++ b/src/node_min_stubs.cc
+@@ -0,0 +1,134 @@
++#include "env-inl.h"
++#include "node.h"
++#include "node_binding.h"
++#include "node_external_reference.h"
++#include "node_internals.h"
++#include "node_report.h"
++#include "node_sea.h"
++
++namespace node {
++
++NODE_EXTERN std::string TriggerNodeReport(v8::Isolate*,
++                                          std::string_view,
++                                          std::string_view,
++                                          std::string_view,
++                                          v8::Local<v8::Value>) {
++  return std::string();
++}
++
++NODE_EXTERN std::string TriggerNodeReport(Environment*,
++                                          std::string_view,
++                                          std::string_view,
++                                          std::string_view,
++                                          v8::Local<v8::Value>) {
++  return std::string();
++}
++
++NODE_EXTERN void GetNodeReport(v8::Isolate*,
++                               std::string_view,
++                               std::string_view,
++                               v8::Local<v8::Value>,
++                               std::ostream&) {}
++
++NODE_EXTERN void GetNodeReport(Environment*,
++                               std::string_view,
++                               std::string_view,
++                               v8::Local<v8::Value>,
++                               std::ostream&) {}
++
++namespace report {
++void WriteReport(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  info.GetReturnValue().SetEmptyString();
++}
++void GetReport(const v8::FunctionCallbackInfo<v8::Value>& info) {
++  info.GetReturnValue().SetEmptyString();
++}
++static void InitializeReportStub(v8::Local<v8::Object> target,
++                                 v8::Local<v8::Value>,
++                                 v8::Local<v8::Context> context,
++                                 void*) {
++  SetMethod(context, target, "writeReport", WriteReport);
++  SetMethod(context, target, "getReport", GetReport);
++}
++static void RegisterReportExtRefs(ExternalReferenceRegistry* registry) {
++  registry->Register(WriteReport);
++  registry->Register(GetReport);
++}
++}  // namespace report
++
++namespace sea {
++bool SeaResource::use_snapshot() const { return false; }
++bool SeaResource::use_code_cache() const { return false; }
++bool IsSingleExecutable() { return false; }
++std::string_view FindSingleExecutableBlob() { return {}; }
++const SeaResource& FindSingleExecutableResource() {
++  static const SeaResource kEmpty{};
++  return kEmpty;
++}
++std::tuple<int, char**> FixupArgsForSEA(int argc,
++                                        char** argv,
++                                        std::vector<std::string>*) {
++  return {argc, argv};
++}
++ExitCode WriteSingleExecutableBlob(const std::string&,
++                                   const std::vector<std::string>&,
++                                   const std::vector<std::string>&) {
++  return ExitCode::kGenericUserError;
++}
++bool MaybeLoadSingleExecutableApplication(Environment*) { return false; }
++ExitCode BuildSingleExecutable(const std::string&,
++                               const std::vector<std::string>&,
++                               const std::vector<std::string>&) {
++  return ExitCode::kGenericUserError;
++}
++
++static void ReturnFalse(const v8::FunctionCallbackInfo<v8::Value>& args) {
++  args.GetReturnValue().Set(false);
++}
++static void ReturnUndef(const v8::FunctionCallbackInfo<v8::Value>&) {}
++static void InitializeSeaStub(v8::Local<v8::Object> target,
++                              v8::Local<v8::Value>,
++                              v8::Local<v8::Context> context,
++                              void*) {
++  SetMethod(context, target, "isSea", ReturnFalse);
++  SetMethod(context, target, "isVfsEnabled", ReturnFalse);
++  SetMethod(context, target, "isVfsArchiveEnabled", ReturnFalse);
++  SetMethod(context, target, "isExperimentalSeaWarningNeeded", ReturnFalse);
++  SetMethod(context, target, "getAsset", ReturnUndef);
++  SetMethod(context, target, "getAssetKeys", ReturnUndef);
++}
++static void RegisterSeaExtRefs(ExternalReferenceRegistry* registry) {
++  registry->Register(ReturnFalse);
++  registry->Register(ReturnUndef);
++}
++}  // namespace sea
++
++namespace wasi_stub {
++static void InitializeWasiStub(v8::Local<v8::Object>,
++                               v8::Local<v8::Value>,
++                               v8::Local<v8::Context>,
++                               void*) {}
++}  // namespace wasi_stub
++
++}  // namespace node
++
++#define WV3_INTERNAL_BINDING_STUB(modname, regfunc)                            \
++  void _register_##modname() {                                                 \
++    static node::node_module mod = {                                           \
++        NODE_MODULE_VERSION,                                                   \
++        NM_F_INTERNAL,                                                         \
++        nullptr,                                                               \
++        __FILE__,                                                              \
++        nullptr,                                                               \
++        (node::addon_context_register_func)(regfunc),                          \
++        NODE_STRINGIFY(modname),                                               \
++        nullptr,                                                               \
++        nullptr};                                                              \
++    node_module_register(&mod);                                                \
++  }
++
++WV3_INTERNAL_BINDING_STUB(report, node::report::InitializeReportStub)
++NODE_BINDING_EXTERNAL_REFERENCE(report, node::report::RegisterReportExtRefs)
++WV3_INTERNAL_BINDING_STUB(sea, node::sea::InitializeSeaStub)
++NODE_BINDING_EXTERNAL_REFERENCE(sea, node::sea::RegisterSeaExtRefs)
++WV3_INTERNAL_BINDING_STUB(wasi, node::wasi_stub::InitializeWasiStub)
+diff --git a/src/node_packed_builtin.h b/src/node_packed_builtin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..57cec30be6ac9e9d8fb34875fd82aef511666bae
+--- /dev/null
++++ b/src/node_packed_builtin.h
+@@ -0,0 +1,102 @@
++// electron-min Windows: unpack cold Node sources on demand, once across all V8
++// isolates, and drop them again while the process is idle.
++#ifndef SRC_NODE_PACKED_BUILTIN_H_
++#define SRC_NODE_PACKED_BUILTIN_H_
++
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <type_traits>
++#include <utility>
++#include "brotli/decode.h"
++#include "node.h"
++
++namespace node::builtins {
++
++// Intrusive list of the packed sources, all of which are static objects.
++class PackedBuiltinBase {
++ public:
++  static void EvictAll() {
++    for (PackedBuiltinBase* p = head_; p != nullptr; p = p->next_) p->Evict();
++  }
++
++ protected:
++  PackedBuiltinBase() : next_(head_) { head_ = this; }
++  virtual ~PackedBuiltinBase() = default;
++  virtual void Evict() = 0;
++
++ private:
++  static inline PackedBuiltinBase* head_ = nullptr;
++  PackedBuiltinBase* const next_;
++};
++
++// V8 snapshots register the resource object, not a temporary byte buffer, so
++// the object keeps its address, character width and lifetime. The bytes do not:
++// the resource is not cacheable, which makes V8 ask for data() on every use and
++// hold Lock() while it needs a stable pointer (as Blink's parkable strings do).
++template <class Base>
++class PackedBuiltin final : public Base, public PackedBuiltinBase {
++  using Pointer = decltype(std::declval<const Base&>().data());
++  using Char = std::remove_cv_t<std::remove_pointer_t<Pointer>>;
++
++ public:
++  PackedBuiltin(const uint8_t* packed, size_t packed_size, size_t count)
++      : Base(nullptr, count, nullptr),
++        packed_(packed),
++        packed_size_(packed_size) {}
++
++  bool IsCacheable() const override { return false; }
++
++  void Lock() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    ++locks_;
++  }
++
++  void Unlock() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    --locks_;
++  }
++
++  Pointer data() const override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    if (!data_) {
++      // Handed out recently enough to still be here.
++      data_ = std::move(retired_);
++    }
++    if (!data_) {
++      const size_t count = this->length();
++      const size_t bytes = count * sizeof(Char);
++      auto buffer = std::make_unique_for_overwrite<Char[]>(count);
++      size_t written = bytes;
++      if (BrotliDecoderDecompress(packed_size_,
++                                  packed_,
++                                  &written,
++                                  reinterpret_cast<uint8_t*>(buffer.get())) !=
++              BROTLI_DECODER_RESULT_SUCCESS ||
++          written != bytes) {
++        std::abort();
++      }
++      data_ = std::move(buffer);
++    }
++    return data_.get();
++  }
++
++ private:
++  // Two steps, so that a worker thread that read data() without Lock() for a
++  // short copy has a full idle interval to finish.
++  void Evict() override {
++    std::lock_guard<std::mutex> guard(mutex_);
++    if (locks_ != 0) return;
++    retired_ = std::move(data_);
++  }
++
++  const uint8_t* const packed_;
++  const size_t packed_size_;
++  mutable std::mutex mutex_;
++  mutable int locks_ = 0;
++  mutable std::unique_ptr<Char[]> data_;
++  mutable std::unique_ptr<Char[]> retired_;
++};
++
++}  // namespace node::builtins
++#endif  // SRC_NODE_PACKED_BUILTIN_H_
+diff --git a/src/node_zlib.cc b/src/node_zlib.cc
+index a6e91a27aa8fa7b949f98b5dfd34cc77084fcb98..4f68bc01bb62c9b234e3ab5b2092eaf454a1728a 100644
+--- a/src/node_zlib.cc
++++ b/src/node_zlib.cc
+@@ -40,7 +40,36 @@
+ #include "v8.h"
+ 
+ #include "brotli/decode.h"
++#if !defined(NODE_ELECTRON_MIN_RUNTIME)
+ #include "brotli/encode.h"
++#else
++typedef enum BrotliEncoderOperation {
++  BROTLI_OPERATION_PROCESS=0, BROTLI_OPERATION_FLUSH=1,
++  BROTLI_OPERATION_FINISH=2, BROTLI_OPERATION_EMIT_METADATA=3
++} BrotliEncoderOperation;
++typedef enum BrotliEncoderMode {
++  BROTLI_MODE_GENERIC=0, BROTLI_MODE_TEXT=1, BROTLI_MODE_FONT=2
++} BrotliEncoderMode;
++#define BROTLI_DEFAULT_QUALITY 11
++#define BROTLI_DEFAULT_WINDOW 22
++#define BROTLI_DEFAULT_MODE BROTLI_MODE_GENERIC
++#define BROTLI_MIN_QUALITY 0
++#define BROTLI_MAX_QUALITY 11
++#define BROTLI_MIN_WINDOW_BITS 10
++#define BROTLI_MAX_WINDOW_BITS 24
++#define BROTLI_LARGE_MAX_WINDOW_BITS 30
++#define BROTLI_MIN_INPUT_BLOCK_BITS 16
++#define BROTLI_MAX_INPUT_BLOCK_BITS 24
++#define BROTLI_PARAM_MODE 0
++#define BROTLI_PARAM_QUALITY 1
++#define BROTLI_PARAM_LGWIN 2
++#define BROTLI_PARAM_LGBLOCK 3
++#define BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING 4
++#define BROTLI_PARAM_SIZE_HINT 5
++#define BROTLI_PARAM_LARGE_WINDOW 6
++#define BROTLI_PARAM_NPOSTFIX 7
++#define BROTLI_PARAM_NDIRECT 8
++#endif
+ #include "brotli/shared_dictionary.h"
+ #include "zlib.h"
+ #include "zstd.h"
+@@ -300,6 +329,7 @@ class BrotliEncoderContext final : public BrotliContext {
+   SET_NO_MEMORY_INFO()  // state_ is covered through allocation tracking.
+ 
+  private:
++#if !defined(NODE_ELECTRON_MIN_RUNTIME)
+   bool last_result_ = false;
+   DeleteFnPtr<BrotliEncoderState, BrotliEncoderDestroyInstance> state_;
+   DeleteFnPtr<BrotliEncoderPreparedDictionary,
+@@ -309,6 +339,7 @@ class BrotliEncoderContext final : public BrotliContext {
+   std::vector<uint8_t> dictionary_;
+   // Last successful parameters, replayed by ResetStream.
+   std::vector<std::pair<int, uint32_t>> params_;
++#endif
+ };
+ 
+ class BrotliDecoderContext final : public BrotliContext {
+@@ -1521,6 +1552,20 @@ void BrotliContext::GetAfterWriteOffsets(uint32_t* avail_in,
+ }
+ 
+ 
++#if defined(NODE_ELECTRON_MIN_RUNTIME)
++void BrotliEncoderContext::DoThreadPoolWork() {}
++void BrotliEncoderContext::Close() { mode_ = NONE; }
++CompressionError BrotliEncoderContext::Init(std::vector<uint8_t>&&) {
++  return CompressionError("Brotli compression is disabled in electron-min",
++                          "ERR_METHOD_NOT_IMPLEMENTED", -1);
++}
++CompressionError BrotliEncoderContext::ResetStream() { return Init({}); }
++CompressionError BrotliEncoderContext::SetParams(int, uint32_t) { return CompressionError{}; }
++CompressionError BrotliEncoderContext::GetErrorInfo() const {
++  return CompressionError("Brotli compression is disabled in electron-min",
++                          "ERR_METHOD_NOT_IMPLEMENTED", -1);
++}
++#else
+ void BrotliEncoderContext::DoThreadPoolWork() {
+   CHECK_EQ(mode_, BROTLI_ENCODE);
+   CHECK(state_);
+@@ -1632,6 +1677,7 @@ CompressionError BrotliEncoderContext::GetErrorInfo() const {
+   }
+ }
+ 
++#endif
+ 
+ void BrotliDecoderContext::Close() {
+   state_.reset();
+diff --git a/tools/generate_config_gypi.py b/tools/generate_config_gypi.py
+index d464d4b5859c86b81fab6e29dddaacc99171d856..d52640076b547a304a5ad7c3a149a4934146af22 100755
+--- a/tools/generate_config_gypi.py
++++ b/tools/generate_config_gypi.py
+@@ -18,8 +18,13 @@ sys.path.append(os.path.dirname(__file__))
+ import getnapibuildversion
+ 
+ # Regex used for parsing results of "gn args".
++import shutil
+ GN_RE = re.compile(r'(\w+)\s+=\s+(.*?)$', re.MULTILINE)
+-GN = 'gn.bat' if sys.platform == 'win32' else 'gn'
++if sys.platform == 'win32':
++  GN = shutil.which('gn.bat') or shutil.which('gn') or os.path.abspath(
++      os.path.join(os.path.dirname(__file__), '..', '..', '..', 'buildtools', 'win', 'gn.exe'))
++else:
++  GN = 'gn'
+ 
+ def bool_to_number(v):
+   return 1 if v else 0
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+index 1a7b6ec6e6c51cf947694fac5dfd860b345d478f..fa02d340a768405fdc32a316dcd89bb3dcd7bcfe 100755
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -9,6 +9,9 @@
+ #include <string>
+ #include <string_view>
+ #include <vector>
++#if defined(ELECTRON_MIN_COMPRESS_BUILTINS)
++#include "brotli/encode.h"
++#endif
+ #include "builtin_info.h"
+ #include "embedded_data.h"
+ #include "executable_wrapper.h"
+@@ -172,7 +175,11 @@ std::vector<char> Join(const Fragments& fragments,
+   return buf;
+ }
+ 
+-const char* kTemplate = R"(
++const char* kTemplate =
++#if defined(ELECTRON_MIN_COMPRESS_BUILTINS)
++    "#include \"node_packed_builtin.h\"\n"
++#endif
++    R"(
+ #include "env-inl.h"
+ #include "node_builtins.h"
+ #include "node_external_reference.h"
+@@ -184,20 +191,11 @@ namespace node {
+ namespace builtins {
+ 
+ %.*s
+-namespace {
+-const ThreadsafeCopyOnWrite<BuiltinSourceMap> global_source_map {
+-  BuiltinSourceMap {
+-%.*s
+-  }  // BuiltinSourceMap
+-};  // ThreadsafeCopyOnWrite
+-}  // anonymous namespace
+-
++// Runs once per process, see BuiltinLoader::BuiltinLoader().
+ void BuiltinLoader::LoadJavaScriptSource() {
+-  BuiltinSourceMap map = *source_.read();
+-  BuiltinSourceMap new_map = *global_source_map.read();
+-
+-  map.merge(new_map);
+-  source_ = ThreadsafeCopyOnWrite<BuiltinSourceMap>(map);
++  source_.write()->merge(BuiltinSourceMap {
++%.*s
++  });  // BuiltinSourceMap
+ }
+ 
+ void RegisterExternalReferencesForInternalizedBuiltinCode(
+@@ -217,6 +215,7 @@ UnionBytes BuiltinLoader::GetConfig() {
+ const char* kEmbedderTemplate = R"(
+ #include "env-inl.h"
+ #include "node_builtins.h"
++#include "node_packed_builtin.h"
+ #include "node_external_reference.h"
+ #include "node_internals.h"
+ #include "node_threadsafe_cow-inl.h"
+@@ -226,21 +225,10 @@ namespace node {
+ namespace builtins {
+ 
+ %.*s
+-namespace {
+-const ThreadsafeCopyOnWrite<BuiltinSourceMap> global_source_map {
+-  BuiltinSourceMap {
+-%.*s
+-  }  // BuiltinSourceMap
+-
+-};  // ThreadsafeCopyOnWrite
+-}  // anonymous namespace
+-
+ void BuiltinLoader::LoadEmbedderJavaScriptSource() {
+-  BuiltinSourceMap map = *source_.read();
+-  BuiltinSourceMap new_map = *global_source_map.read();
+-
+-  map.merge(new_map);
+-  source_ = ThreadsafeCopyOnWrite<BuiltinSourceMap>(map);
++  source_.write()->merge(BuiltinSourceMap {
++%.*s
++  });  // BuiltinSourceMap
+ }
+ 
+ void EmbedderRegisterExternalReferencesForInternalizedBuiltinCode(
+@@ -474,14 +462,14 @@ constexpr std::string_view array_literal_end = "\n};\n\n";
+ //  ....
+ // };
+ //
+-// static StaticExternalOneByteResource fs_resource(fs_raw, 1234, nullptr);
++// static constinit StaticExternalOneByteResource fs_resource(fs_raw, 1234);
+ //
+ // static const uint16_t internal_cli_table_raw[] = {
+ //  ....
+ // };
+ //
+-// static StaticExternalTwoByteResource
+-// internal_cli_table_resource(internal_cli_table_raw, 1234, nullptr);
++// static constinit StaticExternalTwoByteResource
++// internal_cli_table_resource(internal_cli_table_raw, 1234);
+ //
+ // If NODE_JS2C_USE_STRING_LITERALS is defined, the data is output as C++
+ // raw strings (i.e. R"JS2C1b732aee(...)JS2C1b732aee") rather than as an
+@@ -491,6 +479,56 @@ enum class CodeType {
+   kLatin1,  // Code points are all within 0-255
+   kTwoByte,
+ };
++#if defined(ELECTRON_MIN_COMPRESS_BUILTINS)
++// Preserve the exact js2c representation, including Latin-1 and UTF-16.
++// Keep the bootstrap set and Electron's own --only-js bundles directly mapped.
++bool CompressBuiltin(std::string_view name) {
++  if (name.starts_with("bootstrap_") ||
++      name.starts_with("internal_bootstrap_") ||
++      name.starts_with("electron_")) {
++    return false;
++  }
++  return true;
++}
++
++template <typename T>
++Fragment PackedDefinition(const std::vector<char>& code,
++                          const std::string& var,
++                          size_t count,
++                          const char* resource_type) {
++  std::vector<char16_t> utf16;
++  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(code.data());
++  if constexpr (sizeof(T) == 2) {
++    utf16.resize(count);
++    if (simdutf::convert_utf8_to_utf16(code.data(), code.size(), utf16.data()) !=
++        count) {
++      return {};
++    }
++    bytes = reinterpret_cast<const uint8_t*>(utf16.data());
++  }
++  const size_t size = count * sizeof(T);
++  size_t packed_size = BrotliEncoderMaxCompressedSize(size);
++  std::vector<uint8_t> packed(packed_size);
++  if (!BrotliEncoderCompress(BROTLI_MAX_QUALITY, BROTLI_DEFAULT_WINDOW,
++                             BROTLI_MODE_GENERIC, size, bytes, &packed_size,
++                             packed.data()) ||
++      packed_size + 64 >= size) {
++    return {};
++  }
++  std::string out = "static const uint8_t " + var + "_br[] = {\n";
++  out.reserve(packed_size * 4 + 512);
++  for (size_t i = 0; i < packed_size; ++i) {
++    out.append(GetCode(packed[i]));
++    if (i % 32 == 31) out.push_back('\n');
++  }
++  out += "\n};\nstatic PackedBuiltin<";
++  out += resource_type;
++  out += "> " + var + "_resource(" + var + "_br, sizeof(" + var +
++         "_br), " + std::to_string(count) + ");\n";
++  return Fragment(out.begin(), out.end());
++}
++#endif
++
+ template <typename T>
+ Fragment GetDefinitionImpl(const std::vector<char>& code,
+                            const std::string& var,
+@@ -506,6 +544,13 @@ Fragment GetDefinitionImpl(const std::vector<char>& code,
+                                             ? "StaticExternalTwoByteResource"
+                                             : "StaticExternalOneByteResource";
+ 
++#if defined(ELECTRON_MIN_COMPRESS_BUILTINS)
++  if (CompressBuiltin(var)) {
++    auto packed = PackedDefinition<T>(code, var, count, resource_type);
++    if (!packed.empty()) return packed;
++  }
++#endif
++
+ #ifdef NODE_JS2C_USE_STRING_LITERALS
+   const char* literal_def_template = string_literal_def_template;
+   // For code that contains Latin-1 characters, be conservative and assume
+@@ -626,7 +671,8 @@ Fragment GetDefinitionImpl(const std::vector<char>& code,
+ 
+   int end_size = snprintf(result.data() + cur,
+                           result.size() - cur,
+-                          "static %s %s_resource(%s_raw, %zu, nullptr);\n",
++                          "[[clang::no_destroy]] static constinit %s "
++                          "%s_resource(%s_raw, %zu);\n",
+                           resource_type,
+                           var.c_str(),
+                           var.c_str(),
+@@ -984,6 +1030,10 @@ int Main(int argc, char* argv[]) {
+ 
+     return JS2C(js_it->second, FileList(), std::string(), output);
+   } else {
++#if defined(ELECTRON_MIN_COMPRESS_BUILTINS)
++  // The profiler scripts are normally the only embedded ES modules.
++  file_map.try_emplace(".mjs");
++#endif
+   // Should have exactly 3 types: `.js`, `.mjs` and `.gypi`.
+   assert(file_map.size() == 3);
+   auto gypi_it = file_map.find(".gypi");
+diff --git a/tools/minify_js2c_dir.cjs b/tools/minify_js2c_dir.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..80a5a3efecf08885638100779de74d45920f0c52
+--- /dev/null
++++ b/tools/minify_js2c_dir.cjs
+@@ -0,0 +1,88 @@
++'use strict';
++const fs = require('node:fs');
++const path = require('node:path');
++
++const [srcRoot, dstRoot, terserDir] = process.argv.slice(2);
++if (!srcRoot || !dstRoot || !terserDir) {
++  console.error('Usage: node minify_js2c_dir.cjs <srcRoot> <dstRoot> <terserDir>');
++  process.exit(1);
++}
++const terser = require(terserDir);
++
++function collectFiles(dir, relBase = '') {
++  const out = [];
++  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
++    const rel = relBase ? path.join(relBase, ent.name) : ent.name;
++    const full = path.join(dir, ent.name);
++    if (ent.isDirectory()) {
++      out.push(...collectFiles(full, rel));
++    } else if (ent.isFile()) {
++      out.push(rel);
++    }
++  }
++  return out;
++}
++
++(async () => {
++  fs.rmSync(dstRoot, { recursive: true, force: true });
++  const files = collectFiles(srcRoot);
++  let totalIn = 0;
++  let totalOut = 0;
++  let minCount = 0;
++  let fallbackCount = 0;
++
++  const optsBase = {
++    ecma: 2024,
++    compress: false,
++    mangle: false,
++    format: {
++      comments: false,
++      ascii_only: false,
++      semicolons: true,
++    },
++  };
++
++  for (const rel of files) {
++    const srcPath = path.join(srcRoot, rel);
++    const dstPath = path.join(dstRoot, rel);
++    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
++    if (!rel.endsWith('.js')) {
++      fs.copyFileSync(srcPath, dstPath);
++      continue;
++    }
++    const code = fs.readFileSync(srcPath, 'utf8');
++    totalIn += Buffer.byteLength(code, 'utf8');
++    let outCode = null;
++    try {
++      const res = await terser.minify(code, { ...optsBase, module: false });
++      if (res && typeof res.code === 'string' && res.code.length > 0) {
++        outCode = res.code;
++      }
++    } catch (_) {
++      try {
++        const resMod = await terser.minify(code, { ...optsBase, module: true });
++        if (resMod && typeof resMod.code === 'string' && resMod.code.length > 0) {
++          outCode = resMod.code;
++        }
++      } catch (_2) {
++        outCode = null;
++      }
++    }
++    if (outCode !== null && Buffer.byteLength(outCode, 'utf8') < Buffer.byteLength(code, 'utf8')) {
++      fs.writeFileSync(dstPath, outCode, 'utf8');
++      totalOut += Buffer.byteLength(outCode, 'utf8');
++      minCount++;
++    } else {
++      fs.writeFileSync(dstPath, code, 'utf8');
++      totalOut += Buffer.byteLength(code, 'utf8');
++      fallbackCount++;
++    }
++  }
++  console.log(
++    `[node_js2c_minify] files=${files.length} minified=${minCount} fallback=${fallbackCount} ` +
++    `bytes=${totalIn} -> ${totalOut} (saved ${totalIn - totalOut} B)`
++  );
++})().catch((err) => {
++  console.error(err);
++  process.exit(1);
++});
+diff --git a/tools/minify_js2c_dir.py b/tools/minify_js2c_dir.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3b8b716c2b3ff5fadff1cbe46e0cefdaaa3f375
+--- /dev/null
++++ b/tools/minify_js2c_dir.py
+@@ -0,0 +1,18 @@
++import pathlib
++import subprocess
++import sys
++
++
++def main():
++  node_exe, cjs_script, src_dir, dst_dir, terser_dir, stamp_file = sys.argv[1:7]
++  rc = subprocess.call([node_exe, cjs_script, src_dir, dst_dir, terser_dir])
++  if rc != 0:
++    return rc
++  stamp = pathlib.Path(stamp_file)
++  stamp.parent.mkdir(parents=True, exist_ok=True)
++  stamp.write_text("ok\n", encoding="utf-8")
++  return 0
++
++
++if __name__ == "__main__":
++  sys.exit(main())
+diff --git a/tools/snapshot/node_mksnapshot.cc b/tools/snapshot/node_mksnapshot.cc
+index 0ee1bd02a03b6d303861cd0f8353db6c1be9229f..88a5f3d1d64e3d4929f363c3bdd1b1f3a923fd18 100644
+--- a/tools/snapshot/node_mksnapshot.cc
++++ b/tools/snapshot/node_mksnapshot.cc
+@@ -10,6 +10,11 @@
+ #include "node_snapshot_builder.h"
+ #include "util-inl.h"
+ #include "v8.h"
++#ifdef ELECTRON_MIN_COMPRESS_NODE_SNAPSHOT
++#include <brotli/encode.h>
++#include <fstream>
++#include "node_snapshotable.h"
++#endif
+ 
+ int BuildSnapshot(int argc, char* argv[]);
+ 
+@@ -137,12 +142,59 @@ int BuildSnapshot(int argc, char* argv[]) {
+   snapshot_config.flags = node::SnapshotFlags::kWithoutCodeCache;
+ #endif
+ 
++#ifdef ELECTRON_MIN_COMPRESS_NODE_SNAPSHOT
++  node::ExitCode exit_code = node::ExitCode::kNoFailure;
++  {
++    std::string bscript;
++    std::optional<std::string_view> bsv = std::nullopt;
++    if (snapshot_config.builder_script_path.has_value()) {
++      if (node::ReadFileSync(&bscript, std::string(*snapshot_config.builder_script_path).c_str()) != 0)
++        return static_cast<int>(node::ExitCode::kGenericUserError);
++      bsv = bscript;
++    }
++    node::SnapshotData sd;
++    exit_code = node::SnapshotBuilder::Generate(&sd, result->args(), result->exec_args(), bsv, snapshot_config);
++    if (exit_code == node::ExitCode::kNoFailure) {
++      auto raw = sd.ToBlob();
++      size_t maxc = BrotliEncoderMaxCompressedSize(raw.size());
++      std::vector<uint8_t> pk(maxc ? maxc : raw.size() + 64);
++      size_t pk_sz = pk.size();
++      if (!BrotliEncoderCompress(BROTLI_MAX_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_GENERIC,
++              raw.size(), reinterpret_cast<const uint8_t*>(raw.data()), &pk_sz, pk.data()))
++        return static_cast<int>(node::ExitCode::kGenericUserError);
++      std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
++      out << "#include <brotli/decode.h>\n#include <cstddef>\n#include <cstdint>\n#include <mutex>\n"
++          << "#include <string_view>\n#include <vector>\n#include \"env.h\"\n"
++          << "#include \"node_snapshot_builder.h\"\n#include \"node_snapshotable.h\"\n#include \"v8.h\"\n"
++          << "namespace node { namespace {\nstatic const uint8_t kPacked[] = {\n";
++      for (size_t i = 0; i < pk_sz; ++i) {
++        out << static_cast<unsigned>(pk[i]);
++        if (i + 1 < pk_sz) out << ',';
++        if (i % 32 == 31) out << '\n';
++      }
++      out << "\n};\nstatic const size_t kPackedSz = " << pk_sz << ";\n"
++          << "static const size_t kRawSz = " << raw.size() << ";\n}  // namespace\n"
++          << "const SnapshotData* SnapshotBuilder::GetEmbeddedSnapshotData() {\n"
++          << "  static std::once_flag once;\n  static std::vector<char> buf;\n"
++          << "  static SnapshotData snap;\n  static bool ok = false;\n"
++          << "  std::call_once(once, []() {\n"
++          << "    buf.resize(kRawSz);\n    size_t ds = kRawSz;\n"
++          << "    if (BrotliDecoderDecompress(kPackedSz, kPacked, &ds, reinterpret_cast<uint8_t*>(buf.data())) == BROTLI_DECODER_RESULT_SUCCESS && ds == kRawSz) {\n"
++          << "      snap.data_ownership = SnapshotData::DataOwnership::kOwned;\n"
++          << "      ok = SnapshotData::FromBlob(&snap, std::string_view(buf.data(), ds), SnapshotData::DataOwnership::kNotOwned);\n"
++          << "    }\n  });\n  return ok ? &snap : nullptr;\n}\n}  // namespace node\n";
++      std::cout << "ELECTRON_MIN_COMPRESS_NODE_SNAPSHOT: " << raw.size() << " -> " << pk_sz << " B\n";
++    }
++  }
++  (void)use_array_literals;
++#else
+   node::ExitCode exit_code =
+       node::SnapshotBuilder::GenerateAsSource(out_path.c_str(),
+                                               result->args(),
+                                               result->exec_args(),
+                                               snapshot_config,
+                                               use_array_literals);
++#endif
+ 
+   node::TearDownOncePerProcess();
+   return static_cast<int>(exit_code);
