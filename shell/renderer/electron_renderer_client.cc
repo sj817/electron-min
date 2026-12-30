@@ -14,7 +14,9 @@
 #include "shell/common/api/electron_bindings.h"
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/event_emitter_caller.h"
+#if BUILDFLAG(IS_WIN)
 #include "shell/common/loop_wakeup_win.h"
+#endif
 #include "shell/common/node_bindings.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"

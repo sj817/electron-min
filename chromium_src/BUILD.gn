@@ -461,19 +461,22 @@ static_library("chrome") {
                              ])
     # Avoid the common_lib umbrella (Chrome client, policy, search,
     # PDF helpers, translate, updater, profiling and sign-in integrations).
-    public_deps -= [
+    public_deps -= filter_include(public_deps, [
       "//chrome/common",
       "//chrome/browser/ui/color:mixers",
       "//components/global_media_controls",
       "//chrome/browser/web_applications/proto",
       "//components/webapps/common:mojo_bindings",
-    ]
+    ])
     public_deps += [
       "//chrome/common:channel_info",
       "//chrome/common:constants",
-      "//chrome/common/win:delay_load_hooks",
+      "//components/supervised_user/core/common:buildflags",
     ]
-    deps -= [
+    if (is_win) {
+      public_deps += [ "//chrome/common/win:delay_load_hooks" ]
+    }
+    deps -= filter_include(deps, [
       "//chrome/browser/task_manager/common:impl",
       "//chrome/browser/ui/webui/tab_search:mojo_bindings",
       "//chrome/browser/web_applications/mojom:mojom_web_apps_enum",
@@ -483,7 +486,7 @@ static_library("chrome") {
       "//components/enterprise/common/proto:connectors_proto",
       "//components/enterprise/obfuscation/core:enterprise_obfuscation",
       "//components/safe_browsing/core/browser/db:safebrowsing_proto",
-    ]
+    ])
     deps -= filter_include(deps, [ "//components/eye_dropper" ])
   }
 
@@ -588,7 +591,14 @@ static_library("chrome") {
     }
   } else {
     # These are required by the webRequest module.
-    deps += [ "//third_party/re2" ]
+    deps += [
+      "//components/supervised_user/core/common:buildflags",
+      "//components/safe_browsing/core/browser/db:safebrowsing_proto",
+      "//components/variations/service:buildflags",
+      "//extensions/common/api",
+      "//extensions/common:mojom",
+      "//third_party/re2",
+    ]
     sources += [
       "//extensions/browser/api/declarative_net_request/request_action.cc",
       "//extensions/browser/api/declarative_net_request/request_action.h",

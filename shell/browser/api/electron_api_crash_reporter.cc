@@ -21,6 +21,7 @@
 #include "chrome/common/chrome_paths.h"
 #include "components/upload_list/crash_upload_list.h"
 #include "components/upload_list/text_log_upload_list.h"
+#include "electron/buildflags/buildflags.h"
 #include "electron/mas.h"
 #include "gin/converter.h"
 #include "gin/data_object_builder.h"
@@ -141,6 +142,11 @@ void Start(const std::string& submit_url,
   ElectronCrashReporterClient::Get()->SetGlobalAnnotations(global_extra);
   std::string process_type = is_node_process ? "node" : GetProcessType();
 #if BUILDFLAG(IS_LINUX)
+#if BUILDFLAG(ELECTRON_MIN_CORE)
+  (void)extra;
+  (void)ignore_system_crash_handler;
+  (void)process_type;
+#else
   for (const auto& pair : extra)
     electron::crash_keys::SetCrashKey(pair.first, pair.second);
   {
@@ -156,6 +162,7 @@ void Start(const std::string& submit_url,
     crashpad::CrashpadInfo::GetCrashpadInfo()
         ->set_system_crash_reporter_forwarding(crashpad::TriState::kDisabled);
   }
+#endif  // BUILDFLAG(ELECTRON_MIN_CORE)
 #elif BUILDFLAG(IS_MAC)
   for (const auto& pair : extra)
     electron::crash_keys::SetCrashKey(pair.first, pair.second);

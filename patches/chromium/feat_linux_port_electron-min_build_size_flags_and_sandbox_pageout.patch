@@ -1,0 +1,1590 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:36:12 +0800
+Subject: feat(linux): port electron-min build, size flags, and sandbox pageout
+ to Linux
+
+
+diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
+index 7ed6041130fb4861f6821232f77e333a24123511..03195128ea9d28e3521fd7b04ff7754113dad750 100644
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -2835,6 +2835,13 @@ config("optimize_size_win") {
+                "/clang:-fno-profile-instr-use",
+              ] + common_optimize_on_cflags
+     rustflags = [ "-Copt-level=z" ]
++  } else if (is_linux) {
++    cflags = [
++               "-Oz",
++               "-fno-profile-use",
++               "-fno-profile-instr-use",
++             ] + common_optimize_on_cflags
++    rustflags = [ "-Copt-level=z" ]
+   }
+   ldflags = common_optimize_on_ldflags
+ }
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 0f3019e71d2b61d339703c785a9be01c9e79e97b..712eaacacab26a8d3c6791a35f0430fa87a1bf0c 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -47,7 +47,7 @@ import("//ui/base/ui_features.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+ # Windows WebView3 imports common targets without Chrome account services.
+-assert(enable_supervised_users || (is_win && electron_min_core))
++assert(enable_supervised_users || ((is_win || is_linux) && electron_min_core))
+ 
+ # //build/config/android/rules.gni imports //tools/grit/grit_rule.gni, which
+ # produces a conflict for the "grit" template so we have to only include one.
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 651da27bc196d015e8efb20c63c920a854d6cd09..dc203451e93304e3ef346630500030072a027466 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -17,7 +17,7 @@ import("//tools/metrics/generate_allowlist_from_histograms_file.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+ # Windows WebView3 imports common targets without Chrome account services.
+-assert(enable_supervised_users || (is_win && electron_min_core))
++assert(enable_supervised_users || ((is_win || is_linux) && electron_min_core))
+ assert(!is_fuchsia, "Fuchsia shouldn't use anything in //chrome")
+ 
+ generate_allowlist_from_histograms_file("webui_name_variants") {
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index 7f4324788d6ed3dab4485afccf65302cb6a913b5..f8787da5a9ea39d816103787437688350486324e 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -21,7 +21,7 @@ import("//tools/grit/grit_rule.gni")
+ import("//ui/webui/webui_features.gni")
+ 
+ # Windows WebView3 imports common targets without Chrome account services.
+-assert(enable_supervised_users || (is_win && electron_min_core))
++assert(enable_supervised_users || ((is_win || is_linux) && electron_min_core))
+ 
+ grit("resources") {
+   source = "resources/renderer_resources.grd"
+diff --git a/components/content_settings/core/browser/BUILD.gn b/components/content_settings/core/browser/BUILD.gn
+index 89eb6ab72e7dcfba01dc30dfd4fbfc230625d336..031330d67b5d887a0a3c59330dd9a3fcb0cd7260 100644
+--- a/components/content_settings/core/browser/BUILD.gn
++++ b/components/content_settings/core/browser/BUILD.gn
+@@ -6,7 +6,7 @@ import("//build/config/features.gni")
+ import("//content/public/common/features.gni")
+ 
+ static_library("browser") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/content_settings/core/common/BUILD.gn b/components/content_settings/core/common/BUILD.gn
+index 512d6219d2fbafac0d47930d824af3cea055a56c..b6ec41e5ea75f001717a827a5b0ec553b5ca9604 100644
+--- a/components/content_settings/core/common/BUILD.gn
++++ b/components/content_settings/core/common/BUILD.gn
+@@ -10,7 +10,7 @@ source_set("pref_names") {
+ }
+ 
+ static_library("common") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/download/internal/common/BUILD.gn b/components/download/internal/common/BUILD.gn
+index 0b41a80a8983c6655ca20b559b8f789f7cb7b721..1d61f2e4683c265528176836b9cf78a037be5e5b 100644
+--- a/components/download/internal/common/BUILD.gn
++++ b/components/download/internal/common/BUILD.gn
+@@ -12,7 +12,7 @@ if (is_android) {
+ }
+ 
+ source_set("internal") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/permissions/BUILD.gn b/components/permissions/BUILD.gn
+index 2ee3e94c7f17fc7118a593a9889e3d3841848f63..516362512fb8266146fbb22d5ba36d3ae31ca65f 100644
+--- a/components/permissions/BUILD.gn
++++ b/components/permissions/BUILD.gn
+@@ -27,7 +27,7 @@ source_set("permissions_common") {
+ }
+ 
+ source_set("permissions") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+@@ -150,6 +150,7 @@ source_set("permissions") {
+     "//base",
+     "//components/back_forward_cache",
+     "//components/content_settings/browser",
++    "//components/permissions/prediction_service:prediction_service_messages_proto",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/browser:cookie_settings",
+     "//components/favicon/core",
+diff --git a/components/policy/core/browser/BUILD.gn b/components/policy/core/browser/BUILD.gn
+index 4f0d8157767ff0bee814042c857ff0e21e2637c1..e3b134820641afa2386fd67fc85574a027bde49d 100644
+--- a/components/policy/core/browser/BUILD.gn
++++ b/components/policy/core/browser/BUILD.gn
+@@ -12,7 +12,7 @@ group("browser") {
+ 
+ source_set("internal") {
+   visibility = [ "//components/policy/*" ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/policy/core/common/BUILD.gn b/components/policy/core/common/BUILD.gn
+index 6fcb5f41ac03f7a8181b89a9b86b53fee929ce2a..7ac14ede16c01eab01f49d423daa9aadb6a4763f 100644
+--- a/components/policy/core/common/BUILD.gn
++++ b/components/policy/core/common/BUILD.gn
+@@ -72,7 +72,7 @@ source_set("internal") {
+     "//components/policy/*",
+     "//components/privacy_sandbox/*",
+   ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/prefs/BUILD.gn b/components/prefs/BUILD.gn
+index 5901cf59dd6028e06a33298efa15514fd71be36b..672cd4e664e5dcacf2aced5aaf2bacc1bb67b89c 100644
+--- a/components/prefs/BUILD.gn
++++ b/components/prefs/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//build/rust/crubit/assert_no_deps_on_rust_api_from_cpp.gni")
+ 
+ component("prefs") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/services/storage/BUILD.gn b/components/services/storage/BUILD.gn
+index 45daad4413b520ce55068484bf452494921697ff..30c401456872eaac51e74c1d9eb53acaf791efd0 100644
+--- a/components/services/storage/BUILD.gn
++++ b/components/services/storage/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//third_party/protobuf/proto_library.gni")
+ 
+ source_set("storage") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/components/webcrypto/BUILD.gn b/components/webcrypto/BUILD.gn
+index c85b5d9682ebae9bca2b7e4c8d13164f39b08eb1..1dda42349470b25ab54eda2f2d9f02a5a8284763 100644
+--- a/components/webcrypto/BUILD.gn
++++ b/components/webcrypto/BUILD.gn
+@@ -6,7 +6,7 @@ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//testing/test.gni")
+ 
+ static_library("webcrypto") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index df4b40ce1909105fa8f6e585410b6fb3c5b5dbcd..de6b8c5f6fc1afe001098d4d803b38f4147dd07b 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -115,7 +115,7 @@ declare_args() {
+ }
+ 
+ source_set("browser") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+@@ -3203,7 +3203,7 @@ source_set("browser") {
+   }
+ 
+   if (!enable_device_audio) {
+-    assert(is_win && !chrome_wide_echo_cancellation_supported)
++    assert((is_win || is_linux) && !chrome_wide_echo_cancellation_supported)
+     sources -= [
+       "audio/audio_service.cc",
+       "renderer_host/media/audio_service_listener.cc",
+@@ -3236,7 +3236,7 @@ source_set("browser") {
+   }
+ 
+   if (!content_internal_pages) {
+-    assert(is_win && !enable_vr)
++    assert((is_win || is_linux) && !enable_vr)
+     defines += [ "CONTENT_WITHOUT_INTERNAL_PAGES" ]
+     sources -= filter_include(sources, [
+                                "gpu/gpu_internals_ui.*",
+@@ -3261,7 +3261,7 @@ source_set("browser") {
+                                "webui/content_web_ui_configs.*",
+                                "webui/shared_resources_data_source.*",
+                              ])
+-    deps -= [
++    deps -= filter_include(deps, [
+       "//components/optimization_guide/public/mojom",
+       "//components/ukm/debug:util",
+       "//components/webauthn/core/browser",
+@@ -3282,7 +3282,7 @@ source_set("browser") {
+       "//content/browser/webrtc/resources",
+       "//mojo/public/js:resources",
+       "//ui/webui/resources",
+-    ]
++    ])
+   }
+ }
+ 
+diff --git a/content/browser/indexed_db/BUILD.gn b/content/browser/indexed_db/BUILD.gn
+index bd2b89c47f8cc429ee100ff66a554e30aa502447..125c23cf3dba15ac632d4efe9bfdbe2967b16009 100644
+--- a/content/browser/indexed_db/BUILD.gn
++++ b/content/browser/indexed_db/BUILD.gn
+@@ -7,7 +7,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ 
+ source_set("indexed_db") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/browser/renderer_host/render_frame_host_impl.h b/content/browser/renderer_host/render_frame_host_impl.h
+index f463f82fec9d5c71275387decded3dd6907a5997..33909a14083c216ef8fad02d453e9abb716e2a83 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -146,7 +146,6 @@
+ #include "third_party/blink/public/mojom/blob/blob_url_store.mojom-forward.h"
+ #include "third_party/blink/public/mojom/blob/file_backed_blob_factory.mojom-forward.h"
+ #include "third_party/blink/public/mojom/broadcastchannel/broadcast_channel.mojom.h"
+-#include "third_party/blink/public/mojom/buckets/bucket_manager_host.mojom.h"
+ #include "third_party/blink/public/mojom/cache_storage/cache_storage.mojom.h"
+ #include "third_party/blink/public/mojom/file_system_access/file_system_access_directory_handle.mojom.h"
+ #include "third_party/blink/public/mojom/file_system_access/file_system_access_error.mojom.h"
+diff --git a/content/child/BUILD.gn b/content/child/BUILD.gn
+index 15fa54c3babb9e129f033696d5f471b167a659a9..266fd8952f9c0f9873e7982a66ac323bd0a52063 100644
+--- a/content/child/BUILD.gn
++++ b/content/child/BUILD.gn
+@@ -16,7 +16,7 @@ if (is_component_build) {
+ }
+ 
+ target(link_target_type, "child") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/common/BUILD.gn b/content/common/BUILD.gn
+index f64eabc807899cde7d2db09a47f20472613c5f1e..6cc2aeb7a70ecc7a2c666e8492ab435cc3713d28 100644
+--- a/content/common/BUILD.gn
++++ b/content/common/BUILD.gn
+@@ -58,7 +58,7 @@ if (is_linux || is_chromeos) {
+ }
+ 
+ source_set("common") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/gpu/BUILD.gn b/content/gpu/BUILD.gn
+index 186f45fe71e02628ee219deb9c9f90f523f12a2e..20c1fc613bf794abe1b86e8424b44e619aad8163 100644
+--- a/content/gpu/BUILD.gn
++++ b/content/gpu/BUILD.gn
+@@ -25,7 +25,7 @@ if (is_component_build) {
+ }
+ 
+ target(link_target_type, "gpu_sources") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/gpu/gpu_main.cc b/content/gpu/gpu_main.cc
+index 60f0b2901220ef8b827498b92a8193b5be2677c2..c21216686258b36f18eb1856fdd2c4acb795d247 100644
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -141,6 +141,25 @@
+ #include "media/gpu/vaapi/vaapi_wrapper.h"
+ #endif
+ 
++
++#if BUILDFLAG(IS_LINUX)
++extern "C" void ElectronMinColdMemoryPackNow() __attribute__((weak));
++
++namespace {
++void ScheduleElectronMinGpuReclaim(int round) {
++  if (!ElectronMinColdMemoryPackNow)
++    return;
++  if (round > 0) {
++    ElectronMinColdMemoryPackNow();
++  }
++  const int delay_s = (round == 0) ? 18 : (round == 1 ? 24 : 45);
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(&ScheduleElectronMinGpuReclaim, round + 1),
++      base::Seconds(delay_s));
++}
++}  // namespace
++#endif
++
+ namespace content {
+ 
+ namespace {
+@@ -504,6 +523,9 @@ int GpuMain(MainFunctionParams parameters) {
+ 
+   {
+     TRACE_EVENT0("gpu", "Run Message Loop");
++#if BUILDFLAG(IS_LINUX)
++    ScheduleElectronMinGpuReclaim(0);
++#endif
+     run_loop.Run();
+   }
+ 
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index 39086dbaa013509803b76a6b283c4f0c444f487b..53b334fd82e45c2cabcf42dc984a068124979f87 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -27,7 +27,7 @@ group("browser") {
+ source_set("browser_sources") {
+   # External code should depend on via ":browser" above.
+   visibility = [ "//content/*" ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+index 74f63cd61b3149379969f278a8f67ead014814ee..888264d9405199e788a7633fa545b5b0aa75dea3 100644
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -21,7 +21,7 @@ if (is_component_build) {
+ }
+ 
+ target(link_target_type, "renderer") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/content/utility/BUILD.gn b/content/utility/BUILD.gn
+index 43ee1af7b90462a4c5e4d2e636524df5752e2102..2e852d04ceff7d561d6b2fb8519558002ed56c4c 100644
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -11,7 +11,7 @@ import("//printing/buildflags/buildflags.gni")
+ import("//services/screen_ai/buildflags/features.gni")
+ 
+ source_set("utility") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/gpu/min_webgl/BUILD.gn b/gpu/min_webgl/BUILD.gn
+index 0e6bbae7830344e6858ccdd8ed9a47785c7cafef..ec13a03af971460104bc3f055c71eeb1556dea13 100644
+--- a/gpu/min_webgl/BUILD.gn
++++ b/gpu/min_webgl/BUILD.gn
+@@ -1,5 +1,5 @@
+ # Copyright 2026 electron-min Authors.
+-# Optional external WebGL gatekeeper / stateless C-ABI DLL (min_webgl.dll).
++# Optional external WebGL gatekeeper / stateless C-ABI DLL/SO (min_webgl.dll / libmin_webgl.so).
+ # Safe under static CRT (/MT) + ThinLTO: zero base::/cppgc/gl:: TLS dependencies.
+ 
+ shared_library("min_webgl") {
+@@ -10,8 +10,8 @@ shared_library("min_webgl") {
+   ]
+   defines = [ "MIN_WEBGL_DLL_IMPLEMENTATION" ]
+   deps = []
+-  no_default_deps = true
+   if (is_win) {
++    no_default_deps = true
+     configs -= [ "//build/config/win:console" ]
+     cflags = [ "/guard:cf-" ]
+     ldflags = [
+@@ -21,5 +21,12 @@ shared_library("min_webgl") {
+       "/SUBSYSTEM:WINDOWS,6.0",
+       "/OSVERSION:6.0",
+     ]
++  } else if (is_linux) {
++    cflags = [
++      "-fPIC",
++      "-Oz",
++    ]
++    ldflags = [ "-Wl,--gc-sections" ]
++    libs = []
+   }
+ }
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+index f73e90c3380d4904c016a29df57a896ea41e4b20..7126475b8f0e5a0e57da493d42cd48c6eff20163 100644
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -26,7 +26,7 @@ config("platform_config") {
+ }
+ 
+ source_set("audio") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+index 4874d799fc893f98eec8c0464a83e9ed462dc491..d4b195848634e8b2c925068eda33b406ef5be6bc 100644
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -441,7 +441,7 @@ source_set("base") {
+ 
+     "//media:subcomponent_config",
+   ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/capture/BUILD.gn b/media/capture/BUILD.gn
+index f76d4f32bdad23d585c8f881bdc9e1ed083dbb67..8f5f3c5a74dd2895f994fe03bf0a92a16f4f0264 100644
+--- a/media/capture/BUILD.gn
++++ b/media/capture/BUILD.gn
+@@ -127,7 +127,7 @@ source_set("capture_device_specific") {
+ }
+ 
+ component("capture_lib") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/capture/video/linux/BUILD.gn b/media/capture/video/linux/BUILD.gn
+index 95b5766d0de4f2455eebe25e6a24629d64d35738..777abcaacf551839392e04650707f20b62224f43 100644
+--- a/media/capture/video/linux/BUILD.gn
++++ b/media/capture/video/linux/BUILD.gn
+@@ -31,12 +31,7 @@ source_set("linux") {
+   ]
+ 
+   if (rtc_use_pipewire) {
+-    sources += [
+-      "video_capture_device_factory_webrtc.cc",
+-      "video_capture_device_factory_webrtc.h",
+-      "video_capture_device_webrtc.cc",
+-      "video_capture_device_webrtc.h",
+-    ]
++    # Excluded in electron-min: WEBRTC_USE_PIPEWIRE is not enabled.
+   }
+ 
+   if (is_linux) {
+@@ -73,6 +68,7 @@ source_set("linux") {
+   ]
+ 
+   if (rtc_use_pipewire) {
++    include_dirs = [ "//third_party/webrtc" ]
+     # video_capture_device_factory_webrtc.h includes these.
+     public_deps += [ "//build/config/linux/dbus:buildflags" ]
+     if (use_dbus) {
+diff --git a/media/cdm/BUILD.gn b/media/cdm/BUILD.gn
+index 8cee85067e4915f4921f07b2dc41c3577e2a6d19..873d1540d7e44ff1c856436e1337837ef8373800 100644
+--- a/media/cdm/BUILD.gn
++++ b/media/cdm/BUILD.gn
+@@ -33,7 +33,7 @@ source_set("cdm_type_conversion") {
+ }
+ 
+ source_set("cdm") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/filters/BUILD.gn b/media/filters/BUILD.gn
+index f1de33828d7cae42a8d6ea7c6f81c623f0183b1f..1f52726a400bf81500e426df29f318c5870dc42c 100644
+--- a/media/filters/BUILD.gn
++++ b/media/filters/BUILD.gn
+@@ -48,7 +48,7 @@ if (media_use_symphonia_demuxer) {
+ }
+ 
+ source_set("filters") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/formats/BUILD.gn b/media/formats/BUILD.gn
+index 1e40a5430f397ebe531449083e2bee3bf0d39c5f..5cdbef7f49f4d808f2347fbc4bf3f96eb5a68b4b 100644
+--- a/media/formats/BUILD.gn
++++ b/media/formats/BUILD.gn
+@@ -30,7 +30,7 @@ rust_static_library("rust_unittests") {
+ }
+ 
+ source_set("formats") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/gpu/BUILD.gn b/media/gpu/BUILD.gn
+index f5835b7e264074d8f281275107c1382c127891fe..a6076d248e5fbc0b53ed60c33b52e922eaf65524 100644
+--- a/media/gpu/BUILD.gn
++++ b/media/gpu/BUILD.gn
+@@ -31,7 +31,7 @@ if (use_linux_video_acceleration) {
+ }
+ 
+ component("gpu") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/mojo/clients/BUILD.gn b/media/mojo/clients/BUILD.gn
+index c5aff4188d8ece338ab7bc5b8e1fe44e46d907e2..0ccdb8744794f579f37d024539953e674b2e9141 100644
+--- a/media/mojo/clients/BUILD.gn
++++ b/media/mojo/clients/BUILD.gn
+@@ -6,7 +6,7 @@ import("//media/media_options.gni")
+ 
+ # Implementations of media C++ interfaces using corresponding mojo services.
+ source_set("clients") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/mojo/common/BUILD.gn b/media/mojo/common/BUILD.gn
+index 584d0f39481257ed995aa3538dbfaa5c723f23d6..f54f513fa7e2d7220e9e7d1748d1b52caa23d95b 100644
+--- a/media/mojo/common/BUILD.gn
++++ b/media/mojo/common/BUILD.gn
+@@ -3,7 +3,7 @@
+ # found in the LICENSE file.
+ 
+ source_set("common") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/mojo/services/BUILD.gn b/media/mojo/services/BUILD.gn
+index f1168e486898d17cf87281f9ba9de9972260ab14..f81d59d3f9531c4f7af17126b134f8b3f79b0002 100644
+--- a/media/mojo/services/BUILD.gn
++++ b/media/mojo/services/BUILD.gn
+@@ -12,7 +12,7 @@ enable_playback_events_recorder =
+     enable_cast_receiver && (is_fuchsia || is_android)
+ 
+ component("services") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/muxers/BUILD.gn b/media/muxers/BUILD.gn
+index b8fa326ef4d1ce7f57b14389452a8f0aa25393f6..83327c73a43c4ce8e19cd1d535a61e7a4ea2c837 100644
+--- a/media/muxers/BUILD.gn
++++ b/media/muxers/BUILD.gn
+@@ -6,7 +6,7 @@ import("//media/media_options.gni")
+ import("//third_party/libgav1/options.gni")
+ 
+ source_set("muxers") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/parsers/BUILD.gn b/media/parsers/BUILD.gn
+index decb0666a0b3d8a9abe4bddc2532820dd2d43e9a..df7a24f67d739911f4a83d7e9fe40d2a945dd780 100644
+--- a/media/parsers/BUILD.gn
++++ b/media/parsers/BUILD.gn
+@@ -17,7 +17,7 @@ rust_static_library("safe_parsers") {
+ }
+ 
+ source_set("parsers") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/media/renderers/BUILD.gn b/media/renderers/BUILD.gn
+index cf820b1507b7d7899fb332fbf8959213bb37712f..b45438780bb1b7480ab1d7c8575f46a30c090e95 100644
+--- a/media/renderers/BUILD.gn
++++ b/media/renderers/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//media/media_options.gni")
+ 
+ source_set("renderers") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/mojo/public/tools/bindings/mojom.gni b/mojo/public/tools/bindings/mojom.gni
+index 7c4e6a84b9f76086fdbfc5377cf1d726a9e02659..6020839f19bb45b2e5b497c9b3450ee309cfddda 100644
+--- a/mojo/public/tools/bindings/mojom.gni
++++ b/mojo/public/tools/bindings/mojom.gni
+@@ -1053,7 +1053,7 @@ template("mojom") {
+     if (defined(invoker.testonly)) {
+       testonly = invoker.testonly
+     }
+-    if (is_win && !is_debug) {
++    if ((is_win || is_linux) && !is_debug) {
+       if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+         configs -= [ "//build/config/compiler:default_optimization" ]
+       }
+@@ -1670,7 +1670,7 @@ template("mojom") {
+         }
+         defines = export_defines
+         configs += extra_configs
+-        if (is_win && !is_debug) {
++        if ((is_win || is_linux) && !is_debug) {
+           if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+             configs -= [ "//build/config/compiler:default_optimization" ]
+           }
+diff --git a/net/dns/BUILD.gn b/net/dns/BUILD.gn
+index ab18920f08910519ffb9e337b16ddba7290749df..af7a8b77931b31a9d0592e41a73c50a51f29831c 100644
+--- a/net/dns/BUILD.gn
++++ b/net/dns/BUILD.gn
+@@ -9,7 +9,7 @@ import("//third_party/protobuf/proto_library.gni")
+ enable_built_in_dns = use_blink && !net_system_dns_only
+ 
+ source_set("dns") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+@@ -193,14 +193,16 @@ source_set("dns") {
+   }
+ 
+   if (net_system_dns_only) {
+-    assert(is_win && !enable_mdns)
++    assert((is_win || is_linux) && !enable_mdns)
+     sources -= [
+-      "address_sorter_win.cc",
+       "dns_http_attempt.cc",
+       "dns_tcp_attempt.cc",
+       "dns_transaction.cc",
+       "dns_udp_attempt.cc",
+     ]
++    if (is_win) {
++      sources -= [ "address_sorter_win.cc" ]
++    }
+   }
+ 
+   if (enable_built_in_dns) {
+diff --git a/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc b/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
+index bc543716991564d984342737f09b9c48bb1bdce1..669ef2f3b183c19460492196eb8f0261b1a951ed 100644
+--- a/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
++++ b/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
+@@ -252,6 +252,20 @@ ResultExpr EvaluateSyscallImpl(int fs_denied_errno,
+                     // defined in glibc 2.24.
+                     ,
+                     advice == MADV_FREE
++#endif
++#if defined(MADV_COLD)
++                    ,
++                    advice == MADV_COLD
++#else
++                    ,
++                    advice == 20
++#endif
++#if defined(MADV_PAGEOUT)
++                    ,
++                    advice == MADV_PAGEOUT
++#else
++                    ,
++                    advice == 21
+ #endif
+                     ),
+               Allow())
+diff --git a/services/audio/BUILD.gn b/services/audio/BUILD.gn
+index e0b583ef9dce1b066d61d73bd777d692a9358dc6..78373cc2ff3941f18dca576d1c22f7f2aac128bf 100644
+--- a/services/audio/BUILD.gn
++++ b/services/audio/BUILD.gn
+@@ -8,7 +8,7 @@ import("//media/media_options.gni")
+ import("//testing/test.gni")
+ 
+ source_set("audio") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/cert_verifier/BUILD.gn b/services/cert_verifier/BUILD.gn
+index a7c95e71fc8c1c4399fccf6c34bfce37b3f3cdb8..493c8e78f8b49ad1e05637faa6e0068d5f871899 100644
+--- a/services/cert_verifier/BUILD.gn
++++ b/services/cert_verifier/BUILD.gn
+@@ -6,7 +6,7 @@ import("//net/features.gni")
+ import("//services/network/public/cpp/features.gni")
+ 
+ source_set("lib") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/device/BUILD.gn b/services/device/BUILD.gn
+index 8d4d109cd0f4a0f47bfbd43869ea3ce1e737c3d0..a9ece27cc7de079fe9303f46284b1c7eaef9a883 100644
+--- a/services/device/BUILD.gn
++++ b/services/device/BUILD.gn
+@@ -26,7 +26,7 @@ buildflag_header("buildflags") {
+ }
+ 
+ source_set("lib") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/device/geolocation/BUILD.gn b/services/device/geolocation/BUILD.gn
+index 33343d3598ec093fa757eecce19da3bac9e238a7..ffeee060d9a9b2d73aa9380db4a5ee9f95acf96e 100644
+--- a/services/device/geolocation/BUILD.gn
++++ b/services/device/geolocation/BUILD.gn
+@@ -11,7 +11,7 @@ if (is_android) {
+ }
+ 
+ source_set("geolocation") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/device/usb/BUILD.gn b/services/device/usb/BUILD.gn
+index 7ecaf4764e87bedb33edac9bb5a6b72773484838..2e88859453bfa15f33c56943fc82c555e9ee7d5a 100644
+--- a/services/device/usb/BUILD.gn
++++ b/services/device/usb/BUILD.gn
+@@ -13,7 +13,7 @@ if (is_android) {
+ }
+ 
+ static_library("usb") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/media_session/BUILD.gn b/services/media_session/BUILD.gn
+index 52c2a9418becd435f7439d497d71ea4166080383..91abbc775910469753e9ba5388d8a09b6e82adb2 100644
+--- a/services/media_session/BUILD.gn
++++ b/services/media_session/BUILD.gn
+@@ -8,7 +8,7 @@ import("//testing/test.gni")
+ # browser process. So, only //content/browser should link to this target.
+ # Others modules should only need the public targets.
+ source_set("lib") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index c5ceb60f575f693d1572f244990e967a6d09a242..2b2528f8c5e3bf61aceafefd2a4ecb4523328ae1 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -10,7 +10,7 @@ import("//services/network/public/cpp/features.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ 
+ component("network_service") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
+index e8b9302e6460f3827342837bd4abdfdd691e6bd4..b6db849e518daf84365b1f6e565a06053a25c9d8 100644
+--- a/services/network/public/cpp/BUILD.gn
++++ b/services/network/public/cpp/BUILD.gn
+@@ -104,7 +104,7 @@ source_set("orb_sniffers") {
+ }
+ 
+ component("cpp") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/network/trust_tokens/BUILD.gn b/services/network/trust_tokens/BUILD.gn
+index e05dad39b643b890918827222974e732a32f8469..6b4ac0458edf660504d485491679de9edb4a9385 100644
+--- a/services/network/trust_tokens/BUILD.gn
++++ b/services/network/trust_tokens/BUILD.gn
+@@ -7,7 +7,7 @@ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//third_party/protobuf/proto_library.gni")
+ 
+ source_set("trust_tokens") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/tracing/public/cpp/BUILD.gn b/services/tracing/public/cpp/BUILD.gn
+index 0cfb2143a0997aac31e4e8c05ccb398996dc012e..56987cc43c7899e4c68639b6d3a8380b2b79d9a8 100644
+--- a/services/tracing/public/cpp/BUILD.gn
++++ b/services/tracing/public/cpp/BUILD.gn
+@@ -27,7 +27,7 @@ source_set("perfetto_interning_index") {
+ }
+ 
+ target("component", "cpp") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/services/video_capture/BUILD.gn b/services/video_capture/BUILD.gn
+index 84238999be103339580e4f8f4126d8e87afd629a..cc93081f263ca8b4c18c5919c8b69d57a14baf1f 100644
+--- a/services/video_capture/BUILD.gn
++++ b/services/video_capture/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//testing/test.gni")
+ 
+ source_set("lib") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/sql/BUILD.gn b/sql/BUILD.gn
+index e08a74e269a7f194587157241f98b02d912558f5..99928bcdfda1dcd0665d3e8a9f68bcbd7793d685 100644
+--- a/sql/BUILD.gn
++++ b/sql/BUILD.gn
+@@ -14,7 +14,7 @@ generate_allowlist_from_histograms_file("sql_name_variants") {
+ }
+ 
+ component("sql") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/storage/browser/BUILD.gn b/storage/browser/BUILD.gn
+index beb3b7600c651ff7f9a2b0406d236d34d7ae67cb..eb8aaf426ad9b224b76faef40fee88e44a18c8cc 100644
+--- a/storage/browser/BUILD.gn
++++ b/storage/browser/BUILD.gn
+@@ -5,7 +5,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//testing/test.gni")
+ 
+ component("browser") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/abseil-cpp/absl.gni b/third_party/abseil-cpp/absl.gni
+index 17128fe19e374b5bf143a256bd12c955a687790b..1d4c2e33856386bc6ca75adaf647ca246a65ef90 100644
+--- a/third_party/abseil-cpp/absl.gni
++++ b/third_party/abseil-cpp/absl.gni
+@@ -36,7 +36,7 @@ template("absl_source_set") {
+         "//third_party/abseil-cpp:absl_default_cflags_cc",
+         "//third_party/abseil-cpp:absl_define_config",
+       ]
+-      if (is_win && !is_debug) {
++      if ((is_win || is_linux) && !is_debug) {
+         if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+           configs -= [ "//build/config/compiler:default_optimization" ]
+         }
+diff --git a/third_party/blink/common/BUILD.gn b/third_party/blink/common/BUILD.gn
+index d28169d700f3b92d36292f17d35b9107e55d392b..ef334e2af448fb420e2b1d2ec85a28ca1bde5fef 100644
+--- a/third_party/blink/common/BUILD.gn
++++ b/third_party/blink/common/BUILD.gn
+@@ -91,7 +91,7 @@ config("blink_common_implementation") {
+ }
+ 
+ source_set("common") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/public/blink_resources.grd b/third_party/blink/public/blink_resources.grd
+index a2a29c29f739bb32b2a602ac5279da9f25d1c751..5729ef487b1bcdd0246a90701d215f3feb02e6d6 100644
+--- a/third_party/blink/public/blink_resources.grd
++++ b/third_party/blink/public/blink_resources.grd
+@@ -56,6 +56,7 @@
+       <include name="IDR_PERMISSION_ICON_LOCATION_SVG" file="../renderer/core/html/resources/images/permission_icon_location.svg" type="BINDATA" compress="brotli"/>
+       <include name="IDR_PERMISSION_ICON_LOCATION_PRECISE_SVG" file="../renderer/core/html/resources/images/permission_icon_location_precise.svg" type="BINDATA" compress="brotli"/>
+ 
++          <include name="IDR_UASTYLE_THEME_CHROMIUM_LINUX_CSS" file="../renderer/core/html/resources/linux.css" type="BINDATA" compress="brotli"/>
+     </includes>
+   </release>
+ </grit>
+diff --git a/third_party/blink/renderer/bindings/core/v8/BUILD.gn b/third_party/blink/renderer/bindings/core/v8/BUILD.gn
+index 68c72d42403112eaa4615dbd72759727de076866..71b40a6ba7f07ad32319a76fd3249af16f28a80f 100644
+--- a/third_party/blink/renderer/bindings/core/v8/BUILD.gn
++++ b/third_party/blink/renderer/bindings/core/v8/BUILD.gn
+@@ -9,7 +9,7 @@ import("//third_party/blink/renderer/platform/blink_fuzzer_test.gni")
+ visibility = [ "//third_party/blink/renderer/*" ]
+ 
+ blink_core_sources("v8") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/bindings/modules/v8/serialization/v8_script_value_serializer_for_modules.cc b/third_party/blink/renderer/bindings/modules/v8/serialization/v8_script_value_serializer_for_modules.cc
+index 48f1594d01962a81940e01135c40cd1749eb09fe..fa7d7748c8eaeacacc2858c9811cf9bd811c51bd 100644
+--- a/third_party/blink/renderer/bindings/modules/v8/serialization/v8_script_value_serializer_for_modules.cc
++++ b/third_party/blink/renderer/bindings/modules/v8/serialization/v8_script_value_serializer_for_modules.cc
+@@ -13,7 +13,6 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_dom_rect_read_only.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/serialization/web_crypto_sub_tags.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_crypto_key.h"
+-#include "third_party/blink/renderer/bindings/modules/v8/v8_point_2d.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/modules/crypto/crypto_key.h"
+ #include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
+diff --git a/third_party/blink/renderer/controller/BUILD.gn b/third_party/blink/renderer/controller/BUILD.gn
+index a0b9a29cae71719a5aee79842a81602e53805714..87512c1bee36c840890378dc690d8415d05267cf 100644
+--- a/third_party/blink/renderer/controller/BUILD.gn
++++ b/third_party/blink/renderer/controller/BUILD.gn
+@@ -19,7 +19,7 @@ visibility = [
+ ]
+ 
+ component("controller") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+index 795e0409088c85df8e1bad8193b5b94e2b633758..bf7cbc440756b5e53b45af5695bc31af2ce79296 100644
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -406,7 +406,7 @@ blink_core_sources("font_resource") {
+ # Define them in 'foo/build.gni' as blink_core_hot_sources_foo, and include it
+ # here.
+ blink_core_sources("core_cold") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:optimize_max" ]) != []) {
+       configs -= [ "//build/config/compiler:optimize_max" ]
+     }
+diff --git a/third_party/blink/renderer/core/exported/BUILD.gn b/third_party/blink/renderer/core/exported/BUILD.gn
+index 2c0cc77d252953926623a99a1b72c51f4fb7d618..15528cfda2d9b6fa033238aea076f947c26474b5 100644
+--- a/third_party/blink/renderer/core/exported/BUILD.gn
++++ b/third_party/blink/renderer/core/exported/BUILD.gn
+@@ -22,7 +22,7 @@ static_library("test_support") {
+ }
+ 
+ blink_core_sources("exported") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/core/html/resources/linux.css b/third_party/blink/renderer/core/html/resources/linux.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c1d03cdea749f1f09fca56bbb879dbc42cabde9
+--- /dev/null
++++ b/third_party/blink/renderer/core/html/resources/linux.css
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (C) 2009 Google Inc. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are
++ * met:
++ *
++ *     * Redistributions of source code must retain the above copyright
++ * notice, this list of conditions and the following disclaimer.
++ *     * Redistributions in binary form must reproduce the above
++ * copyright notice, this list of conditions and the following disclaimer
++ * in the documentation and/or other materials provided with the
++ * distribution.
++ *     * Neither the name of Google Inc. nor the names of its
++ * contributors may be used to endorse or promote products derived from
++ * this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/* These styles override other user-agent styles for Chromium on Linux. */
++
++/* This sheet is appended to html.css before parsing which means the selectors
++   below are in the default html namespace:
++
++   @namespace "http://www.w3.org/1999/xhtml"
++*/
++
++select:not(:-internal-list-box) {
++    /* Selects with popup menus look like buttons with a drop down triangle on Linux. */
++    background-color: ButtonFace;
++}
++
++input[type=range i] {
++    color: #9d968E;
++}
++
++select:not(:-internal-list-box):not([multiple]):not(:-internal-list-box):not([multiple]) {
++  background-color: -internal-auto-base(ButtonFace, transparent);
++}
++select:not(:-internal-list-box):not([multiple]):enabled:hover {
++  background-color: -internal-auto-base(ButtonFace, color-mix(currentColor 10%, transparent));
++}
++select:not(:-internal-list-box):not([multiple]):enabled:active {
++  background-color: -internal-auto-base(ButtonFace, color-mix(currentColor 20%, transparent));
++}
++
++@supports blink-feature(CustomizableSelectMultiplePopup) {
++  select:not(:-internal-list-box)[multiple]:not(:-internal-list-box)[multiple] {
++    background-color: -internal-auto-base(ButtonFace, transparent);
++  }
++  select:not(:-internal-list-box)[multiple]:enabled:hover {
++    background-color: -internal-auto-base(ButtonFace, color-mix(currentColor 10%, transparent));
++  }
++  select:not(:-internal-list-box)[multiple]:enabled:active {
++    background-color: -internal-auto-base(ButtonFace, color-mix(currentColor 20%, transparent));
++  }
++}
+diff --git a/third_party/blink/renderer/core/layout/build.gni b/third_party/blink/renderer/core/layout/build.gni
+index ce2b4eb10bdf6e7f56118506ee65f4aa6921c8a5..b6ec81cfe1bd4896ccbd8b321d620ccf0a01f380 100644
+--- a/third_party/blink/renderer/core/layout/build.gni
++++ b/third_party/blink/renderer/core/layout/build.gni
+@@ -657,6 +657,13 @@ if (is_win) {
+   blink_core_sources_layout += [ "layout_theme_font_provider_default.cc" ]
+ }
+ 
++if (is_linux || is_chromeos) {
++  blink_core_sources_layout += [
++    "layout_theme_linux.cc",
++    "layout_theme_linux.h",
++  ]
++}
++
+ blink_core_tests_layout = [
+   "absolute_utils_test.cc",
+   "anchor_evaluator_impl_test.cc",
+diff --git a/third_party/blink/renderer/core/layout/layout_theme_linux.cc b/third_party/blink/renderer/core/layout/layout_theme_linux.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa816fb5fcd42a0867bb3b81eb2105be9635f54
+--- /dev/null
++++ b/third_party/blink/renderer/core/layout/layout_theme_linux.cc
+@@ -0,0 +1,24 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/layout/layout_theme_linux.h"
++
++#include "base/no_destructor.h"
++#include "third_party/blink/public/resources/grit/blink_resources.h"
++#include "third_party/blink/renderer/core/html/forms/html_select_element.h"
++#include "third_party/blink/renderer/platform/data_resource_helper.h"
++
++namespace blink {
++
++scoped_refptr<LayoutTheme> LayoutThemeLinux::Create() {
++  return base::AdoptRef(new LayoutThemeLinux());
++}
++
++LayoutTheme& LayoutTheme::NativeTheme() {
++  static const base::NoDestructor<scoped_refptr<LayoutTheme>> layout_theme(
++      LayoutThemeLinux::Create());
++  return **layout_theme;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/layout/layout_theme_linux.h b/third_party/blink/renderer/core/layout/layout_theme_linux.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6e73e5a31ad54b32f759eb7730db0e855f5aa87
+--- /dev/null
++++ b/third_party/blink/renderer/core/layout/layout_theme_linux.h
+@@ -0,0 +1,19 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_THEME_LINUX_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_THEME_LINUX_H_
++
++#include "third_party/blink/renderer/core/layout/layout_theme_default.h"
++
++namespace blink {
++
++class LayoutThemeLinux final : public LayoutThemeDefault {
++ public:
++  static scoped_refptr<LayoutTheme> Create();
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_LAYOUT_LAYOUT_THEME_LINUX_H_
+diff --git a/third_party/blink/renderer/core/url_pattern/BUILD.gn b/third_party/blink/renderer/core/url_pattern/BUILD.gn
+index 038cab3d799a1f97c112a4b2e190e3dd7ef0dd2a..18ab8f3b78f3b78fce8655fc44d64fe6f8a1d844 100644
+--- a/third_party/blink/renderer/core/url_pattern/BUILD.gn
++++ b/third_party/blink/renderer/core/url_pattern/BUILD.gn
+@@ -6,7 +6,7 @@ import("//third_party/blink/renderer/core/core.gni")
+ import("//third_party/blink/renderer/platform/blink_fuzzer_test.gni")
+ 
+ blink_core_sources("url_pattern") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/modules/modules.gni b/third_party/blink/renderer/modules/modules.gni
+index b678b33c29655cb987a0fb72fb49731ac7bc176a..6989a7ca9a6e7a0f8229dd2ed367dbdbef963d52 100644
+--- a/third_party/blink/renderer/modules/modules.gni
++++ b/third_party/blink/renderer/modules/modules.gni
+@@ -41,7 +41,7 @@ template("blink_modules_sources") {
+ 
+     # Take everything else not handled above from the invoker.
+     forward_variables_from(invoker, "*", [ "deps" ])
+-    if (is_win && !is_debug && target_name != "canvas" &&
++    if ((is_win || is_linux) && !is_debug && target_name != "canvas" &&
+         target_name != "webgl" && target_name != "csspaint" &&
+         target_name != "webaudio") {
+       if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+diff --git a/third_party/blink/renderer/modules/webgl/min_webgl_loader.cc b/third_party/blink/renderer/modules/webgl/min_webgl_loader.cc
+index 1306ffbe8e949dd77be22f3220dbab9d6e273449..aa0d634161ee8e0b11702020035cb3492957839e 100644
+--- a/third_party/blink/renderer/modules/webgl/min_webgl_loader.cc
++++ b/third_party/blink/renderer/modules/webgl/min_webgl_loader.cc
+@@ -8,6 +8,11 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
++#elif BUILDFLAG(IS_POSIX)
++#include <dlfcn.h>
++#include <limits.h>
++#include <string.h>
++#include <unistd.h>
+ #endif
+ 
+ namespace blink {
+@@ -28,28 +33,79 @@ const MinWebGLVTable* LoadWebGLVTable() {
+ 
+   HMODULE mod = GetModuleHandleW(L"min_webgl.dll");
+   if (!mod) {
+-  wchar_t exe_path[MAX_PATH] = {};
+-  DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+-  if (len > 0 && len < MAX_PATH) {
+-    for (DWORD i = len; i > 0; --i) {
+-      if (exe_path[i - 1] == L'\\' || exe_path[i - 1] == L'/') {
+-        exe_path[i] = L'\0';
+-        break;
++    wchar_t exe_path[MAX_PATH] = {};
++    DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
++    if (len > 0 && len < MAX_PATH) {
++      for (DWORD i = len; i > 0; --i) {
++        if (exe_path[i - 1] == L'\' || exe_path[i - 1] == L'/') {
++          exe_path[i] = L'\0';
++          break;
++        }
++      }
++      wchar_t dll_path[MAX_PATH] = {};
++      size_t dir_len = wcslen(exe_path);
++      const wchar_t* dll_name = L"min_webgl.dll";
++      size_t name_len = wcslen(dll_name);
++      if (dir_len + name_len + 1 < MAX_PATH) {
++        wcscpy_s(dll_path, MAX_PATH, exe_path);
++        wcscat_s(dll_path, MAX_PATH, dll_name);
++        mod = LoadLibraryW(dll_path);
+       }
+     }
+-    wchar_t dll_path[MAX_PATH] = {};
+-    size_t dir_len = wcslen(exe_path);
+-    const wchar_t* dll_name = L"min_webgl.dll";
+-    size_t name_len = wcslen(dll_name);
+-    if (dir_len + name_len + 1 < MAX_PATH) {
+-      wcscpy_s(dll_path, MAX_PATH, exe_path);
+-      wcscat_s(dll_path, MAX_PATH, dll_name);
+-      mod = LoadLibraryW(dll_path);
++    if (!mod) {
++      mod = LoadLibraryW(L"min_webgl.dll");
+     }
+   }
+   if (!mod) {
+-    mod = LoadLibraryW(L"min_webgl.dll");
++    state.store(-1, std::memory_order_release);
++    return nullptr;
++  }
++
++  auto get_vtable = reinterpret_cast<MinWebGLGetVTableFn>(
++      GetProcAddress(mod, "MinWebGLGetVTable"));
++  const MinWebGLVTable* tbl = get_vtable ? get_vtable() : nullptr;
++  if (!tbl || tbl->abi_version != MIN_WEBGL_ABI_VERSION ||
++      tbl->struct_size < sizeof(MinWebGLVTable) || !tbl->is_available ||
++      !tbl->is_available()) {
++    state.store(-1, std::memory_order_release);
++    return nullptr;
++  }
++
++  vtable = tbl;
++  state.store(1, std::memory_order_release);
++  return vtable;
++}
++#elif BUILDFLAG(IS_POSIX)
++const MinWebGLVTable* LoadWebGLVTable() {
++  static std::atomic<int> state{0};  // 0=unknown, 1=loaded, -1=missing
++  static const MinWebGLVTable* vtable = nullptr;
++
++  int cur = state.load(std::memory_order_acquire);
++  if (cur != 0) {
++    return cur == 1 ? vtable : nullptr;
+   }
++
++  void* mod = nullptr;
++  char exe_path[PATH_MAX] = {};
++  ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
++  if (len > 0) {
++    exe_path[len] = '\0';
++    for (ssize_t i = len; i > 0; --i) {
++      if (exe_path[i - 1] == '/') {
++        exe_path[i - 1] = '\0';
++        break;
++      }
++    }
++    const char* so_name = "/libmin_webgl.so";
++    size_t dir_len = strlen(exe_path);
++    size_t name_len = strlen(so_name);
++    if (dir_len + name_len + 1 < sizeof(exe_path)) {
++      memcpy(exe_path + dir_len, so_name, name_len + 1);
++      mod = dlopen(exe_path, RTLD_NOW | RTLD_LOCAL);
++    }
++  }
++  if (!mod) {
++    mod = dlopen("libmin_webgl.so", RTLD_NOW | RTLD_LOCAL);
+   }
+   if (!mod) {
+     state.store(-1, std::memory_order_release);
+@@ -57,7 +113,7 @@ const MinWebGLVTable* LoadWebGLVTable() {
+   }
+ 
+   auto get_vtable = reinterpret_cast<MinWebGLGetVTableFn>(
+-      GetProcAddress(mod, "MinWebGLGetVTable"));
++      dlsym(mod, "MinWebGLGetVTable"));
+   const MinWebGLVTable* tbl = get_vtable ? get_vtable() : nullptr;
+   if (!tbl || tbl->abi_version != MIN_WEBGL_ABI_VERSION ||
+       tbl->struct_size < sizeof(MinWebGLVTable) || !tbl->is_available ||
+@@ -75,7 +131,7 @@ const MinWebGLVTable* LoadWebGLVTable() {
+ }  // namespace
+ 
+ bool IsMinWebGLDllAvailable() {
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_POSIX)
+   return LoadWebGLVTable() != nullptr;
+ #else
+   return true;
+@@ -83,7 +139,7 @@ bool IsMinWebGLDllAvailable() {
+ }
+ 
+ bool ValidateMinWebGLContextRequest(bool is_webgl2, int width, int height) {
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_POSIX)
+   const MinWebGLVTable* tbl = LoadWebGLVTable();
+   if (!tbl || !tbl->validate_context_request) {
+     return false;
+@@ -99,6 +155,5 @@ bool ValidateMinWebGLContextRequest(bool is_webgl2, int width, int height) {
+ #endif
+ }
+ 
+-
+ #pragma clang diagnostic pop
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/instrumentation/BUILD.gn b/third_party/blink/renderer/platform/instrumentation/BUILD.gn
+index 52f1e90d6ca4a786ca01e1e19e5a8af886f54f9f..8dc963cf4a94a167c107b83cde314a847b8ca5f3 100644
+--- a/third_party/blink/renderer/platform/instrumentation/BUILD.gn
++++ b/third_party/blink/renderer/platform/instrumentation/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//third_party/blink/renderer/platform/platform.gni")
+ 
+ blink_platform_sources("instrumentation") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/platform/loader/BUILD.gn b/third_party/blink/renderer/platform/loader/BUILD.gn
+index 74c38a375374a90c3daa1be98275c3124b256832..8d5fcb936a448661377e33f39e559b43208f89cd 100644
+--- a/third_party/blink/renderer/platform/loader/BUILD.gn
++++ b/third_party/blink/renderer/platform/loader/BUILD.gn
+@@ -225,7 +225,7 @@ blink_platform_sources("loader") {
+   ]
+   allow_circular_includes_from =
+       [ "//third_party/blink/renderer/platform/network:network" ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/platform/media/BUILD.gn b/third_party/blink/renderer/platform/media/BUILD.gn
+index 797fbc65a215d5c634a6df638c866d4a8f63acea..a3eab71eb643876598a72feecf12e8f3b984fa0f 100644
+--- a/third_party/blink/renderer/platform/media/BUILD.gn
++++ b/third_party/blink/renderer/platform/media/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//third_party/blink/renderer/platform/platform.gni")
+ 
+ blink_platform_sources("media") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/blink/renderer/platform/network/BUILD.gn b/third_party/blink/renderer/platform/network/BUILD.gn
+index f48385bd8bb82a78d9b014eab03163f9267c8d1b..098de813a9f3f2f5c34335ec028e3621bbb945e7 100644
+--- a/third_party/blink/renderer/platform/network/BUILD.gn
++++ b/third_party/blink/renderer/platform/network/BUILD.gn
+@@ -22,7 +22,7 @@ group("make_generated") {
+ }
+ 
+ blink_platform_sources("network") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/brotli/BUILD.gn b/third_party/brotli/BUILD.gn
+index 2bd207989d853bdbb5e081498da5bc54cab62b14..5db672fdf58b070854aa6430086c2428226a43de 100644
+--- a/third_party/brotli/BUILD.gn
++++ b/third_party/brotli/BUILD.gn
+@@ -228,7 +228,7 @@ static_library("enc") {
+ 
+   # Cold encoder uses /Os on Windows; hot decoder (:dec) stays on optimize_max.
+   configs -= [ "//build/config/compiler:default_optimization" ]
+-  if (is_win) {
++  if (is_win || is_linux) {
+     configs += [ "//build/config/compiler:optimize_size_win" ]
+   } else {
+     configs += [ "//build/config/compiler:optimize_max" ]
+diff --git a/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni b/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
+index f255c871c3a6e61a17968dc6e9ccef1c50643c68..f84f9a0b92110e5c13e6f710d0ff5847893b95b9 100644
+--- a/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
++++ b/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
+@@ -156,7 +156,7 @@ template("crashpad_loadable_module") {
+ 
+ template("crashpad_static_library") {
+   static_library(target_name) {
+-    if (is_win && !is_debug) {
++    if ((is_win || is_linux) && !is_debug) {
+       if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+         configs -= [ "//build/config/compiler:default_optimization" ]
+       }
+diff --git a/third_party/inspector_protocol/BUILD.gn b/third_party/inspector_protocol/BUILD.gn
+index 3e9a8aa84b06a4188a46bb188e05f8a37843ddcd..ae9d85525cdd752d44ef209b1379ac82a3c29fab 100644
+--- a/third_party/inspector_protocol/BUILD.gn
++++ b/third_party/inspector_protocol/BUILD.gn
+@@ -33,7 +33,7 @@ component("crdtp") {
+   # Disable max speed optimizations for size-sensitive platforms.
+   if (!is_debug && !is_fuchsia) {
+     configs -= [ "//build/config/compiler:default_optimization" ]
+-    if (is_win) {
++    if (is_win || is_linux) {
+       configs += [ "//build/config/compiler:optimize_size_win" ]
+     } else {
+       configs += [ "//build/config/compiler:optimize_max" ]
+diff --git a/third_party/leveldatabase/BUILD.gn b/third_party/leveldatabase/BUILD.gn
+index d66aeed04b4dd3d719da023c1d7c3d4ae60335f1..3fa39a0ef140ff89c2e3a321ae601b2cdf147467 100644
+--- a/third_party/leveldatabase/BUILD.gn
++++ b/third_party/leveldatabase/BUILD.gn
+@@ -115,7 +115,7 @@ config("leveldb_component_config") {
+ }
+ 
+ component("leveldatabase") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/libxml/BUILD.gn b/third_party/libxml/BUILD.gn
+index 9341be6c252acc4209e98b6a55af3ee8558ed8ba..2222f7e163e31cb3c4ab2a2673ac99dc07b3f5a6 100644
+--- a/third_party/libxml/BUILD.gn
++++ b/third_party/libxml/BUILD.gn
+@@ -137,7 +137,7 @@ static_library("libxml_utils") {
+ }
+ 
+ static_library("libxml") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/ots/BUILD.gn b/third_party/ots/BUILD.gn
+index d2a50c5612f7c6b1c8b3a7774b28c5e478c5c077..7b35288c3a84e6ac0a82b84be58c1d71054d0b02 100644
+--- a/third_party/ots/BUILD.gn
++++ b/third_party/ots/BUILD.gn
+@@ -9,7 +9,7 @@ config("ots_config") {
+ }
+ 
+ static_library("ots") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/re2/BUILD.gn b/third_party/re2/BUILD.gn
+index 267d0650246e8eee228d5d177bf36319c88562b8..bc63520d17e134f502d0a2e495469cbf4eabbc23 100644
+--- a/third_party/re2/BUILD.gn
++++ b/third_party/re2/BUILD.gn
+@@ -9,7 +9,7 @@ config("re2_config") {
+ }
+ 
+ static_library("re2") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/third_party/sqlite/BUILD.gn b/third_party/sqlite/BUILD.gn
+index 99698fbdbf431ab531fea95b52912c83892a35a2..b5be67897cf2acd18a0d88997804103d3adfcddf 100644
+--- a/third_party/sqlite/BUILD.gn
++++ b/third_party/sqlite/BUILD.gn
+@@ -184,7 +184,7 @@ config("sqlite_warnings") {
+ 
+ # Naming the library "sqlite3" can cause conflicts with the system library.
+ component("chromium_sqlite3") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/accessibility/BUILD.gn b/ui/accessibility/BUILD.gn
+index f34342179eb6fa910570922b70e9af59d6528536..22ed1016501e6902c859c2d7af5a861ff8348f79 100644
+--- a/ui/accessibility/BUILD.gn
++++ b/ui/accessibility/BUILD.gn
+@@ -46,7 +46,7 @@ mojom_component("ax_features_mojo") {
+ # platform/ directory) that relates to data structs (actions, nodes, trees, etc)
+ # and interfaces. No heavy weight logic yet.
+ component("ax_base") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+@@ -170,7 +170,7 @@ group("accessibility") {
+ }
+ 
+ component("accessibility_internal") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/accessibility/platform/BUILD.gn b/ui/accessibility/platform/BUILD.gn
+index 4b31b27b65e395dce31e2610883f9a91ea57c2c4..f375e05e9213fb2849e32c713e57d2954cf9ca20 100644
+--- a/ui/accessibility/platform/BUILD.gn
++++ b/ui/accessibility/platform/BUILD.gn
+@@ -27,7 +27,7 @@ if (is_android) {
+ }
+ 
+ component("platform") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/aura/BUILD.gn b/ui/aura/BUILD.gn
+index 43a2f6503278050b7c11e5c4356b2ccaf79f69ac..9ae4074d731dcd25e1d953fb7ca978537ac11334 100644
+--- a/ui/aura/BUILD.gn
++++ b/ui/aura/BUILD.gn
+@@ -6,7 +6,7 @@ import("//build/config/ui.gni")
+ import("//testing/test.gni")
+ 
+ component("aura") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
+index f14f9c8638420d6c31f3dbbaf997511cd49520ad..2f2d02f15487eee77c0f4d6f6b9ab8395a4d1f79 100644
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -115,7 +115,7 @@ source_set("webui_resource_path") {
+ }
+ 
+ component("base") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/color/BUILD.gn b/ui/color/BUILD.gn
+index 45732ca8b7fe967818a87c8b28428d8e47f3420b..ca56e3815ea781a8c5e5fa587b43d71d04ad64ea 100644
+--- a/ui/color/BUILD.gn
++++ b/ui/color/BUILD.gn
+@@ -62,7 +62,7 @@ component("color_provider_key") {
+ }
+ 
+ component("color") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/gl/BUILD.gn b/ui/gl/BUILD.gn
+index 5a509128b73afa383d51c5e495af77e4f684035d..45916a3f27ffb8123cc9481147f7be507270c2aa 100644
+--- a/ui/gl/BUILD.gn
++++ b/ui/gl/BUILD.gn
+@@ -191,7 +191,7 @@ component("gl") {
+     "//build/config/compiler:wglobal_constructors",
+     "//build/config:precompiled_headers",
+   ]
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/native_theme/BUILD.gn b/ui/native_theme/BUILD.gn
+index aef0c400118975dc3388944cb8f705722bbcf2ce..990a4d28b01fb05be2a666128ccd79d0c7566846 100644
+--- a/ui/native_theme/BUILD.gn
++++ b/ui/native_theme/BUILD.gn
+@@ -11,7 +11,7 @@ if (is_android) {
+ }
+ 
+ component("native_theme") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/shell_dialogs/BUILD.gn b/ui/shell_dialogs/BUILD.gn
+index df8a523676ba58648fa035b2ff0e5365e5af904c..ba2863123f378257ad1ff0538b97fbed64774536 100644
+--- a/ui/shell_dialogs/BUILD.gn
++++ b/ui/shell_dialogs/BUILD.gn
+@@ -17,7 +17,7 @@ if (is_ios) {
+ }
+ 
+ component("shell_dialogs") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
+index 84bb9890914fabea1f5404982416ff3d8aa9e049..c6d6268e0eefb8d73dc2e2fd1e82c1e09b601ecd 100644
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -105,7 +105,7 @@ buildflag_header("buildflags") {
+ }
+ 
+ component("views") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }
+diff --git a/ui/views/accessibility/view_ax_platform_node_delegate_auralinux.cc b/ui/views/accessibility/view_ax_platform_node_delegate_auralinux.cc
+index 418798c768c2f592577dd6122d748fb6204a389c..dd87c383192e767bc345e25c310b7c6cc8caaeef 100644
+--- a/ui/views/accessibility/view_ax_platform_node_delegate_auralinux.cc
++++ b/ui/views/accessibility/view_ax_platform_node_delegate_auralinux.cc
+@@ -263,8 +263,9 @@ void ViewAXPlatformNodeDelegateAuraLinux::OnViewHierarchyChanged(
+   if (view() != details.child || !details.is_add) {
+     return;
+   }
+-  static_cast<ui::AXPlatformNodeAuraLinux*>(ax_platform_node())
+-      ->OnParentChanged();
++  if (auto* node = static_cast<ui::AXPlatformNodeAuraLinux*>(ax_platform_node())) {
++    node->OnParentChanged();
++  }
+ }
+ 
+ }  // namespace views
+diff --git a/ui/wm/BUILD.gn b/ui/wm/BUILD.gn
+index a81f978177ad0864fbb3b1b8a364a0ded6a31f31..85ad659267242bee413e3214e80f2c297ccd51e4 100644
+--- a/ui/wm/BUILD.gn
++++ b/ui/wm/BUILD.gn
+@@ -9,7 +9,7 @@ import("//ui/base/ui_features.gni")
+ assert(use_aura)
+ 
+ component("wm") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+       configs -= [ "//build/config/compiler:default_optimization" ]
+     }

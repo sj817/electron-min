@@ -15,3 +15,12 @@
 # empty pak in non-branded (chromium) builds, so there is nothing to ship, and
 # Electron does not report metrics to Google servers.
 header:components/metrics/grit/metrics_server_urls.h
+
+# electron-min Linux x64: unreachable UKM / Lottie cursor / WebUI test resources
+header:components/grit/ukm_resources.h
+IDR_AURA_CURSOR_*_LOTTIE
+IDR_WEBUI_CSS_TEXT_DEFAULTS_CSS
+IDR_WEBUI_JS_LOAD_TIME_DATA_DEPRECATED_JS
+IDR_WEBUI_JS_TEST_LOADER_JS
+IDR_WEBUI_JS_TEST_LOADER_UTIL_JS
+IDR_WEBUI_TEST_LOADER_HTML

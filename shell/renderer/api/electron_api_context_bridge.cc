@@ -29,9 +29,13 @@
 #include "third_party/blink/public/web/web_blob.h"
 #include "third_party/blink/public/web/web_element.h"
 #include "third_party/blink/public/web/web_local_frame.h"
+#if !BUILDFLAG(IS_LINUX)
 #include "third_party/blink/renderer/bindings/modules/v8/v8_video_frame.h"  // nogncheck
+#endif
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"  // nogncheck
+#if !BUILDFLAG(IS_LINUX)
 #include "third_party/blink/renderer/modules/webcodecs/video_frame.h"  // nogncheck
+#endif
 
 namespace features {
 BASE_FEATURE(kContextBridgeMutability,

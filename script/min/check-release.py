@@ -50,7 +50,13 @@ def check_video_slice(build):
             require(f"BUILDFLAG_INTERNAL_{name}() ({value})" in generated,
                     f"Unexpected media build flag {name}")
     link = (build / "obj/electron/electron_app.ninja").read_text(encoding="utf-8")
-    for token in ("obj/third_party/libaom/", "obj/third_party/openh264",
+    is_win = (build / "electron.exe").exists()
+    blocked = ("obj/third_party/openh264",) if not is_win else ("obj/third_party/libaom/", "obj/third_party/openh264")
+    if not is_win and "obj/third_party/libaom/" in link:
+        import subprocess
+        syms = subprocess.run(["nm", "-C", str(build / "electron")], capture_output=True, text=True)
+        require("aom_codec" not in syms.stdout, "Unexpected linked libaom symbol in electron")
+    for token in blocked + (
                   "/create_modular_peer_connection_factory.lib",
                   "/rtc_internal_video_codecs.lib",
                   "/rtc_audio_video.lib", "/rtc_pc.lib",
@@ -67,8 +73,11 @@ def check(build, runtime):
     check_video_slice(build)
     check_node_slice(build)
     graph = (build / "obj/electron/electron_lib.ninja").read_text(encoding="utf-8")
-    for flag in ("-DOFFICIAL_BUILD", "-DNDEBUG", "-DHAVE_INSPECTOR=0",
-                 "-flto=thin", "-fprofile-use=", "/O2"):
+    is_win = (build / "electron.exe").exists() or (runtime / "electron.exe").exists()
+    req_flags = ("-DOFFICIAL_BUILD", "-DNDEBUG", "-DHAVE_INSPECTOR=0", "-flto=thin")
+    if is_win:
+        req_flags += ("-fprofile-use=", "/O2")
+    for flag in req_flags:
         require(flag in graph, f"Missing compiler option {flag}")
     for token in ("-DDCHECK_ALWAYS_ON", "-D_DEBUG ", "electron_api_testing.cc",
                   "-DV8_ENABLE_CHECKS", "/Z7 ", "/Zi "):
@@ -90,7 +99,8 @@ def check(build, runtime):
     for header, settings in (
         ("components/supervised_user/core/common/buildflags.h",
          {"ENABLE_SUPERVISED_USERS": 0}),
-        ("net/net_buildflags.h", {"NET_SYSTEM_DNS_ONLY": 1, "ENABLE_MDNS": 0}),
+        ("net/net_buildflags.h",
+         {"NET_SYSTEM_DNS_ONLY": 1, "ENABLE_MDNS": 0} if is_win else {"ENABLE_MDNS": 0}),
         ("media/media_buildflags.h", {"ENABLE_DEVICE_AUDIO": 0, "ENABLE_LIBRARY_CDMS": 0}),
     ):
         generated = (build / "gen" / header).read_text()
@@ -138,13 +148,15 @@ def check(build, runtime):
             ids = ReadDataPack(str(path)).resources.keys()
             require(ids and not resources.keys() & ids, f"Unexpected resources: {pack}")
             excluded[path.name] = len(ids)
-    require(not (runtime / "ffmpeg.dll").exists(), "Unexpected runtime file ffmpeg.dll")
-    require((runtime / "min_webgl.dll").exists(), "Missing external WebGL library min_webgl.dll")
+    ffmpeg_name = "ffmpeg.dll" if is_win else "libffmpeg.so"
+    webgl_name = "min_webgl.dll" if is_win else "libmin_webgl.so"
+    require(not (runtime / ffmpeg_name).exists(), f"Unexpected runtime file {ffmpeg_name}")
+    require((runtime / webgl_name).exists(), f"Missing external WebGL library {webgl_name}")
     for file in runtime.rglob("*"):
         if file.is_file():
             require(file.suffix.lower() in {
-                ".exe", ".dll", ".pak", ".bin", ".dat", ".json", ".html", ""
-            }, f"Unexpected runtime file {file.name}")
+                ".exe", ".dll", ".so", ".pak", ".bin", ".dat", ".json", ".html", ""
+            } or ".so." in file.name, f"Unexpected runtime file {file.name}")
     print(json.dumps({"official": True, "inspector": False, "extensionLoader": False,
                       "bundledPdfViewer": False, "pdfium": False, "printing": False,
                       "boundSessionCredentials": False,

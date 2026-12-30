@@ -2,6 +2,7 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+#include "shell/common/min_cold_memory.h"
 #include "shell/renderer/renderer_client_base.h"
 
 #include <memory>
@@ -71,7 +72,6 @@
 #if BUILDFLAG(IS_WIN)
 #include <shlobj.h>
 
-#include "shell/common/min_cold_memory.h"
 #include "shell/common/min_constant_strings.h"
 #endif
 
@@ -264,7 +264,7 @@ bool RendererClientBase::ShouldLoadPreload(
 void RendererClientBase::RenderThreadStarted() {
   auto* command_line = base::CommandLine::ForCurrentProcess();
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
   MaybeStartColdMemoryPacking();
 #endif
 

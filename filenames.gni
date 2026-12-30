@@ -20,6 +20,10 @@ filenames = {
   ]
 
   lib_sources_linux = [
+    "shell/common/cold_memory_posix.cc",
+    "shell/common/cold_memory_posix.h",
+    "shell/common/min_cold_memory.cc",
+    "shell/common/min_cold_memory.h",
     "shell/browser/browser_linux.cc",
     "shell/browser/lib/power_observer_linux.cc",
     "shell/browser/lib/power_observer_linux.h",

@@ -30,7 +30,9 @@
 #include "shell/common/gin_helper/error_thrower.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/node_util.h"
+#if !BUILDFLAG(IS_LINUX)
 #include "third_party/blink/renderer/modules/webcodecs/video_frame.h"  // nogncheck
+#endif
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"  // nogncheck
 #include "ui/compositor/compositor.h"
 
@@ -259,6 +261,7 @@ ImportedSharedTexture::CreateFrameReleaseCallback() {
 
 v8::Local<v8::Value> ImportedSharedTextureWrapper::CreateVideoFrame(
     v8::Isolate* isolate) {
+#if 0
   auto* current_script_state = blink::ScriptState::ForCurrentRealm(isolate);
   auto* current_execution_context =
       blink::ToExecutionContext(current_script_state);
@@ -275,6 +278,7 @@ v8::Local<v8::Value> ImportedSharedTextureWrapper::CreateVideoFrame(
   raw_frame->set_color_space(si->color_space());
 
   // electron-min v0.6.0: blink::VideoFrame removed with webcodecs module.
+#endif
   return v8::Undefined(isolate);
 }
 

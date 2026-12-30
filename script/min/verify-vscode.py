@@ -64,7 +64,7 @@ def stage_runtime(runtime_dir: Path, dst_dir: Path) -> Path:
     for root, _dirs, files in os.walk(runtime_dir):
         rel = Path(root).relative_to(runtime_dir)
         for fn in files:
-            out_name = TEST_EXE_NAME if (rel == Path(".") and fn.lower() == "electron.exe") else fn
+            out_name = TEST_EXE_NAME if (rel == Path(".") and fn.lower() in ("electron.exe", "electron")) else fn
             link_or_copy(Path(root) / fn, dst_dir / rel / out_name)
     exe = dst_dir / TEST_EXE_NAME
     if not exe.is_file():
@@ -75,6 +75,12 @@ def stage_runtime(runtime_dir: Path, dst_dir: Path) -> Path:
 def remove_junction(link_path: Path) -> None:
     if not (link_path.exists() or os.path.islink(link_path)):
         return
+    if os.name != "nt":
+        if os.path.islink(link_path):
+            link_path.unlink()
+        elif link_path.is_dir():
+            os.rmdir(link_path)
+        return
     res = subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if res.returncode != 0 and link_path.exists():
         os.rmdir(link_path)
@@ -83,6 +89,9 @@ def remove_junction(link_path: Path) -> None:
 def create_junction(link_path: Path, target_path: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     remove_junction(link_path)
+    if os.name != "nt":
+        os.symlink(target_path, link_path)
+        return
     res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
                          capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if res.returncode != 0 or not link_path.exists():
@@ -110,8 +119,49 @@ def safe_clean_tmp_dir(tmp_dir: Path, junctions: list[Path] | None = None) -> No
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _read_smaps_rollup_bytes(pid: int) -> tuple[int, int]:
+    rss = uss = 0
+    try:
+        for line in Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                kb = int(parts[1])
+                if parts[0] == "Rss:":
+                    rss = kb * 1024
+                elif parts[0] in ("Private_Clean:", "Private_Dirty:"):
+                    uss += kb * 1024
+    except OSError:
+        pass
+    return rss, uss
+
+
 def list_test_processes() -> list[dict[str, Any]]:
     _assert_safe_proc_name(TEST_EXE_NAME)
+    if os.name != "nt":
+        out: list[dict[str, Any]] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+                if comm != TEST_EXE_NAME and TEST_EXE_NAME not in cmd:
+                    continue
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                ppid = int(stat_txt.rsplit(")", 1)[1].split()[1])
+                rss, uss = _read_smaps_rollup_bytes(pid)
+                out.append({
+                    "ProcessId": pid,
+                    "ParentProcessId": ppid,
+                    "Name": comm,
+                    "CommandLine": cmd,
+                    "WorkingSetSize": rss,
+                    "PrivatePageCount": uss,
+                })
+            except OSError:
+                continue
+        return out
     ps = (
         f"Get-CimInstance Win32_Process -Filter \"Name = '{TEST_EXE_NAME}'\" | "
         "Select-Object ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize,PrivatePageCount | "
@@ -152,6 +202,20 @@ def list_descendant_pids(root_pid: int) -> list[int]:
 
 
 def terminate_pid_tree(root_pid: int | None) -> int:
+    if os.name != "nt":
+        import signal
+        if root_pid is not None:
+            try:
+                os.kill(root_pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for proc in list_test_processes():
+            try:
+                os.kill(int(proc["ProcessId"]), signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.5)
+        return len(list_test_processes())
     if root_pid is not None:
         for pid in reversed(list_descendant_pids(root_pid)):
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],

@@ -5,7 +5,7 @@ Pass extra label=path args to include e.g. v0.6.0-v39=D:/.../electron-min/runtim
 import argparse, json, os, shutil, subprocess, tempfile, time
 from pathlib import Path
 
-SEVEN_ZIP = r"C:\Program Files\7-Zip\7z.exe"
+SEVEN_ZIP = r"C:\Program Files-Zipz.exe" if os.name == "nt" else (shutil.which("7z") or "")
 OUT_JSON = Path("D:/Github/electron/dist/electron-min/fair_archive_baselines.json")
 EXCLUDE = {"default_app.asar", "v8_read_only_heap.bin"}
 DEFAULT_TARGETS = [

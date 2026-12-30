@@ -522,7 +522,7 @@ void BrowserProcessImpl::CreateOSCryptAsync() {
 #if BUILDFLAG(IS_LINUX)
   base::CommandLine* cmd_line = base::CommandLine::ForCurrentProcess();
   const auto password_store =
-      cmd_line->GetSwitchValueASCII(password_manager::kPasswordStore);
+      cmd_line->GetSwitchValueASCII("password-store");
   selected_linux_storage_backend_ = SelectLinuxStorageBackend(password_store);
 
   if (password_store != "basic" &&

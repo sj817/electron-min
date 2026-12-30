@@ -1,1 +1,2 @@
 perf_angle_omit_legacy_gles1_renderer_pipeline_in_electron-min.patch
+feat_linux_port_electron-min_build_size_flags_and_sandbox_pageout.patch

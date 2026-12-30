@@ -22,6 +22,14 @@
 
 #include <psapi.h>
 #undef GetProcessMemoryInfo
+#elif BUILDFLAG(IS_LINUX)
+#include <cstdio>
+#include <sstream>
+#include <string>
+
+#include "base/files/file_path.h"
+#include "base/files/file_util.h"
+#include "base/strings/string_number_conversions.h"
 #endif
 #include "shell/browser/browser.h"
 #include "shell/common/application_info.h"
@@ -271,6 +279,49 @@ void ElectronBindings::ResolveProcessMemoryInfo(
   dict.Set("residentSet", static_cast<uint32_t>(pmc.WorkingSetSize / 1024));
   dict.Set("private", static_cast<uint32_t>(pmc.PrivateUsage / 1024));
   dict.Set("shared", static_cast<uint32_t>(0));
+  promise.Resolve(dict);
+#elif BUILDFLAG(IS_LINUX)
+  const std::string path =
+      target_pid == base::GetCurrentProcId()
+          ? "/proc/self/smaps_rollup"
+          : "/proc/" + base::NumberToString(target_pid) + "/smaps_rollup";
+  std::string content;
+  if (!base::ReadFileToString(base::FilePath(path), &content)) {
+    promise.RejectWithErrorMessage("Failed to read smaps_rollup");
+    return;
+  }
+  uint64_t rss_kb = 0, private_clean_kb = 0, private_dirty_kb = 0, shared_kb = 0;
+  std::istringstream iss(content);
+  std::string line;
+  while (std::getline(iss, line)) {
+    auto parse_kb = [&](std::string_view prefix, uint64_t* out) {
+      if (!line.starts_with(prefix))
+        return false;
+      size_t pos = prefix.size();
+      while (pos < line.size() && (line[pos] == ' ' || line[pos] == '	'))
+        ++pos;
+      uint64_t val = 0;
+      bool any = false;
+      while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
+        val = val * 10 + static_cast<uint64_t>(line[pos] - '0');
+        any = true;
+        ++pos;
+      }
+      if (any)
+        *out = val;
+      return any;
+    };
+    uint64_t tmp = 0;
+    if (parse_kb("Rss:", &rss_kb)) {}
+    else if (parse_kb("Private_Clean:", &private_clean_kb)) {}
+    else if (parse_kb("Private_Dirty:", &private_dirty_kb)) {}
+    else if (parse_kb("Shared_Clean:", &tmp)) shared_kb += tmp;
+    else if (parse_kb("Shared_Dirty:", &tmp)) shared_kb += tmp;
+  }
+  auto dict = gin_helper::Dictionary::CreateEmpty(isolate);
+  dict.Set("residentSet", static_cast<uint32_t>(rss_kb));
+  dict.Set("private", static_cast<uint32_t>(private_clean_kb + private_dirty_kb));
+  dict.Set("shared", static_cast<uint32_t>(shared_kb));
   promise.Resolve(dict);
 #else
   promise.RejectWithErrorMessage("Memory Info is not supported");

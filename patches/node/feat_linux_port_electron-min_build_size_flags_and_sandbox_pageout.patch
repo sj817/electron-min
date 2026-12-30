@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:36:12 +0800
+Subject: feat(linux): port electron-min build, size flags, and sandbox pageout
+ to Linux
+
+
+diff --git a/src/crypto/crypto_context.cc b/src/crypto/crypto_context.cc
+index 0755c8b4d26df958c4b9053fdf9c0ec1016b2d14..c73ee3fbdf048b33eb18fc0697abae0f703eba87 100644
+--- a/src/crypto/crypto_context.cc
++++ b/src/crypto/crypto_context.cc
+@@ -886,12 +886,43 @@ void GetOpenSSLSystemCertificates(
+   }
+ }
+ 
++#if defined(__linux__) && defined(NODE_ELECTRON_MIN_RUNTIME)
++static bool ReadLinuxSystemCertificates(
++    std::vector<ncrypto::X509Pointer>* out) {
++  static const char* const kCaBundles[] = {
++      "/etc/ssl/certs/ca-certificates.crt",
++      "/etc/pki/tls/certs/ca-bundle.crt",
++      "/etc/ssl/cert.pem",
++  };
++  for (const char* path : kCaBundles) {
++    ncrypto::BIOPointer bio(BIO_new_file(path, "r"));
++    if (!bio) continue;
++    size_t loaded = 0;
++    while (true) {
++      ncrypto::X509Pointer x509(
++          PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
++      if (!x509) break;
++      out->emplace_back(std::move(x509));
++      ++loaded;
++    }
++    ERR_clear_error();
++    if (loaded > 0) return true;
++  }
++  return false;
++}
++#endif
++
+ static std::vector<ncrypto::X509Pointer> InitializeBundledRootCertificates() {
+   std::vector<ncrypto::X509Pointer> bundled_root_certs;
+ #if defined(_WIN32) && defined(NODE_ELECTRON_MIN_RUNTIME)
+   ReadWindowsCertificates(&bundled_root_certs);
+   return bundled_root_certs;
+ #else
++#if defined(__linux__) && defined(NODE_ELECTRON_MIN_RUNTIME)
++  if (ReadLinuxSystemCertificates(&bundled_root_certs)) {
++    return bundled_root_certs;
++  }
++#endif
+   size_t bundled_root_cert_count = arraysize(root_certs);
+   bundled_root_certs.reserve(bundled_root_cert_count);
+   for (size_t i = 0; i < bundled_root_cert_count; i++) {
+diff --git a/tools/generate_config_gypi.py b/tools/generate_config_gypi.py
+index d52640076b547a304a5ad7c3a149a4934146af22..9cff8291387468b4a44e6c88db37f0d1f84b0ea5 100755
+--- a/tools/generate_config_gypi.py
++++ b/tools/generate_config_gypi.py
+@@ -24,7 +24,7 @@ if sys.platform == 'win32':
+   GN = shutil.which('gn.bat') or shutil.which('gn') or os.path.abspath(
+       os.path.join(os.path.dirname(__file__), '..', '..', '..', 'buildtools', 'win', 'gn.exe'))
+ else:
+-  GN = 'gn'
++  GN = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'buildtools', 'linux64', 'gn'))
+ 
+ def bool_to_number(v):
+   return 1 if v else 0
+diff --git a/tools/js2c.cc b/tools/js2c.cc
+index fa02d340a768405fdc32a316dcd89bb3dcd7bcfe..a820321929b79530fb10c987f6d1cd84b77c07c1 100755
+--- a/tools/js2c.cc
++++ b/tools/js2c.cc
+@@ -462,13 +462,13 @@ constexpr std::string_view array_literal_end = "\n};\n\n";
+ //  ....
+ // };
+ //
+-// static constinit StaticExternalOneByteResource fs_resource(fs_raw, 1234);
++// static StaticExternalOneByteResource fs_resource(fs_raw, 1234);
+ //
+ // static const uint16_t internal_cli_table_raw[] = {
+ //  ....
+ // };
+ //
+-// static constinit StaticExternalTwoByteResource
++// static StaticExternalTwoByteResource
+ // internal_cli_table_resource(internal_cli_table_raw, 1234);
+ //
+ // If NODE_JS2C_USE_STRING_LITERALS is defined, the data is output as C++
+@@ -671,7 +671,7 @@ Fragment GetDefinitionImpl(const std::vector<char>& code,
+ 
+   int end_size = snprintf(result.data() + cur,
+                           result.size() - cur,
+-                          "[[clang::no_destroy]] static constinit %s "
++                          "[[clang::no_destroy]] static %s "
+                           "%s_resource(%s_raw, %zu);\n",
+                           resource_type,
+                           var.c_str(),
+diff --git a/unofficial.gni b/unofficial.gni
+index 9a5bd5edb01a9e1e78c1aa4e3265fcd3090c795c..442809dc1c73d58d0f82710d16287687abf8c953 100644
+--- a/unofficial.gni
++++ b/unofficial.gni
+@@ -17,7 +17,7 @@ template("node_gn_build") {
+ 
+   config("node_features") {
+     defines = []
+-    if (is_win && electron_min_core) {
++    if ((is_win || is_linux) && electron_min_core) {
+       defines += [
+         "NODE_ELECTRON_MIN_RUNTIME",
+         "DISABLE_SINGLE_EXECUTABLE_APPLICATION",
+@@ -626,7 +626,7 @@ template("node_gn_build") {
+                                       "js" ],
+                                     "list lines")
+ 
+-  if (is_win && electron_min_core) {
++  if ((is_win || is_linux) && electron_min_core) {
+     assert(!node_use_amaro && !node_enable_inspector)
+     # Filter before staging AND before js2c constructs its source map. Keep the
+     # TS support check and the public inspector error stubs used by applications.
+@@ -722,8 +722,13 @@ template("node_gn_build") {
+              node_deps_files +
+              get_target_outputs(":node_js2c_original_fs")
+     outputs = [ "$target_gen_dir/js2c_minified.stamp" ]
++    if (is_win) {
++      _node_exe = "//third_party/node/win/node.exe"
++    } else {
++      _node_exe = "//third_party/node/linux/node-linux-x64/bin/node"
++    }
+     args = [
+-      rebase_path("//third_party/node/win/node.exe", root_build_dir),
++      rebase_path(_node_exe, root_build_dir),
+       rebase_path("tools/minify_js2c_dir.cjs", root_build_dir),
+       rebase_path("$target_gen_dir/js2c_inputs", root_build_dir),
+       rebase_path("$target_gen_dir/js2c_minified", root_build_dir),

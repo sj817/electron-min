@@ -4,6 +4,77 @@
 
 #include "shell/common/min_cold_memory.h"
 
+#include "build/build_config.h"
+
+#if BUILDFLAG(IS_LINUX)
+
+#include <unistd.h>
+
+#include <string>
+#include <utility>
+
+#include "base/command_line.h"
+#include "base/files/file.h"
+#include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "content/public/common/content_switches.h"
+#include "shell/common/cold_memory_posix.h"
+
+namespace electron {
+
+const char kElectronMinPackColdMemorySwitch[] = "min-pack-cold-memory";
+const char kElectronMinPackSandboxedMemorySwitch[] =
+    "min-pack-sandboxed-memory";
+const char kElectronMinTraceColdMemorySwitch[] = "min-trace-cold-memory";
+
+namespace {
+
+bool g_is_initialized = false;
+
+void RunTickPosix(scoped_refptr<base::SequencedTaskRunner> task_runner) {
+  const uint32_t delay = cold_memory::Tick();
+  base::SequencedTaskRunner* const runner = task_runner.get();
+  runner->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&RunTickPosix, std::move(task_runner)),
+      base::Milliseconds(delay));
+}
+
+}  // namespace
+
+void MaybeInitializeColdMemoryPacking(const base::CommandLine& command_line) {
+  if (command_line.HasSwitch("no-min-pack-cold-memory"))
+    return;
+  const std::string process_type =
+      command_line.GetSwitchValueASCII(::switches::kProcessType);
+  if (process_type == "zygote")
+    return;
+  const bool is_browser_process = process_type.empty();
+  g_is_initialized = cold_memory::Initialize(is_browser_process);
+}
+
+void MaybeStartColdMemoryPacking() {
+  if (!g_is_initialized)
+    return;
+  scoped_refptr<base::SequencedTaskRunner> task_runner =
+      base::ThreadPool::CreateSequencedTaskRunner(
+          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN});
+  base::SequencedTaskRunner* const runner = task_runner.get();
+  runner->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&RunTickPosix, std::move(task_runner)),
+      base::Seconds(10));
+}
+
+}  // namespace electron
+
+#elif BUILDFLAG(IS_WIN)
+
 #include <windows.h>
 
 #include <algorithm>
@@ -245,3 +316,5 @@ void MaybeStartColdMemoryPacking() {
 }
 
 }  // namespace electron
+
+#endif  // BUILDFLAG(IS_WIN)

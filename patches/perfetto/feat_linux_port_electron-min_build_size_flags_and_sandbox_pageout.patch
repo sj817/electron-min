@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:36:13 +0800
+Subject: feat(linux): port electron-min build, size flags, and sandbox pageout
+ to Linux
+
+
+diff --git a/gn/perfetto_component.gni b/gn/perfetto_component.gni
+index 7327653606111d0ae3e2b0416f158a6fb1001af2..e8b386134efc506be79cbad87ea96dd52e24c8b5 100644
+--- a/gn/perfetto_component.gni
++++ b/gn/perfetto_component.gni
+@@ -39,7 +39,7 @@ if (is_perfetto_build_generator && !perfetto_build_with_android) {
+ template("perfetto_component") {
+   target(perfetto_component_type, target_name) {
+     forward_variables_from(invoker, "*")
+-    if (build_with_chromium && is_win && !is_debug) {
++    if (build_with_chromium && (is_win || is_linux) && !is_debug) {
+       if (filter_include(configs, [ "//build/config/compiler:default_optimization" ]) != []) {
+         configs -= [ "//build/config/compiler:default_optimization" ]
+       }

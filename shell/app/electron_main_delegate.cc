@@ -2,6 +2,14 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+#include "shell/common/min_cold_memory.h"
+#if defined(__linux__)
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include "shell/common/cold_memory_posix.h"
+#endif
+
 #include "shell/app/electron_main_delegate.h"
 
 #include <iostream>
@@ -76,7 +84,6 @@
 #include "base/win/win_util.h"
 #include "chrome/child/v8_crashpad_support_win.h"
 #include "shell/common/loop_wakeup_win.h"
-#include "shell/common/min_cold_memory.h"
 #include "shell/common/min_constant_strings.h"
 #endif
 
@@ -265,9 +272,10 @@ std::optional<int> ElectronMainDelegate::BasicStartupComplete() {
     ApplyElectronMinMemoryPreset(command_line);
 #endif
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
   MaybeInitializeColdMemoryPacking(*command_line);
-
+#endif
+#if BUILDFLAG(IS_WIN)
   // Both call WakeLoopsAfterResume().
   if (IsBrowserProcess() || IsRendererProcess())
     KeepLoopsFromDetectingWakeup();
@@ -337,8 +345,8 @@ void ElectronMainDelegate::PreSandboxStartup() {
 #if BUILDFLAG(IS_WIN)
   if (process_type.empty() || process_type == ::switches::kRendererProcess)
     SetUpElectronMinConstantStrings(process_type);
-#endif
   SetUpElectronMinConstantWasm();
+#endif
 #endif
 
 #if !BUILDFLAG(IS_WIN)
@@ -429,6 +437,28 @@ void ElectronMainDelegate::SandboxInitialized(InvokedIn invoked_in) {
       *base::CommandLine::ForCurrentProcess(),
       /* is_preinit = */
       std::holds_alternative<InvokedInBrowserProcess>(invoked_in));
+#elif BUILDFLAG(IS_LINUX)
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  if (!cmd->HasSwitch("no-min-pack-cold-memory")) {
+    const std::string process_type =
+        cmd->GetSwitchValueASCII(::switches::kProcessType);
+    if (process_type == "gpu-process" || process_type == "utility") {
+      static std::atomic<bool> started{false};
+      if (!started.exchange(true, std::memory_order_relaxed)) {
+        cold_memory::Initialize(/*is_browser_process=*/false);
+        std::thread([]() {
+          std::this_thread::sleep_for(std::chrono::seconds(18));
+          cold_memory::Pack();
+          std::this_thread::sleep_for(std::chrono::seconds(24));
+          cold_memory::Pack();
+          for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(45));
+            cold_memory::Pack();
+          }
+        }).detach();
+      }
+    }
+  }
 #endif
 }
 

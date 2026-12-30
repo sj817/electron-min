@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Lossless ICU LE Data (0xDA 0x27, FormatVersion 2 TOC + 16-byte align) slimmer."""
-import argparse, os, re, struct, subprocess, tempfile
+"""Deterministic ICU LE Data (0xDA 0x27, FormatVersion 2 TOC + 16-byte align) slimmer."""
+import argparse, os, shutil, struct, subprocess, tempfile
 from pathlib import Path
 
 CORE = {"root","pool","supplementalData","res_index","en","en_US","en_US_POSIX",
         "zh","zh_CN","zh_Hans","zh_Hans_CN","zh_Hant","zh_Hant_TW","zh_TW"}
-KEEP_EXT = {".cnv",".nrm",".icu",".dict"}
+COLL_EXTRA = {"zh_HK","zh_MO","zh_SG","zh_Hans_SG","zh_Hant_HK","zh_Hant_MO"}
+KEEP_CNV = {"gb18030","windows-936-2000","big5-html","windows-1252-html"}
 ROOT_SYS = {"zoneinfo64.res","metaZones.res","supplementalData.res","plurals.res",
     "root.res","pool.res","langInfo.res","metadata.res","numberingSystems.res",
     "windowsZones.res","timezoneTypes.res","keyTypeData.res","ordinals.res",
-    "pluralRanges.res","res_index.res"}
-ASCII_RE = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,31}")
-SEVEN_ZIP = r"C:\Program Files\7-Zip\7z.exe"
+    "pluralRanges.res","res_index.res","cnvalias.icu","uemoji.icu","ulayout.icu",
+    "nfkc.nrm","nfkc_cf.nrm","uts46.nrm"}
+BRKITR_KEEP = {"char.brk","cjdict.dict","ja.res","jaml.res","ko.res",
+    "line.brk","line_loose.brk","line_loose_cj.brk","line_normal.brk",
+    "line_normal_cj.brk","res_index.res","root.res","sent.brk","sent_el.brk",
+    "word.brk","zh.res","zh_Hant.res"}
+LOCALE_DIRS = {"curr","lang","region","unit","zone"}
+SEVEN_ZIP = r"C:\Program Files\7-Zip\7z.exe" if os.name == "nt" else (shutil.which("7z") or "")
 
 def parse_dat(data):
     hdr_sz, m1, m2 = struct.unpack_from("<HBB", data, 0)
@@ -33,26 +39,17 @@ def keep_init(rel):
     parts = rel.split("/")
     fn = parts[-1]
     stem, ext = os.path.splitext(fn)
-    if ext in KEEP_EXT: return True
-    if len(parts) >= 2 and parts[0] == "coll": return True
     if len(parts) == 1:
-        return fn in ROOT_SYS or stem in CORE or ext != ".res"
-    if parts[0] == "brkitr": return True
-    return (stem in CORE) if ext == ".res" else True
-
-def alias_targets(blob, rel, all_rel):
-    if not rel.endswith(".res"): return set()
-    if os.path.basename(rel) in {"res_index.res", "supplementalData.res", "pool.res", "root.res"}: return set()
-    if not (b"%%ALIAS" in blob or b"%%Parent" in blob or b"alias" in blob.lower()): return set()
-    tp = (rel.split("/")[0] + "/") if "/" in rel else ""
-    out = set()
-    for m in ASCII_RE.finditer(blob):
-        c = f"{tp}{m.group(0).decode('ascii')}.res"
-        if c in all_rel: out.add(c)
-    for tok in re.findall(r"[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,4}){0,2}", blob.decode("utf-16-le", "ignore")):
-        c = f"{tp}{tok}.res"
-        if c in all_rel: out.add(c)
-    return out
+        if ext == ".cnv": return stem.lower() in KEEP_CNV
+        return fn in ROOT_SYS or stem in CORE
+    top = parts[0]
+    if top == "coll":
+        return fn == "ucadata.icu" or stem in CORE or stem in COLL_EXTRA
+    if top == "brkitr":
+        return fn in BRKITR_KEEP
+    if top in LOCALE_DIRS:
+        return ext == ".res" and stem in CORE
+    return False
 
 def pack_dat(header, kept, toc_names):
     names = [n for n in toc_names if n in kept]
@@ -79,25 +76,23 @@ def pack_dat(header, kept, toc_names):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src", type=Path); ap.add_argument("dst", type=Path)
+    ap.add_argument("--cjdict", type=Path, default=None, help="optional pre-slimmed brkitr/cjdict.dict")
     a = ap.parse_args()
     raw = a.src.read_bytes()
     hdr, blobs, pfx, toc_names = parse_dat(raw)
     all_rel = {k[len(pfx):] for k in blobs}
     kept = {r for r in all_rel if keep_init(r)}
-    q, extra = list(kept), set()
-    while q:
-        cur = q.pop()
-        for t in alias_targets(blobs[pfx + cur], cur, all_rel):
-            if t not in kept: kept.add(t); extra.add(t); q.append(t)
+    selected = {pfx + r: blobs[pfx + r] for r in kept}
+    if a.cjdict and (pfx + "brkitr/cjdict.dict") in selected:
+        selected[pfx + "brkitr/cjdict.dict"] = a.cjdict.read_bytes()
     rem = sorted(all_rel - kept)
-    out = pack_dat(hdr, {pfx + r: blobs[pfx + r] for r in kept}, toc_names)
+    out = pack_dat(hdr, selected, toc_names)
     a.dst.parent.mkdir(parents=True, exist_ok=True); a.dst.write_bytes(out)
     print(f"IN : {len(raw):,d} B ({len(blobs)} entries)")
     print(f"OUT: {len(out):,d} B ({len(kept)} entries)")
     print(f"SAVED: {len(raw)-len(out):,d} B ({100*(len(raw)-len(out))/len(raw):.2f}%)")
-    print(f"ALIAS_KEPT ({len(extra)}): {sorted(extra)}")
     print(f"REMOVED ({len(rem)} entries, {sum(len(blobs[pfx+r]) for r in rem):,d} B payload)")
-    if os.path.exists(SEVEN_ZIP):
+    if SEVEN_ZIP and os.path.exists(SEVEN_ZIP):
         for label, fp in [("IN ", a.src), ("OUT", a.dst)]:
             with tempfile.TemporaryDirectory() as td:
                 zp, sp = Path(td)/"a.zip", Path(td)/"a.7z"

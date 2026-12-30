@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:36:13 +0800
+Subject: feat(linux): port electron-min build, size flags, and sandbox pageout
+ to Linux
+
+
+diff --git a/BUILD.gn b/BUILD.gn
+index aa8211d73eb3499812f5433ec7a70a7fdf4494ec..764ac728f1014e384dfd87c62fdb004cf1b0c52a 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -829,7 +829,7 @@ angle_source_set("angle_translator_headers") {
+ }
+ 
+ angle_static_library("translator") {
+-  if (is_win && !is_debug) {
++  if ((is_win || is_linux) && !is_debug) {
+     suppressed_configs += [ "//build/config/compiler:optimize_max" ]
+     configs += [ "//build/config/compiler:optimize_size_win" ]
+   }

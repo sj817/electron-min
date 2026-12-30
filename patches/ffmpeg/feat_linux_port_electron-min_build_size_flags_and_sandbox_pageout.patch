@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Lain." <74231782+sj817@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:36:13 +0800
+Subject: feat(linux): port electron-min build, size flags, and sandbox pageout
+ to Linux
+
+
+diff --git a/BUILD.gn b/BUILD.gn
+index ed3e6ea630baadeafe65490b80e71b09da56e780..f26985b04171e2afcc61e7e6eebfb66868492ac1 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -302,7 +302,7 @@ target(link_target_type, "ffmpeg_internal") {
+   # that are under "if (0)" style sections.  Which lead to link time errors
+   # when for example it tries to link an ARM symbol on X86.
+   configs -= [ "//build/config/compiler:default_optimization" ]
+-  if (is_win) {
++  if (is_win || is_linux) {
+     configs += [ "//build/config/compiler:optimize_size_win" ]
+   } else {
+     configs += [ "//build/config/compiler:optimize_max" ]

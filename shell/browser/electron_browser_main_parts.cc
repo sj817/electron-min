@@ -2,6 +2,7 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+#include "shell/common/min_cold_memory.h"
 #include "shell/browser/electron_browser_main_parts.h"
 
 #include <memory>
@@ -112,7 +113,6 @@
 #include "chrome/browser/win/chrome_select_file_dialog_factory.h"
 #include "components/os_crypt/async/browser/os_crypt_win.h"
 #include "shell/common/loop_wakeup_win.h"
-#include "shell/common/min_cold_memory.h"
 #include "shell/common/min_constant_strings.h"
 #include "ui/base/l10n/l10n_util_win.h"
 #include "ui/gfx/system_fonts_win.h"
@@ -175,10 +175,12 @@ ui::ColorTransform CaptionButtonForeground(ui::ColorTransform background) {
 void AddCaptionButtonColorMixer(ui::ColorProvider* provider,
                                 const ui::ColorProviderKey& key) {
   ui::ColorMixer& mixer = provider->AddMixer();
+#if BUILDFLAG(IS_WIN)
   mixer[kColorCaptionButtonForegroundActive] =
       CaptionButtonForeground(ui::kColorFrameActive);
   mixer[kColorCaptionButtonForegroundInactive] =
       CaptionButtonForeground(ui::kColorFrameInactive);
+#endif
 }
 #endif  // BUILDFLAG(ELECTRON_MIN_CORE)
 
@@ -558,7 +560,7 @@ int ElectronBrowserMainParts::PostCreateThreads() {
   for (const auto& plugin : plugins)
     plugin_service->RegisterInternalPlugin(plugin);
 #endif
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
   MaybeStartColdMemoryPacking();
 #endif
   return 0;

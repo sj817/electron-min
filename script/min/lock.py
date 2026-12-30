@@ -1,34 +1,35 @@
-"""Run a command while holding a named machine-wide lock.
+"""Run a command while holding a named machine-wide lock (Windows & POSIX).
 
   python lock.py measure -- node script/min/masscode/editor-mem.mjs ...
   python lock.py build -- <siso command>
   python lock.py light -- <check that does not measure time>
-
-`measure` serialises anything that launches apps or needs a quiet machine;
-`build` serialises use of dist/cr161/src/out. Both take the shared `cpu` lock,
-so a build never runs during a measurement. `light` takes only one of three locks of its own
-and may run next to a build: for checks of correctness and captures of memory,
-but not for anything that measures time. Waits as long as needed; the OS
-releases the lock if the process dies.
 """
-import msvcrt
 import os
 import subprocess
 import sys
 import time
+
+if os.name == 'nt':
+  import msvcrt
+else:
+  import fcntl
 
 DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../dist/electron-min'))
 
 
 def acquire(*names):
   """Waits until one of these locks is free."""
+  os.makedirs(DIR, exist_ok=True)
   files = [open(os.path.join(DIR, f'.lock-{name}'), 'a+') for name in names]
   waited = False
   while True:
     for f in files:
       try:
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        if os.name == 'nt':
+          f.seek(0)
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+          fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
       except OSError:
         pass

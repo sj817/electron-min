@@ -2,6 +2,7 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+#include "shell/common/min_cold_memory.h"
 #include "shell/utility/electron_content_utility_client.h"
 
 #include <utility>
@@ -23,7 +24,6 @@
 #include "chrome/services/util_win/public/mojom/util_win.mojom.h"
 #include "chrome/services/util_win/util_read_icon.h"
 #include "chrome/services/util_win/util_win_impl.h"
-#include "shell/common/min_cold_memory.h"
 #endif  // BUILDFLAG(IS_WIN)
 
 #if !BUILDFLAG(ELECTRON_MIN_CORE)
@@ -140,8 +140,10 @@ void ElectronContentUtilityClient::ExposeInterfacesToBrowser(
 
 void ElectronContentUtilityClient::RegisterMainThreadServices(
     mojo::ServiceFactory& services) {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
   MaybeStartColdMemoryPacking();
+#endif
+#if BUILDFLAG(IS_WIN)
   services.Add(RunWindowsIconReader);
   services.Add(RunWindowsUtility);
 #endif

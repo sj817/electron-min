@@ -704,7 +704,6 @@ source_set("electron_lib") {
     "//gin",
     "//gpu/ipc/client",
     "//media/capture/mojom:video_capture",
-    "//media/cdm:cdm_paths",
     "//media/mojo/mojom",
     "//media/mojo/mojom:web_speech_recognition",
     "//net:extras",
@@ -870,9 +869,9 @@ source_set("electron_lib") {
       "shell/browser/file_system_access/file_system_access_web_contents_helper.cc",
       "shell/browser/file_system_access/file_system_access_web_contents_helper.h",
     ]
-    assert(is_win && !enable_electron_devtools && !enable_electron_extensions &&
-           !enable_pdf_viewer && !enable_printing && !enable_plugins &&
-           !is_min_electron_build)
+    assert((is_win || is_linux) && !enable_electron_devtools &&
+           !enable_electron_extensions && !enable_pdf_viewer &&
+           !enable_printing && !enable_plugins && !is_min_electron_build)
     sources -= filter_include(sources, [
                                "shell/browser/electron_web_ui_controller_factory.*",
                                "shell/browser/electron_speech_recognition_manager_delegate.*",
@@ -1969,7 +1968,7 @@ if (is_mac) {
     }
   }
 
-  if (electron_min_core && current_cpu == "x64") {
+  if (is_win && electron_min_core && current_cpu == "x64") {
     action("electron_min_kernelbase") {
       _linker = "//third_party/llvm-build/Release+Asserts/bin/lld-link.exe"
       _definitions = "build/min/kernelbase.def"
@@ -1986,12 +1985,14 @@ if (is_mac) {
     }
   }
 
-  config("electron_min_fixed_address") {
-    # Addresses of the executable are in v8_read_only_heap.bin.
-    ldflags = [
-      "/DYNAMICBASE:NO",
-      "/HIGHENTROPYVA:NO",
-    ]
+  if (is_win) {
+    config("electron_min_fixed_address") {
+      # Addresses of the executable are in v8_read_only_heap.bin.
+      ldflags = [
+        "/DYNAMICBASE:NO",
+        "/HIGHENTROPYVA:NO",
+      ]
+    }
   }
 
   executable("electron_app") {
@@ -2167,9 +2168,16 @@ if (is_mac) {
         configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
       }
 
-      if (is_linux) {
-        deps += [ "//sandbox/linux:chrome_sandbox" ]
+      if (electron_min_core) {
+        ldflags += [
+          "-Wl,--gc-sections",
+          "-Wl,--icf=all",
+          "-Wl,-O2",
+          "-Wl,--as-needed",
+        ]
       }
+
+      deps += [ "//sandbox/linux:chrome_sandbox" ]
     }
   }
 
@@ -2309,41 +2317,52 @@ if (generate_chromium_licenses) {
     ]
   }
 
-  copy("chromium_licenses") {
-    deps = [ ":chromium_licenses_metadata_check" ]
-    sources = [ "//components/resources/sample_credits.html" ]
-    outputs = [ "$root_build_dir/LICENSES.chromium.html" ]
+  if (current_toolchain == default_toolchain) {
+    copy("chromium_licenses") {
+      deps = [ ":chromium_licenses_metadata_check" ]
+      sources = [ "//components/resources/sample_credits.html" ]
+      outputs = [ "$root_build_dir/LICENSES.chromium.html" ]
+    }
   }
 }
 
 group("licenses") {
   data_deps = [
-    ":chromium_licenses",
-    ":electron_license",
+    ":chromium_licenses($default_toolchain)",
+    ":electron_license($default_toolchain)",
   ]
 }
 
+if (current_toolchain == default_toolchain) {
 dist_zip("electron_dist_zip") {
   data_deps = [
     ":electron_app",
     ":electron_version_file",
     ":licenses",
   ]
-  if (is_win && electron_min_core) {
+  if ((is_win || is_linux) && electron_min_core) {
     data_deps += [ "//gpu/min_webgl:min_webgl" ]
   }
   if (is_linux) {
-    if (is_official_build) {
+    if (is_official_build && current_toolchain == default_toolchain) {
       data_deps += [
         ":strip_chrome_crashpad_handler",
         ":strip_chrome_sandbox",
         ":strip_electron_binary",
-        ":strip_libffmpeg_shlib",
-        ":strip_libvk_swiftshader_shlib",
       ]
+      if (is_component_ffmpeg) {
+        data_deps += [ ":strip_libffmpeg_shlib" ]
+      }
+      if (!electron_min_core) {
+        data_deps += [ ":strip_libvk_swiftshader_shlib" ]
+      }
     }
 
-    data_deps += [ "//sandbox/linux:chrome_sandbox" ]
+    data_deps += [
+      "//sandbox/linux:chrome_sandbox",
+      "//third_party/angle:libEGL",
+      "//third_party/angle:libGLESv2",
+    ]
   }
   deps = data_deps
   if (is_win && electron_min_core && electron_use_resource_allowlist) {
@@ -2352,6 +2371,7 @@ dist_zip("electron_dist_zip") {
     build_deps = [ ":electron_resource_allowlist_check" ]
   }
   outputs = [ "$root_build_dir/dist.zip" ]
+}
 }
 
 dist_zip("electron_ffmpeg_zip") {
@@ -2403,11 +2423,15 @@ dist_zip("electron_mksnapshot_zip") {
   }
   if (is_linux && is_official_build) {
     data_deps += [
-      ":strip_libffmpeg_shlib",
-      ":strip_libvk_swiftshader_shlib",
       ":strip_mksnapshot_binary",
       ":strip_v8_context_snapshot_generator_binary",
     ]
+    if (is_component_ffmpeg) {
+      data_deps += [ ":strip_libffmpeg_shlib" ]
+    }
+    if (!electron_min_core) {
+      data_deps += [ ":strip_libvk_swiftshader_shlib" ]
+    }
   }
   deps = data_deps
   outputs = [ "$root_build_dir/mksnapshot.zip" ]
@@ -2515,13 +2539,8 @@ group("min_electron") {
 
 group("electron") {
   public_deps = [ ":electron_app" ]
-  if (is_win && electron_min_core && electron_use_resource_allowlist) {
-    public_deps += [ ":packed_resources" ]
-  }
-  if (is_win && electron_min_core && electron_use_resource_allowlist) {
-    public_deps += [ ":packed_resources" ]
-  }
-  if (is_win && electron_min_core && electron_use_resource_allowlist) {
+  if ((is_win || is_linux) && electron_min_core &&
+      electron_use_resource_allowlist) {
     public_deps += [ ":packed_resources" ]
   }
   if (is_debug || dcheck_always_on) {
@@ -2594,7 +2613,7 @@ group("node_headers") {
 
 group("testing_build") {
   public_deps = [
-    ":electron_dist_zip",
+    ":electron_dist_zip($default_toolchain)",
     ":electron_mksnapshot_zip",
     ":node_headers",
   ]
@@ -2655,18 +2674,22 @@ if (is_linux && is_official_build && current_toolchain == default_toolchain) {
     deps = [ ":electron_xcache" ]
   }
 
+  if (is_component_ffmpeg) {
   strip_binary("strip_libffmpeg_shlib") {
     binary_input = "$root_out_dir/libffmpeg.so"
     symbol_output = "$root_out_dir/debug/libffmpeg.so.debug"
     compress_debug_sections = true
     deps = [ "//third_party/ffmpeg" ]
   }
+  }
 
+  if (!electron_min_core) {
   strip_binary("strip_libvk_swiftshader_shlib") {
     binary_input = "$root_out_dir/libvk_swiftshader.so"
     symbol_output = "$root_out_dir/debug/libvk_swiftshader.so.debug"
     compress_debug_sections = true
     deps = [ "//third_party/swiftshader/src/Vulkan:swiftshader_libvulkan" ]
+  }
   }
 
   strip_binary("strip_mksnapshot_binary") {

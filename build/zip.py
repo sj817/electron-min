@@ -148,9 +148,11 @@ def main(argv):
     with zipfile.ZipFile(
       dist_zip, 'w', zipfile.ZIP_DEFLATED, allowZip64=True
     ) as z:
-      # electron-min v0.6.0: optionally include companion min_webgl.dll if built.
-      if dist_zip == "dist.zip" and os.path.exists("min_webgl.dll") and "./min_webgl.dll" not in dist_files and "min_webgl.dll" not in dist_files:
-        dist_files.add("min_webgl.dll")
+      # electron-min v0.6.0: optionally include companion WebGL & ANGLE libs if built.
+      if dist_zip == "dist.zip":
+        for companion in ("min_webgl.dll", "libmin_webgl.so", "libEGL.so", "libGLESv2.so"):
+          if os.path.exists(companion) and f"./{companion}" not in dist_files and companion not in dist_files:
+            dist_files.add(companion)
       written = set()
       for dep in dist_files:
         if os.path.isdir(dep):
